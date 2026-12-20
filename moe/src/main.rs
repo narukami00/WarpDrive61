@@ -22,7 +22,7 @@ fn main() {
     let mut warm = true;
     let mut batches = Vec::<usize>::new();
     let mut probes: Vec<usize> = vec![];
-    let mut compare = false;
+    let mut mode = engine::DecodeMode::None;
     let mut profile = false;
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -34,7 +34,14 @@ fn main() {
                     .map(|s| s.parse().expect("invalid batch"))
                     .collect()
             }
-            "--compare-decode" => compare = true,
+            "--compare-decode" | "--compare-experts" | "--expert-cache" => {
+                assert!(mode == engine::DecodeMode::None, "choose one decode mode");
+                mode = match a.as_str() {
+                    "--compare-decode" => engine::DecodeMode::Attention,
+                    "--compare-experts" => engine::DecodeMode::Experts,
+                    _ => engine::DecodeMode::Cache,
+                };
+            }
             "--profile" => profile = true,
             "--probe" => {
                 probes = args
@@ -63,7 +70,7 @@ fn main() {
             "-p" | "--prompt" => prompt = args.next(),
             "--file" => prompt = Some(std::fs::read_to_string(args.next().unwrap()).unwrap()),
             _ => {
-                println!("warp-moe [--model PATH] [--ctx 8192] [--batch N] [--profile] [--compare-decode] [--probe 30000,50000,75000] [--gpu-layers COUNT] [--threads 8] [-n 128] [-p TEXT | --file PATH] [--lazy] [--raw] [--repeat N] [--tokens]");
+                println!("warp-moe [--model PATH] [--ctx 8192] [--batch N] [--profile] [--expert-cache | --compare-decode | --compare-experts] [--probe 30000,50000,75000] [--gpu-layers COUNT] [--threads 8] [-n 128] [-p TEXT | --file PATH] [--lazy] [--raw] [--repeat N] [--tokens]");
                 return;
             }
         }
@@ -111,11 +118,25 @@ fn main() {
         );
         repeat = batches.len();
     }
+    let compare = matches!(
+        mode,
+        engine::DecodeMode::Attention | engine::DecodeMode::Experts
+    );
     let batch = *batches.iter().max().unwrap();
+    if matches!(
+        mode,
+        engine::DecodeMode::Experts | engine::DecodeMode::Cache
+    ) {
+        assert_eq!(threads, [8], "cache requires eight threads");
+        assert!(
+            batch >= 192 && n >= 64,
+            "cache needs --batch >= 192 and -n >= 64"
+        );
+    }
     assert!(probes.is_empty() || (prompt.is_some() && probes.windows(2).all(|w| w[0] < w[1])));
     assert!(
         !compare || (ctx > 8192 && prompt.is_some()),
-        "--compare-decode needs a one-shot prompt and --ctx above 8192"
+        "paired decode needs a one-shot prompt and --ctx above 8192"
     );
     let mut e = engine::Engine::new(
         &path,
@@ -124,7 +145,7 @@ fn main() {
         threads[0],
         batch,
         !probes.is_empty() || compare,
-        compare,
+        mode,
     );
     if warm {
         e.model.warm();
@@ -232,6 +253,7 @@ fn main() {
                 e.probe(id, pos, n, profile);
             }
         }
+        e.start_decode(pos, n.min(ctx - pos), false);
         let mut steps = 0;
         let mut buf = vec![];
         if chat {
@@ -251,8 +273,10 @@ fn main() {
             steps += 1;
         }
         println!("{}", String::from_utf8_lossy(&buf));
+        e.finish_decode();
         let secs = start.elapsed().as_secs_f64();
         if profile && steps > 0 {
+            e.cache_report();
             eprintln!(
                 "CPU experts at {}: {:.3} ms/token",
                 pos - steps,

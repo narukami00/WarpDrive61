@@ -20,6 +20,8 @@ The default 8,192-token chat uses greedy decoding. Expert placement adapts to av
 
 Both retrieved the first-line keyword. A separate paired test at 100K improved decode from 12.69 to 14.77 tokens/s with identical predicted IDs. See [the 30K–100K measurements, configurations and limitations](moe/README.md#performance) for the interval rates and how to reproduce the comparison.
 
+An optional [CPU expert cache](moe/README.md#cpu-expert-cache) reuses idle GPU memory during generation. It cut estimated CPU weight reads by 6–17% including uploads across the four long-context probes. Ordinary decode was as fast or faster in these tests, so caching is off by default.
+
 ## Gemma 4 E4B
 
 The `main` branch preserves the dense-model runner and its experiments. It currently implements one Gemma 4 E4B IT Q4_K_M layout. Other GGUF architectures need their own forward pass.

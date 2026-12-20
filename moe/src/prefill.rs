@@ -19,18 +19,26 @@ pub(super) fn bytes(batch: usize, ctx: usize) -> usize {
     (320 << 10) + batch * 32000 * 4 + staging(batch, ctx)
 }
 impl Engine {
+    pub fn finish_decode(&mut self) {
+        self.hot.finish();
+    }
     // Replay both decode graphs from an identical state. The ABBA order
     // balances gradual speed changes. Only KV positions >= pos are modified.
     pub fn compare_decode(&mut self, first: u32, pos: usize, n: usize) {
-        assert!(!self.reference.is_empty() && self.checkpoint != 0 && pos + n <= self.ctx);
+        assert!(
+            (!self.reference.is_empty() || self.hot.compare)
+                && self.checkpoint != 0
+                && pos + n <= self.ctx
+        );
         self.gpu.copy(self.checkpoint, self.state, 4 * STATE);
         let mut baseline = None;
         for old in [true, false, false, true] {
             self.gpu.copy(self.state, self.checkpoint, 4 * STATE);
             self.gpu.sync();
-            if old {
+            if old && !self.hot.compare {
                 std::mem::swap(&mut self.graphs, &mut self.reference);
             }
+            self.start_decode(pos, n, old);
             let mut ids = Vec::with_capacity(n);
             let mut id = first;
             let mut cpu = Duration::ZERO;
@@ -39,10 +47,12 @@ impl Engine {
                 id = self.step_timed(id, pos + j, true, Some(&mut cpu));
                 ids.push(id);
             }
+            self.finish_decode();
             let elapsed = start.elapsed().as_secs_f64();
-            if old {
+            if old && !self.hot.compare {
                 std::mem::swap(&mut self.graphs, &mut self.reference);
             }
+            self.cache_report();
             if let Some(ref expected) = baseline {
                 assert_eq!(expected, &ids, "decode changed at {pos}");
             } else {
@@ -57,17 +67,20 @@ impl Engine {
         self.gpu.copy(self.state, self.checkpoint, 4 * STATE);
         self.gpu.sync();
     }
-    pub fn probe(&self, mut id: u32, pos: usize, n: usize, profile: bool) {
+    pub fn probe(&mut self, mut id: u32, pos: usize, n: usize, profile: bool) {
         assert!(self.checkpoint != 0 && pos + n <= self.ctx);
         self.gpu.copy(self.checkpoint, self.state, 4 * STATE);
         self.gpu.sync();
+        self.start_decode(pos, n, false);
         let start = Instant::now();
         let mut cpu = Duration::ZERO;
         for j in 0..n {
             id = self.step_timed(id, pos + j, true, profile.then_some(&mut cpu));
         }
+        self.finish_decode();
         let s = start.elapsed().as_secs_f64();
         if profile {
+            self.cache_report();
             eprintln!(
                 "CPU experts at {pos}: {:.3} ms/token",
                 cpu.as_secs_f64() * 1000. / n as f64
@@ -83,6 +96,8 @@ impl Engine {
     }
 
     pub fn prefill(&mut self, tokens: &[u32], pos: usize, predict: bool, profile: bool) -> u32 {
+        self.finish_decode();
+        self.hot.active = false;
         let b = tokens.len();
         assert!(b > 0 && b <= self.batch && pos + b <= self.ctx);
         if b <= 3 {

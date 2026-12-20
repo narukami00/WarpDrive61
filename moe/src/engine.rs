@@ -7,10 +7,20 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+#[path = "hot.rs"]
+mod hot;
 #[path = "prefill.rs"]
 mod prefill;
+#[derive(Clone, Copy, PartialEq)]
+pub enum DecodeMode {
+    None,
+    Attention,
+    Experts,
+    Cache,
+}
 type DecodeGraphs = Vec<(usize, Option<[Tensor; 3]>)>;
 pub struct Engine {
+    hot: hot::Hot,
     cache: Ptr,
     x: Ptr,
     scratch: Ptr,
@@ -43,7 +53,7 @@ impl Engine {
         threads: usize,
         batch: usize,
         probe: bool,
-        compare: bool,
+        mode: DecodeMode,
     ) -> Self {
         assert!((1..=131072).contains(&ctx) && requested.is_none_or(|n| n <= 12));
         assert!(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("f16c"));
@@ -76,7 +86,8 @@ impl Engine {
         m.prepare(&mut g, cpu);
         m.remap();
         let pool = Pool::new(m.map.clone(), threads);
-        let mut next = g.alloc(4 << 20);
+        let arena = g.alloc(4 << 20);
+        let mut next = arena;
         let mut alloc = |n: usize| {
             let p = next;
             next += (n * 4).next_multiple_of(256) as u64;
@@ -109,6 +120,15 @@ impl Engine {
         let state = g.alloc(STATE * 4);
         let scratch = g.alloc(prefill::bytes(batch, ctx));
         let checkpoint = if probe { g.alloc(STATE * 4) } else { 0 };
+        let use_hot = matches!(mode, DecodeMode::Cache | DecodeMode::Experts);
+        let mut hot = hot::Hot::new(
+            alloc(cpu * 256 * size_of::<Ptr>() / 4),
+            cpu,
+            use_hot,
+            mode == DecodeMode::Experts,
+        );
+        let hot_result = alloc(8192);
+        assert!(next - arena <= 4 << 20);
         let mut reference = vec![];
         let mut graphs = vec![];
         macro_rules! run { ($name:expr,$grid:expr,$block:expr,$($arg:expr),+)=>{g.launch($name,($grid) as u32,1,$block,&mut[$($arg as u64),+])} }
@@ -117,10 +137,12 @@ impl Engine {
                 run!("qact", $n / 256, 256, $a, packed, $n)
             };
         }
-        for baseline in [true, false] {
-            if baseline && !compare {
-                continue;
-            }
+        for mode in [mode, DecodeMode::None]
+            .into_iter()
+            .skip(usize::from(mode == DecodeMode::None))
+        {
+            let baseline = mode == DecodeMode::Attention;
+            let hybrid = matches!(mode, DecodeMode::Cache | DecodeMode::Experts);
             g.begin();
             g.capture_input(input);
             run!("embed", 8, 256, input, x, pos);
@@ -224,6 +246,21 @@ impl Engine {
                     route
                 );
                 run!("route", 1, 256, route, ids);
+                if hybrid && i < cpu {
+                    g.capture_result(norm, 8256);
+                    let graph = g.end();
+                    graphs.push((graph, None));
+                    g.begin();
+                    run!("hot_quant", 8, 256, norm, packed);
+                    g.launch(
+                        "hot_rows",
+                        256,
+                        8,
+                        128,
+                        &mut [hot.table + (i * 256 * 8) as u64, ids, packed, hot_result],
+                    );
+                    g.capture_hot(hot_result);
+                }
                 // The shared gate has one row, not four.
                 run!(
                     "shared_gate",
@@ -257,8 +294,13 @@ impl Engine {
                     assert!((12..=14).contains(&t.kind));
                 }
                 if i < cpu {
-                    g.capture_result(norm, 8256);
-                    graphs.push((g.end(), Some(experts)));
+                    if hybrid {
+                        hot.side.push(g.end());
+                        graphs.last_mut().unwrap().1 = Some(experts);
+                    } else {
+                        g.capture_result(norm, 8256);
+                        graphs.push((g.end(), Some(experts)));
+                    }
                     g.begin();
                     g.capture_input(input);
                     run!("residual", 8, 256, x, input);
@@ -289,6 +331,9 @@ impl Engine {
             }
             // The vocabulary projection reads 540 MB. Skip it on interior prompt tokens.
             graphs.push((g.end(), None));
+            if hybrid {
+                std::mem::swap(&mut graphs, &mut hot.graphs);
+            }
             if baseline {
                 std::mem::swap(&mut graphs, &mut reference);
             }
@@ -322,6 +367,7 @@ impl Engine {
         );
         let engine = Self {
             model: m,
+            hot,
             cache,
             x,
             scratch,
@@ -345,11 +391,11 @@ impl Engine {
     pub fn threads(&mut self, n: usize) {
         self.pool = Pool::new(self.model.map.clone(), n);
     }
-    pub fn step(&self, id: u32, pos: usize, predict: bool) -> u32 {
+    pub fn step(&mut self, id: u32, pos: usize, predict: bool) -> u32 {
         self.step_timed(id, pos, predict, None)
     }
     pub fn step_timed(
-        &self,
+        &mut self,
         id: u32,
         pos: usize,
         predict: bool,
@@ -360,17 +406,38 @@ impl Engine {
         let mut out = [0.; 2064];
         self.model.embed(id, &mut input);
         input[2048] = pos as f32;
-        for (graph, weights) in &self.graphs {
-            self.gpu.run(*graph, &input, &mut out);
+        let caching = self.hot.active;
+        if caching {
+            self.prepare_hot();
+        }
+        let hybrid = caching && self.hot.ready();
+        for i in 0..self.graphs.len() {
+            let (graph, weights) = if hybrid {
+                self.hot.graphs[i]
+            } else {
+                self.graphs[i]
+            };
+            self.gpu.run(graph, &input, &mut out);
             if let Some(w) = weights {
-                if let Some(total) = cpu.as_deref_mut() {
-                    let start = Instant::now();
-                    self.pool.eval(*w, &out, &mut input);
-                    *total += start.elapsed();
+                let start = cpu.as_ref().map(|_| Instant::now());
+                let mask = if caching {
+                    self.hot.observe(i, &out)
                 } else {
-                    self.pool.eval(*w, &out, &mut input);
+                    0
+                };
+                if hybrid {
+                    self.gpu.replay(self.hot.side[i]);
+                    self.pool.hybrid(w, &out, &mut input, mask, &self.gpu);
+                } else {
+                    self.pool.eval(w, &out, &mut input);
+                }
+                if let (Some(t), Some(total)) = (start, cpu.as_deref_mut()) {
+                    *total += t.elapsed();
                 }
             }
+        }
+        if caching {
+            self.hot.steps += 1;
         }
         if !predict {
             return 0;

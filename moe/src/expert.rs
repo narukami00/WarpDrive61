@@ -192,6 +192,8 @@ struct Job {
     weights: [Tensor; 3],
     x: Vec<Block>,
     route: [f32; 16],
+    hot: u8,
+    rows: std::sync::OnceLock<Box<[f32; 8192]>>,
 }
 fn work(job: &Job, map: &Map, lane: usize, n: usize) -> Box<[f32; 2048]> {
     let mut sum = Box::new([0.; 2048]);
@@ -200,8 +202,14 @@ fn work(job: &Job, map: &Map, lane: usize, n: usize) -> Box<[f32; 2048]> {
     let mut down = [0.; 2048];
     for h in (lane..8).step_by(n) {
         let id = job.route[h] as usize;
-        mv::<8>(job.weights[0], map, id, &job.x, &mut gate);
-        mv::<8>(job.weights[1], map, id, &job.x, &mut up);
+        if job.hot & (1 << h) != 0 {
+            let rows = &job.rows.get().expect("cached projection missing")[h * 1024..];
+            gate.copy_from_slice(&rows[..512]);
+            up.copy_from_slice(&rows[512..1024]);
+        } else {
+            mv::<8>(job.weights[0], map, id, &job.x, &mut gate);
+            mv::<8>(job.weights[1], map, id, &job.x, &mut up);
+        }
         for i in 0..512 {
             gate[i] = gate[i] / (1. + (-gate[i]).exp()) * up[i];
         }
@@ -303,7 +311,7 @@ fn grouped(job: &Group, map: &Map) -> Partials {
     parts
 }
 enum Task {
-    One(Arc<Job>),
+    One(Arc<Job>, usize),
     Batch(Arc<Group>),
 }
 enum Reply {
@@ -320,14 +328,14 @@ impl Pool {
     pub fn new(map: Arc<Map>, n: usize) -> Self {
         assert!((1..=8).contains(&n));
         let threads = (1..n)
-            .map(|i| {
+            .map(|_| {
                 let (tx, rx) = mpsc::channel::<Task>();
                 let (ret, done) = mpsc::channel();
                 let model = map.clone();
                 thread::spawn(move || {
                     while let Ok(job) = rx.recv() {
                         let reply = match job {
-                            Task::One(j) => Reply::One(work(&j, &model, i, n)),
+                            Task::One(j, lane) => Reply::One(work(&j, &model, lane, n)),
                             Task::Batch(j) => Reply::Batch(grouped(&j, &model)),
                         };
                         if ret.send(reply).is_err() {
@@ -383,14 +391,71 @@ impl Pool {
             }
         }
     }
+    // Eight threads own one top-k slot apiece. Start the misses first.
+    // The calling thread collects GPU rows and handles the first cache hit.
+    // Restore rank order before summing to keep greedy decoding identical.
+    pub fn hybrid(
+        &self,
+        weights: [Tensor; 3],
+        input: &[f32; 2064],
+        out: &mut [f32; 2052],
+        hot: u8,
+        g: &crate::gpu::Gpu,
+    ) {
+        assert_eq!(self.threads.len(), 7);
+        if hot == 0 {
+            self.eval(weights, input, out);
+            return;
+        }
+        let main = hot.trailing_zeros() as usize;
+        let job = Arc::new(Job {
+            weights,
+            x: quant(&input[..2048]),
+            route: input[2048..].try_into().unwrap(),
+            hot,
+            rows: std::sync::OnceLock::new(),
+        });
+        let lane = |i: usize| if i + 1 == main { 0 } else { i + 1 };
+        for (i, (tx, _)) in self.threads.iter().enumerate() {
+            let h = lane(i);
+            if hot & (1 << h) == 0 {
+                tx.send(Task::One(job.clone(), h)).unwrap();
+            }
+        }
+        assert!(job.rows.set(g.finish_hot()).is_ok());
+        for (i, (tx, _)) in self.threads.iter().enumerate() {
+            let h = lane(i);
+            if hot & (1 << h) != 0 {
+                tx.send(Task::One(job.clone(), h)).unwrap();
+            }
+        }
+        let mut parts: [Option<Box<[f32; 2048]>>; 8] = Default::default();
+        parts[main] = Some(work(&job, &self.map, main, 8));
+        for (i, (_, rx)) in self.threads.iter().enumerate() {
+            let Reply::One(v) = rx.recv().unwrap() else {
+                unreachable!()
+            };
+            parts[lane(i)] = Some(v);
+        }
+        let mut v = parts[0].take().unwrap();
+        for p in &parts[1..] {
+            let a = p.as_ref().unwrap();
+            for j in 0..2048 {
+                v[j] += a[j];
+            }
+        }
+        out[..2048].copy_from_slice(v.as_ref());
+    }
     pub fn eval(&self, weights: [Tensor; 3], input: &[f32; 2064], out: &mut [f32; 2052]) {
         let job = Arc::new(Job {
             weights,
             x: quant(&input[..2048]),
             route: input[2048..].try_into().unwrap(),
+            hot: 0,
+            rows: std::sync::OnceLock::new(),
         });
-        for (tx, _) in &self.threads {
-            tx.send(Task::One(job.clone())).unwrap();
+        for (i, (tx, _)) in self.threads.iter().enumerate() {
+            tx.send(Task::One(job.clone(), i + 1)).unwrap();
         }
         let mut v = work(&job, &self.map, 0, self.threads.len() + 1);
         for (_, rx) in &self.threads {
@@ -407,6 +472,57 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires the P4000"]
+    fn hot_projection() {
+        let mut g = crate::gpu::Gpu::new();
+        let mut seed = 7123u32;
+        let mut byte = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        let mut data = vec![0u8; 144 * 8 * 1024];
+        for block in data.as_chunks_mut::<144>().0 {
+            block.iter_mut().for_each(|b| *b = byte());
+            block[1] = byte() % 18 + 4;
+            block[3] = byte() % 18 + 4;
+        }
+        let w = g.alloc(data.len());
+        g.upload(w, &data);
+        let table = g.alloc(256 * 8);
+        g.upload(table, &w.to_le_bytes());
+        let ids = g.alloc(64);
+        g.clear(ids, 16);
+        let x = g.alloc(8192);
+        let q = g.alloc(4096);
+        let y = g.alloc(8192 * 4);
+        for trial in 0..16 {
+            let src: Vec<_> = (0..2048)
+                .map(|i| {
+                    if i < 256 {
+                        0.
+                    } else {
+                        (byte() as f32 - 127.) / (trial + 1) as f32
+                    }
+                })
+                .collect();
+            g.floats(x, &src);
+            g.launch("hot_quant", 8, 1, 256, &mut [x, q]);
+            g.launch("hot_rows", 256, 8, 128, &mut [table, ids, q, y]);
+            let mut result = vec![0.; 8192];
+            g.read(y, &mut result);
+            let mut expected = vec![0.; 1024];
+            project::<12, 8>(&data, &quant(&src), &mut expected);
+            for (i, &v) in result.iter().enumerate() {
+                assert_eq!(
+                    v.to_bits(),
+                    expected[i % 1024].to_bits(),
+                    "row {i}: {v} vs {}",
+                    expected[i % 1024]
+                );
+            }
+        }
+    }
     fn scalar<const K: usize>(w: &[u8], b: &Block) -> f32 {
         let mut ans = 0.;
         for i in 0..256 {

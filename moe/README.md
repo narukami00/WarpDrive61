@@ -28,6 +28,8 @@ The launcher builds on first use. By default it looks for the model under `pecul
 | `--batch 5120` | Maximum tokens per prefill chunk, from 1 to 8,192. Use 1 for the original sequential prompt path. Larger chunks reserve more VRAM. Comma-separated values sweep batch limits on a single prompt with placement fixed for the largest limit. |
 | `--probe 30000,50000,75000` | One-shot benchmark. Generate and discard `-n` greedy steps at each listed prefix before continuing the original prompt. Positions must be strictly increasing and inside the prompt. |
 | `--profile` | Time prompt stages and CPU expert calls during generation. This adds synchronization and timer overhead. |
+| `--expert-cache` | Opt into caching frequently used gate and up weights during decode. Requires eight threads, a batch limit of at least 192 and `-n` of at least 64. Falls back if fewer than 64 positions remain. |
+| `--compare-experts` | Compare ordinary and cached decode with the same attention kernel. Uses the same restrictions as both the cache and the attention benchmark. Select only one of the three decode flags. |
 | `--compare-decode` | Benchmark both long-context attention kernels at each probe and after the full prompt. Requires a one-shot prompt and a context above 8,192. Reserve `-n` free positions after the prompt. |
 | `--repeat 2` | Reprocess a one-shot prompt with a fresh model state each time. |
 
@@ -67,6 +69,31 @@ The previous and current decode columns are [paired generation rates](results/pa
 - Across the long prompt, [attention time](results/optimized-stages.csv) fell from [460.96 seconds](results/long-stages.csv) to 314.94 seconds. The [intermediate result](results/attention-stages.csv) was 330.32 seconds. In the last 5,001 positions, attention used 30.63 of 39.96 seconds. CPU experts alone averaged 27.03 ms per generated token in the 100K paired run. For comparison, 50 tokens/s allows 20 ms for the entire step.
 
 The [isolated CUDA comparison](results/attention-kernels.csv) checked 745,472 FP32 outputs across six lengths from 1,025 to 131,072 positions. All matched bit-for-bit, including partial tiles, zero queries and high-magnitude queries. At 100,006 positions the median per-layer time went from 2.65 to 1.74 ms for decode, and from 29.86 to 21.47 ms for 32 prompt positions including key packing. These are individual kernel sequences with synthetic inputs. The largest real prompt here contained 100,006 tokens.
+
+### CPU expert cache
+
+Use `--expert-cache` to try the experimental path for long replies. It leaves prompt evaluation and expert placement alone. For example, run from the repository root with
+
+```powershell
+.\start-pascal-coder.bat --ctx 102400 --expert-cache --profile -n 256
+```
+
+1. During the first 12 decode steps, the runner counts the eight routed experts in each CPU layer. It uploads the most frequent Q4_K gate and up matrices on a separate CUDA stream while ordinary inference continues. It keeps the original matrix data and quantization.
+2. The cache borrows the prompt workspace and the unused end of each KV layer beyond the **entire** requested reply. The 5,120-token workspace holds 742 pairs. Extra slots depend on remaining space, up to 1,536 pairs total. Generation waits for the upload at turn end if necessary. The next prompt reclaims the buffers.
+3. Once the upload finishes, the GPU computes cached projections and the shared expert while CPU workers process misses. CPU workers apply the original activation and down projection to all eight routes, then sum them in rank order. The GPU returns 32 KiB per CPU layer. Both paths keep the same FP16 KV entries.
+
+The [paired inventory test](results/paired-experts.csv) used four resident GPU expert layers and 36 CPU expert layers, with eight CPU threads. Each position used two ordinary and two cached 96-step runs in ABBA order. The table averages [weight traffic](results/expert-traffic.csv) over both cached trials. The uncached path reads 526.125 MiB of CPU expert weights per token.
+
+| Positions | Ordinary tok/s | Cached tok/s | CPU MiB/token including upload | Reduction |
+|---:|---:|---:|---:|---:|
+| 30,000 | 16.48 | 16.29 | 495.08 | 5.9% |
+| 50,000 | 17.51 | 17.18 | 434.95 | 17.3% |
+| 75,000 | 16.77 | 16.61 | 486.82 | 7.5% |
+| 100,006 | 15.40 | 15.38 | 465.52 | 11.5% |
+
+All four continuations matched token for token at each position. [Full prompt throughput](results/experts-102400.csv) was 202.29 tokens/s. The final 96-token response ran at 14.48 tokens/s, retrieved `marigold` and matched the earlier attention build byte for byte. The 30K trials spent more time in CPU experts than the later ones. System load can affect these rates, so compare the two modes within a row. The cache stays opt-in because lower traffic did not improve paired throughput on this workload.
+
+Each hit skips 1.125 MiB of compressed CPU projection reads. The traffic estimate adds back the full weight upload divided by the number of steps. These are logical weight bytes. Physical DRAM traffic also depends on cache lines, staging, activations and driver behavior. Timings include the 12 initial steps, concurrent uploads, GPU waits and final upload completion. The CPU stage timer includes overlapping GPU work and synchronization when caching is active.
 
 ### Short coding prompt
 
@@ -118,10 +145,11 @@ From `moe`, run each command separately on the idle GPU.
 
 ```powershell
 python long_benchmark.py --profile --compare-decode
+python long_benchmark.py --profile --compare-experts
 .\long-reference.ps1
 ```
 
-The generator places a keyword on the first line, adds 3,702 numbered inventory records and asks for the keyword and a Python validator. The runner reads the full document in one conversation. The optional comparison writes `target/our-long-paired.csv` and profiling writes `target/our-long-stages.csv`. Its log, transcript and timing CSV are written to `target/our-long.*`. The test checks the first nonempty answer line after skipping Markdown fences and never runs generated code. To try a shorter document, use `python long_benchmark.py --records 1110 --ctx 32768 --probe none` and `.\long-reference.ps1 -Records 1110 -Context 32768`.
+The generator places a keyword on the first line, adds 3,702 numbered inventory records and asks for the keyword and a Python validator. The runner reads the full document in one conversation. The optional comparison writes `target/our-long-paired.csv` and profiling writes `target/our-long-stages.csv`. The expert comparison also writes per-trial weight estimates to `target/our-long-cache.csv`. Each invocation replaces the shared benchmark outputs. The log, transcript and timing CSV are written to `target/our-long.*`. The test checks the first nonempty answer line after skipping Markdown fences and never runs generated code. To try a shorter document, use `python long_benchmark.py --records 1110 --ctx 32768 --probe none` and `.\long-reference.ps1 -Records 1110 -Context 32768`.
 
 At each probe, the runner saves the convolution and delta state on the GPU. It times a fixed number of greedy steps even if the continuation contains a stop token, restores the state and resumes the original input. Later prompt tokens overwrite the temporary keys and values in causal order. The prompt timer excludes probe generation and state copies. The final response uses normal stopping rules. A probe measures throughput within the inventory, not answer quality at that position.
 

@@ -376,3 +376,63 @@ K merge_long(const float* pos,const float* partial,const float* qg,float* out,in
  }
  out[head*256+col]=v/z*sig(qg[head*512+256+col]);
 }
+
+// Exact counterpart to expert::quant_block on the CPU. One block per 256
+// activations. Keep divisions correctly rounded even with fast math enabled.
+K hot_quant(const float* x,signed char* bytes){
+ __shared__ float peaks[8];
+ int i=B*256+T;
+ float v=x[i],m=mx(fabsf(v));
+ if(!W)peaks[T/32]=m;
+ __syncthreads();
+ float a=mx(W<8?peaks[W]:0.f);
+ int q=a>0?__float2int_rn(__fmul_rn(v,__fdiv_rn(127.f,a))):0;
+ bytes[i]=q;
+ float s=sum(float(q));
+ if(!W)((int*)(bytes+2048))[i/32]=(int)s;
+ if(!T)((float*)(bytes+2304))[B]=__fdiv_rn(a,127.f);
+}
+
+// Each selected Q4_K expert has 512 gate and 512 up rows. Lanes sum
+// signed integer dots over a 256-element block before applying its scales.
+// Explicit FP32 rounding matches the AVX2 accumulator, including the order
+// in which the eight blocks of each output row are combined.
+K hot_rows(const u8* const* table,const float* ids,const int4* q,float* result){
+ const u8* w=table[(int)ids[Y]];
+ if(!w)return;
+ const int row=B*4+T/32;
+ int j=W%8;
+ float total=0;
+ #pragma unroll
+ for(int k=0;k<8;k+=4){
+  int b=k+W/8;
+  const u8* p=w+(row*8+b)*144;
+  const u8* a=p+4;
+  int sc=j<4?a[j]&63:(a[j+4]&15)|((a[j-4]>>6)<<4);
+  int mn=j<4?a[j+4]&63:(a[j+4]>>4)|((a[j]>>6)<<4);
+  const int4* lo=(const int4*)(p+16+32*(j/2));
+  int d=0;
+  #pragma unroll
+  for(int z=0;z<2;z++){
+   int4 l=lo[z],x=q[(b*8+j)*2+z];
+   int sh=(j%2)*4;
+   d=dp((l.x>>sh)&0x0f0f0f0f,x.x,d);
+   d=dp((l.y>>sh)&0x0f0f0f0f,x.y,d);
+   d=dp((l.z>>sh)&0x0f0f0f0f,x.z,d);
+   d=dp((l.w>>sh)&0x0f0f0f0f,x.w,d);
+  }
+  d*=sc;
+  int bias=((const int*)(q+128))[b*8+j]*mn;
+  #pragma unroll
+  for(int t=4;t;t>>=1){
+   d+=__shfl_xor_sync(FULL,d,t,8);
+   bias+=__shfl_xor_sync(FULL,bias,t,8);
+  }
+  float v=__fsub_rn(__fmul_rn(float(d),fp(*(const u16*)p)),
+                    __fmul_rn(float(bias),fp(*(const u16*)(p+2))));
+  v=__fmul_rn(v,((const float*)(q+144))[b]);
+  #pragma unroll
+  for(int t=0;t<4;t++)total=__fadd_rn(total,__shfl_sync(FULL,v,t*8));
+ }
+ if(!W)result[Y*1024+row]=total;
+}

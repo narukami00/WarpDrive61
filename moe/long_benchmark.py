@@ -27,6 +27,18 @@ def summarize(log):
         last, elapsed = pos, total
 
 
+def summarize_cache(log):
+    """Attach a fill report only to the timed cached trial immediately after it."""
+    pattern = (r'expert cache (\d+) slots, ([\d.]+)s fill, (\d+) of (\d+) hits, '
+               r'([\d.]+) to ([\d.]+) MiB CPU weights/token, ready after (\d+) steps\s+'
+               r'paired (\d+) current (\d+) steps')
+    for slots, fill, hits, total, before, after, ready, pos, steps in re.findall(pattern, log):
+        # Q4_K has 144 bytes per 256 weights. Cache both 2048x512 projections.
+        upload = int(slots) * 2 * 2048 * 512 * 144 / 256 / 2**20
+        yield [pos, steps, slots, fill, ready, hits, total, before, after, upload,
+               round(float(after) + upload / int(steps), 2)]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ctx', type=int, default=102400)
@@ -36,8 +48,11 @@ def main():
     parser.add_argument('--tokens', type=int, default=96)
     parser.add_argument('--model', type=Path)
     parser.add_argument('--profile', action='store_true')
-    parser.add_argument('--compare-decode', action='store_true',
-                        help='compare both attention implementations at each checkpoint')
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument('--compare-experts', action='store_true',
+                            help='compare uncached and cached CPU expert decode at each checkpoint')
+    comparison.add_argument('--compare-decode', action='store_true',
+                            help='compare both attention implementations at each checkpoint')
     parser.add_argument('--summarize', action='store_true', help='read existing target/our-long files')
     args = parser.parse_args()
     logfile = TARGET / 'our-long.log'
@@ -53,6 +68,8 @@ def main():
             cmd.append('--profile')
         if args.compare_decode:
             cmd.append('--compare-decode')
+        if args.compare_experts:
+            cmd.append('--compare-experts')
         if args.model:
             cmd.extend(['--model', str(args.model)])
         with output.open('wb') as out, logfile.open('wb') as err:
@@ -81,6 +98,16 @@ def main():
                 cpu = sum(float(p[4]) for p in subset)
                 steps = sum(int(p[2]) for p in subset)
                 print(f'{pos} {impl} {steps/elapsed:.2f} tok/s, CPU experts {1000*cpu/steps:.2f} ms/token')
+    cache = list(summarize_cache(log))
+    if cache or args.compare_experts:
+        if [r[0] for r in cache] != [p[0] for p in pairs if p[1] == 'current'] or not cache:
+            raise ValueError('Missing expert cache trials')
+        with (TARGET / 'our-long-cache.csv').open('w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(['position', 'steps', 'slots', 'fill_s', 'ready_step', 'hits',
+                             'routes', 'baseline_mib_per_token', 'cpu_mib_per_token',
+                             'upload_mib', 'cpu_plus_upload_mib_per_token'])
+            writer.writerows(cache)
     samples = re.findall(r'^seconds .*?\] \[([\d., ]+)\]\s+prefill (\d+)/', log, re.M)
     if samples:
         with (TARGET / 'our-long-stages.csv').open('w', newline='') as f:

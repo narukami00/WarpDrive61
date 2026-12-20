@@ -1,4 +1,4 @@
-//! Minimal bindings to the Windows NVIDIA driver. All launches use one nonblocking stream.
+//! Minimal bindings to the Windows NVIDIA driver. Compute and optional cache uploads use separate streams.
 use std::{
     collections::HashMap,
     ffi::{c_void, CStr, CString},
@@ -26,6 +26,7 @@ extern "system" {
     fn cuMemsetD32Async(p: Ptr, value: u32, n: usize, stream: Handle) -> i32;
     fn cuMemcpyDtoDAsync_v2(p: Ptr, s: Ptr, n: usize, stream: Handle) -> i32;
     fn cuStreamCreate(h: *mut Handle, flags: u32) -> i32;
+    fn cuStreamDestroy_v2(h: Handle) -> i32;
     fn cuStreamSynchronize(h: Handle) -> i32;
     fn cuLaunchKernel(
         f: Handle,
@@ -59,7 +60,10 @@ fn check(e: i32) {
 }
 const INPUT_BYTES: usize = 8208;
 const RESULT_BYTES: usize = 8256;
+const HOT: usize = 8192;
+const STAGING: usize = INPUT_BYTES + RESULT_BYTES + HOT * 4;
 pub struct Gpu {
+    context: Handle,
     staging: *mut u8,
     module: Handle,
     stream: Handle,
@@ -101,9 +105,10 @@ impl Gpu {
                 include_bytes!("../moe.cubin").as_ptr(),
             ));
             let mut staging = null_mut();
-            check(cuMemHostAlloc(&mut staging, INPUT_BYTES + RESULT_BYTES, 0));
-            std::ptr::write_bytes(staging, 0, INPUT_BYTES + RESULT_BYTES);
+            check(cuMemHostAlloc(&mut staging, STAGING, 0));
+            std::ptr::write_bytes(staging, 0, STAGING);
             Self {
+                context: ctx,
                 staging,
                 module,
                 stream,
@@ -208,6 +213,28 @@ impl Gpu {
             ))
         }
     }
+    pub fn capture_hot(&self, p: Ptr) {
+        unsafe {
+            check(cuMemcpyDtoHAsync_v2(
+                self.staging.add(INPUT_BYTES + RESULT_BYTES),
+                p,
+                HOT * 4,
+                self.stream,
+            ))
+        }
+    }
+    pub fn finish_hot(&self) -> Box<[f32; HOT]> {
+        self.sync();
+        let mut v = Box::new([0.; HOT]);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.staging.add(INPUT_BYTES + RESULT_BYTES).cast::<f32>(),
+                v.as_mut_ptr(),
+                HOT,
+            )
+        }
+        v
+    }
     pub fn run(&self, graph: Handle, input: &[f32; 2052], out: &mut [f32; 2064]) {
         unsafe {
             std::ptr::copy_nonoverlapping(input.as_ptr().cast::<u8>(), self.staging, INPUT_BYTES)
@@ -243,6 +270,37 @@ impl Drop for Gpu {
         unsafe {
             cuStreamSynchronize(self.stream);
             cuMemFreeHost(self.staging);
+        }
+    }
+}
+// The primary context outlives the loader. Its stream is nonblocking so
+// generation can continue until all newly selected rows are ready.
+pub struct UploadStream(Handle);
+impl Gpu {
+    pub fn context(&self) -> usize {
+        self.context
+    }
+}
+impl UploadStream {
+    pub fn new(ctx: usize) -> Self {
+        unsafe {
+            check(cuCtxSetCurrent(ctx));
+            let mut s = 0;
+            check(cuStreamCreate(&mut s, 1));
+            Self(s)
+        }
+    }
+    pub fn copy(&self, dst: Ptr, data: &[u8]) {
+        unsafe {
+            check(cuMemcpyHtoDAsync_v2(dst, data.as_ptr(), data.len(), self.0));
+            check(cuStreamSynchronize(self.0))
+        }
+    }
+}
+impl Drop for UploadStream {
+    fn drop(&mut self) {
+        unsafe {
+            cuStreamDestroy_v2(self.0);
         }
     }
 }
