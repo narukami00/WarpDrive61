@@ -11,7 +11,14 @@ This branch contains the [hybrid CPU and CUDA runner](moe/README.md) for the spe
 .\start-pascal-coder.bat --model "D:\models\Cyber-Tiel-Coder-35B-A3B-MTP-UD-Q4_K_XL.gguf"
 ```
 
-The default 8,192-token chat uses greedy decoding. Expert placement adapts to available device memory when the process starts. Prompt ingestion is currently serial. See [measurements and limitations](moe/README.md#performance) before running long prompts.
+The default 8,192-token chat uses greedy decoding. Expert placement adapts to available device memory when the process starts. For long prompts, try `--ctx 102400 --batch 5120 --file prompt.txt`. The engine uses grouped CPU experts for short inputs and streams expert weights through CUDA for large batches.
+
+| 100,006-token inventory | Prompt tokens/s | Greedy tokens/s |
+|---|---:|---:|
+| WarpDrive61 | 156.18 | 12.68 |
+| llama.cpp build 13171 | 101.43 | 11.55 |
+
+Both retrieved the first-line keyword. See [the 30K–100K measurements, configurations and limitations](moe/README.md#performance) for the interval rates and how to reproduce the comparison.
 
 ## Gemma 4 E4B
 

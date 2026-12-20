@@ -1,0 +1,2 @@
+runner,build,ctx,cpu_expert_layers,threads,batch,ubatch,load_mode,load_s,prompt_tokens,prompt_s,prompt_rate,decode_steps,decode_s,decode_rate,keyword
+llama-completion,13171,102400,38,8,2048,512,none,78.01282,100006,985.98701,101.43,95,8.22190,11.55,marigold
