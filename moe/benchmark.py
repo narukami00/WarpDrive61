@@ -12,6 +12,7 @@ parser.add_argument('--layers', type=int, default=10)
 parser.add_argument('--threads', type=int, default=8)
 parser.add_argument('--ctx', type=int, default=8192)
 parser.add_argument('--model', type=Path)
+parser.add_argument('--expert-cache', action='store_true', help='test cached chat with a large context')
 parser.add_argument('--batch-sweep', action='store_true', help='compare serial and batched prefill in one process')
 args = parser.parse_args()
 cli = [str(ROOT/'target/release/warp-moe.exe'), '--ctx', str(args.ctx),
@@ -25,6 +26,11 @@ messages = [task, '/reset', task, '/reset',
             'What is the project codename? Give only the name.',
             '/context', '/quit']
 root = ROOT / 'target' / f'chat-{args.layers}-{args.threads}'
+if args.expert_cache:
+    if args.batch_sweep or args.ctx <= 8192 or args.threads != 8:
+        parser.error('--expert-cache requires chat, --ctx above 8192 and eight threads')
+    cli.extend(['--expert-cache', '--profile'])
+    root = ROOT / 'target' / f'chat-cache-{args.ctx}-{args.layers}'
 if args.batch_sweep:
     root = ROOT / 'target' / 'sweep'
     cli.extend(['--batch', '1,128,128,1', '-p', task])
@@ -57,6 +63,8 @@ if len(turns) != 4 or len(rows) != 4:
     sys.exit('Incomplete chat transcript')
 if turns[0] != turns[1] or not turns[0]:
     sys.exit('Repeated greedy response differed after reset')
+if args.expert_cache and len(re.findall(r'expert cache [1-9]\d* slots, .*? [1-9]\d* of \d+ hits', log)) < 2:
+    sys.exit('Expected cache hits on both coding turns')
 if 'juniper' not in turns[-1].lower():
     sys.exit('Recall failed')
 if int(rows[2][-1]) + int(rows[3][0]) + int(rows[3][3]) != int(rows[3][-1]):

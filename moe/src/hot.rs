@@ -23,7 +23,6 @@ fn slots(
 
 pub(super) struct Hot {
     pub table: Ptr,
-    pub graphs: DecodeGraphs,
     pub side: Vec<usize>,
     pub compare: bool,
     enabled: bool,
@@ -46,7 +45,6 @@ impl Hot {
             enabled,
             compare,
             active: false,
-            graphs: vec![],
             side: vec![],
             slots: vec![0; cpu * 256],
             counts: vec![0; cpu * 256],
@@ -59,9 +57,6 @@ impl Hot {
             ready_at: 0,
             setup: Duration::ZERO,
         }
-    }
-    pub fn ready(&self) -> bool {
-        self.ready_at != 0
     }
     pub fn finish(&mut self) {
         if let Some(handle) = self.pending.take() {

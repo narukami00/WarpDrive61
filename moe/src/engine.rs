@@ -31,6 +31,7 @@ pub struct Engine {
     gpu: Gpu,
     pool: Pool,
     graphs: DecodeGraphs,
+    shared: Vec<usize>,
     reference: DecodeGraphs,
     state: Ptr,
     head: usize,
@@ -129,6 +130,7 @@ impl Engine {
         );
         let hot_result = alloc(8192);
         assert!(next - arena <= 4 << 20);
+        let mut shared = Vec::with_capacity(cpu);
         let mut reference = vec![];
         let mut graphs = vec![];
         macro_rules! run { ($name:expr,$grid:expr,$block:expr,$($arg:expr),+)=>{g.launch($name,($grid) as u32,1,$block,&mut[$($arg as u64),+])} }
@@ -137,12 +139,10 @@ impl Engine {
                 run!("qact", $n / 256, 256, $a, packed, $n)
             };
         }
-        for mode in [mode, DecodeMode::None]
+        for baseline in [true, false]
             .into_iter()
-            .skip(usize::from(mode == DecodeMode::None))
+            .skip(usize::from(mode != DecodeMode::Attention))
         {
-            let baseline = mode == DecodeMode::Attention;
-            let hybrid = matches!(mode, DecodeMode::Cache | DecodeMode::Experts);
             g.begin();
             g.capture_input(input);
             run!("embed", 8, 256, input, x, pos);
@@ -246,37 +246,26 @@ impl Engine {
                     route
                 );
                 run!("route", 1, 256, route, ids);
-                if hybrid && i < cpu {
-                    g.capture_result(norm, 8256);
-                    let graph = g.end();
-                    graphs.push((graph, None));
-                    g.begin();
-                    run!("hot_quant", 8, 256, norm, packed);
-                    g.launch(
-                        "hot_rows",
-                        256,
-                        8,
-                        128,
-                        &mut [hot.table + (i * 256 * 8) as u64, ids, packed, hot_result],
-                    );
-                    g.capture_hot(hot_result);
+                macro_rules! shared_expert {
+                    () => {{
+                        // The shared gate has one row, not four.
+                        run!(
+                            "shared_gate",
+                            1,
+                            256,
+                            small("ffn_gate_inp_shexp", 2048),
+                            norm,
+                            share
+                        );
+                        quant!(norm, 2048);
+                        mv!("ffn_gate_shexp", eg, 2048, 512);
+                        mv!("ffn_up_shexp", eu, 2048, 512);
+                        run!("gated", 2, 256, eg, eu);
+                        quant!(eg, 512);
+                        mv!("ffn_down_shexp", out, 512, 2048);
+                        run!("shared_add", 8, 256, x, out, share);
+                    }};
                 }
-                // The shared gate has one row, not four.
-                run!(
-                    "shared_gate",
-                    1,
-                    256,
-                    small("ffn_gate_inp_shexp", 2048),
-                    norm,
-                    share
-                );
-                quant!(norm, 2048);
-                mv!("ffn_gate_shexp", eg, 2048, 512);
-                mv!("ffn_up_shexp", eu, 2048, 512);
-                run!("gated", 2, 256, eg, eu);
-                quant!(eg, 512);
-                mv!("ffn_down_shexp", out, 512, 2048);
-                run!("shared_add", 8, 256, x, out, share);
                 let experts = [
                     weight("ffn_gate_exps"),
                     weight("ffn_up_exps"),
@@ -294,17 +283,34 @@ impl Engine {
                     assert!((12..=14).contains(&t.kind));
                 }
                 if i < cpu {
-                    if hybrid {
+                    // Return the routed IDs and normalized input as soon as they
+                    // exist. The shared projection is independent of CPU work.
+                    g.capture_result(norm, 8256);
+                    graphs.push((g.end(), Some(experts)));
+                    if !baseline {
+                        g.begin();
+                        shared_expert!();
+                        shared.push(g.end());
+                    }
+                    if use_hot {
+                        g.begin();
+                        run!("hot_quant", 8, 256, norm, packed);
+                        g.launch(
+                            "hot_rows",
+                            256,
+                            8,
+                            128,
+                            &mut [hot.table + (i * 256 * 8) as u64, ids, packed, hot_result],
+                        );
+                        g.capture_hot(hot_result);
+                        shared_expert!();
                         hot.side.push(g.end());
-                        graphs.last_mut().unwrap().1 = Some(experts);
-                    } else {
-                        g.capture_result(norm, 8256);
-                        graphs.push((g.end(), Some(experts)));
                     }
                     g.begin();
                     g.capture_input(input);
                     run!("residual", 8, 256, x, input);
                 } else {
+                    shared_expert!();
                     let mut expert = |t: Tensor, src, dst| {
                         assert_ne!(t.p, 0);
                         g.launch(
@@ -331,9 +337,6 @@ impl Engine {
             }
             // The vocabulary projection reads 540 MB. Skip it on interior prompt tokens.
             graphs.push((g.end(), None));
-            if hybrid {
-                std::mem::swap(&mut graphs, &mut hot.graphs);
-            }
             if baseline {
                 std::mem::swap(&mut graphs, &mut reference);
             }
@@ -377,6 +380,7 @@ impl Engine {
             gpu: g,
             pool,
             graphs,
+            shared,
             reference,
             head,
             state,
@@ -410,13 +414,7 @@ impl Engine {
         if caching {
             self.prepare_hot();
         }
-        let hybrid = caching && self.hot.ready();
-        for i in 0..self.graphs.len() {
-            let (graph, weights) = if hybrid {
-                self.hot.graphs[i]
-            } else {
-                self.graphs[i]
-            };
+        for (i, &(graph, weights)) in self.graphs.iter().enumerate() {
             self.gpu.run(graph, &input, &mut out);
             if let Some(w) = weights {
                 let start = cpu.as_ref().map(|_| Instant::now());
@@ -425,10 +423,13 @@ impl Engine {
                 } else {
                     0
                 };
-                if hybrid {
+                // Ordered on the compute stream before the next residual.
+                // Layers with no hits need no gate/up download or host wait.
+                if mask != 0 {
                     self.gpu.replay(self.hot.side[i]);
                     self.pool.hybrid(w, &out, &mut input, mask, &self.gpu);
                 } else {
+                    self.gpu.replay(self.shared[i]);
                     self.pool.eval(w, &out, &mut input);
                 }
                 if let (Some(t), Some(total)) = (start, cpu.as_deref_mut()) {

@@ -81,9 +81,13 @@ unsafe fn hsum(x: __m256i) -> i32 {
 #[inline(always)]
 unsafe fn dot<const K: usize>(w: *const u8, b: &Block) -> f32 {
     let mut acc = _mm256_setzero_si256();
-    let mut sub = 0;
     let mask = _mm256_set1_epi8(15);
     if K == 14 {
+        // One signed scale per 16 weights. Fold the zero-point correction
+        // into the vector before the horizontal reduction.
+        let sc = _mm256_cvtepi8_epi16(_mm_loadu_si128(w.add(192).cast()));
+        let sums = _mm256_loadu_si256(b.sum.as_ptr().cast());
+        let bias = _mm256_madd_epi16(sc, sums);
         for j in 0..8 {
             let p = j / 4;
             let g = j % 4;
@@ -106,33 +110,41 @@ unsafe fn dot<const K: usize>(w: *const u8, b: &Block) -> f32 {
                 },
                 _mm256_set1_epi8(48),
             );
-            let a = *w.add(192 + j * 2) as i8 as i16;
-            let c = *w.add(193 + j * 2) as i8 as i16;
-            let scale = _mm256_inserti128_si256::<1>(
-                _mm256_castsi128_si256(_mm_set1_epi16(a)),
-                _mm_set1_epi16(c),
+            let pair = _mm256_permutevar8x32_epi32(sc, _mm256_set1_epi32(j as i32));
+            let scale = _mm256_shuffle_epi8(
+                pair,
+                _mm256_set_m128i(_mm_set1_epi16(0x0302), _mm_set1_epi16(0x0100)),
             );
             let x = _mm256_load_si256(b.q.as_ptr().add(j * 32).cast());
             let pair = _mm256_maddubs_epi16(_mm256_or_si256(lo, hi), x);
             acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pair, scale));
-            sub += a as i32 * b.sum[j * 2] as i32 + c as i32 * b.sum[j * 2 + 1] as i32;
         }
-        return (hsum(acc) - 32 * sub) as f32
+        return hsum(_mm256_sub_epi32(acc, _mm256_slli_epi32::<5>(bias))) as f32
             * half(w.add(208).cast::<u16>().read_unaligned())
             * b.d;
     }
+    // Layout after unpacking is four scales, four minima, then the
+    // remaining four scales and four minima. Pair the minima with both
+    // 16-element activation sums in each 32-weight group.
     let a = w.add(4);
+    let packed = _mm_loadu_si128(a.cast());
+    let lo = _mm_and_si128(packed, _mm_set1_epi8(63));
+    let bits = _mm_and_si128(_mm_srli_epi16::<2>(packed), _mm_set1_epi8(48));
+    let tail = _mm_srli_si128::<8>(packed);
+    let hi = _mm_or_si128(
+        bits,
+        _mm_and_si128(
+            _mm_unpacklo_epi32(tail, _mm_srli_epi16::<4>(tail)),
+            _mm_set1_epi8(15),
+        ),
+    );
+    let params = _mm_shuffle_epi32::<0xd8>(_mm_unpacklo_epi64(lo, hi));
+    let mins = _mm256_cvtepu8_epi16(_mm_unpackhi_epi8(params, params));
+    let sums = _mm256_loadu_si256(b.sum.as_ptr().cast());
+    let sub = hsum(_mm256_madd_epi16(sums, mins));
+    let scales = _mm256_broadcastsi128_si256(params);
     for j in 0..8 {
-        let sc = if j < 4 {
-            *a.add(j) & 63
-        } else {
-            (*a.add(j + 4) & 15) | ((*a.add(j - 4) >> 6) << 4)
-        };
-        let z = if j < 4 {
-            *a.add(j + 4) & 63
-        } else {
-            (*a.add(j + 4) >> 4) | ((*a.add(j) >> 6) << 4)
-        };
+        let sc = _mm256_shuffle_epi8(scales, _mm256_set1_epi16(0x8000u16 as i16 | j as i16));
         let v = _mm256_loadu_si256(w.add(if K == 13 { 48 } else { 16 }).add(j / 2 * 32).cast());
         let mut q = _mm256_and_si256(
             if j % 2 == 0 {
@@ -150,8 +162,7 @@ unsafe fn dot<const K: usize>(w: *const u8, b: &Block) -> f32 {
         }
         let x = _mm256_load_si256(b.q.as_ptr().add(j * 32).cast());
         let pair = _mm256_maddubs_epi16(q, x);
-        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pair, _mm256_set1_epi16(sc as i16)));
-        sub += (b.sum[2 * j] + b.sum[2 * j + 1]) as i32 * z as i32;
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pair, sc));
     }
     let d = half(w.cast::<u16>().read_unaligned());
     let m = half(w.add(2).cast::<u16>().read_unaligned());
@@ -403,10 +414,7 @@ impl Pool {
         g: &crate::gpu::Gpu,
     ) {
         assert_eq!(self.threads.len(), 7);
-        if hot == 0 {
-            self.eval(weights, input, out);
-            return;
-        }
+        debug_assert_ne!(hot, 0);
         let main = hot.trailing_zeros() as usize;
         let job = Arc::new(Job {
             weights,
@@ -524,15 +532,17 @@ mod tests {
         }
     }
     fn scalar<const K: usize>(w: &[u8], b: &Block) -> f32 {
-        let mut ans = 0.;
+        let mut product = 0i32;
+        let mut offset = 0i32;
         for i in 0..256 {
-            let value = if K == 14 {
+            let q = b.q[i] as i32;
+            if K == 14 {
                 let half = i / 128;
                 let j = i % 128 / 32;
                 let l = i % 32;
                 let lo = (w[64 * half + 32 * (j % 2) + l] >> (4 * (j / 2))) & 15;
                 let hi = (w[128 + half * 32 + l] >> (2 * j)) & 3;
-                (lo as i32 + hi as i32 * 16 - 32) as f32 * w[192 + i / 16] as i8 as f32 / 1024.
+                product += (lo as i32 + hi as i32 * 16 - 32) * w[192 + i / 16] as i8 as i32 * q;
             } else {
                 let j = i / 32;
                 let a = &w[4..16];
@@ -552,11 +562,15 @@ mod tests {
                 } else {
                     0
                 };
-                (lo + 16 * hi) as f32 * scale as f32 / 1024. - bias as f32 / 512.
-            };
-            ans += value * b.q[i] as f32;
+                product += (lo + 16 * hi) as i32 * scale as i32 * q;
+                offset += bias as i32 * q;
+            }
         }
-        ans * b.d
+        if K == 14 {
+            product as f32 / 1024. * b.d
+        } else {
+            (product as f32 / 1024. - offset as f32 / 512.) * b.d
+        }
     }
     fn check<const K: usize>() {
         let mut seed = 31u32;
@@ -591,7 +605,7 @@ mod tests {
             }
             let a = unsafe { dot::<K>(w.as_ptr(), &b) };
             let expected = scalar::<K>(&w, &b);
-            assert!((a - expected).abs() < 0.02, "{K}: {a} vs {expected}");
+            assert_eq!(a.to_bits(), expected.to_bits(), "{K}: {a} vs {expected}");
         }
     }
     #[test]

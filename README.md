@@ -15,12 +15,12 @@ The default 8,192-token chat uses greedy decoding. Expert placement adapts to av
 
 | 100,006-token inventory | Prompt tokens/s | Greedy tokens/s |
 |---|---:|---:|
-| WarpDrive61 | 199.79 | 14.69 |
+| WarpDrive61 with AVX2 and overlapped execution | 206.46 | 14.84 |
 | llama.cpp build 13171 | 101.43 | 11.55 |
 
-Both retrieved the first-line keyword. A separate paired test at 100K improved decode from 12.69 to 14.77 tokens/s with identical predicted IDs. See [the 30K–100K measurements, configurations and limitations](moe/README.md#performance) for the interval rates and how to reproduce the comparison.
+Both retrieved the first-line keyword. The new default runs the shared GPU expert alongside the CPU workers. A paired test at 100K improved decode from 14.39 to 14.70 tokens/s with identical predicted IDs. See [the 30K–100K measurements, configurations and limitations](moe/README.md#performance) for the interval rates and how to reproduce the comparison.
 
-An optional [CPU expert cache](moe/README.md#cpu-expert-cache) reuses idle GPU memory during generation. It cut estimated CPU weight reads by 6–17% including uploads across the four long-context probes. Ordinary decode was as fast or faster in these tests, so caching is off by default.
+An optional [CPU expert cache](moe/README.md#cpu-expert-cache) reuses idle GPU memory during generation. It cut estimated CPU weight reads by roughly 6–18% including uploads across the four long-context probes. The speed benefit varied by prompt, so caching is off by default.
 
 ## Gemma 4 E4B
 

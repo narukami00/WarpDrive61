@@ -39,13 +39,30 @@ Use `/context` for position, `/reset` for a fresh conversation, and `/quit` to e
 
 ## Performance
 
-### A 100,006-token prompt
+### CPU experts and GPU overlap
 
-The P4000 processed the same 3,702-record inventory at each revision with a 102,400-position context. Each runner retrieved `marigold` from the first line. The three WarpDrive61 runs used a 5,120-token batch limit, four GPU expert layers, eight CPU threads, greedy decoding and the same FP16 cache. The full 96-token answer was byte-for-byte identical across the three WarpDrive61 runs. This checks one example of long-range retrieval. It does not establish general coding quality.
+The default decoder returns routing choices to the CPU as soon as they are available. The GPU then runs the shared expert while CPU workers compute routed experts. Both branches finish before the next residual update. The AVX2 code unpacks group scales and computes offset corrections in vectors, retaining the original integer products, FP32 ordering and eight expert choices. Neither change requires a cache upload.
+
+On the [100,006-token inventory](results/cpu-102400.csv), the prompt took 484.39 seconds (206.46 tokens/s) and the final 96-token answer ran at 14.84 tokens/s. Its bytes matched the earlier attention run, including the keyword. Large prompt batches still use the same CUDA prefill path. The difference from the prior 199.79 prompt tokens/s includes system variation.
+
+| Positions | Previous tok/s | AVX2 + overlap tok/s | With optional cache tok/s | [CPU weight MiB/token with cache](results/cpu-cache.csv) |
+|---:|---:|---:|---:|---:|
+| 30,000 | 19.60 | **20.31** | 19.36 | 495.85 |
+| 50,000 | 18.25 | **18.79** | 18.67 | 434.00 |
+| 75,000 | 16.73 | **17.28** | 16.92 | 486.82 |
+| 100,006 | 14.39 | 14.70 | **14.81** | 465.52 |
+
+The [paired timings](results/paired-cpu.csv) came from an instrumented build containing all three paths. It ran each row in forward then reverse order from the same saved state with four GPU expert layers, eight threads and a 102,400-position window. All six 96-step predictions matched at each checkpoint. Only the last row follows the entire prompt. The first column of rates uses the previous CPU math and serialized shared expert. Each rate divides 192 by the combined seconds. The final column counts the upload once per continuation against 526.125 MiB/token uncached. The 0.11 tokens/s advantage for caching at 100K is small compared with variation across runs.
+
+In a [separate coding test](results/expert-coding.csv) with the same placement, a **38-token prompt** and 128 generated steps, the previous path gave 19.78 tokens/s, overlap alone 20.46, AVX2 alone 20.41, both together 20.79 and the cached version 21.21. All ten runs matched. These comparisons used a development binary with switches for the earlier CPU path. The release has the new CPU math, shares one routing graph between modes and skips cached projection transfers on layers without hits. Its `--compare-experts` flag compares the two available modes.
+
+### Earlier attention benchmarks
+
+The P4000 processed the same 3,702-record inventory at each revision with a 102,400-position context. Each runner retrieved `marigold` from the first line. The three attention runs below used a 5,120-token batch limit, four GPU expert layers, eight CPU threads, greedy decoding and the same FP16 cache. The full 96-token answer was byte-for-byte identical across the three attention runs. This checks one example of long-range retrieval. It does not establish general coding quality.
 
 | Runner | Prompt time | Prompt tokens/s | Generation tokens/s |
 |---|---:|---:|---:|
-| [Current attention](results/optimized-102400.csv) | 500.56 s | 199.79 | 14.69 |
+| [Tile maxima](results/optimized-102400.csv) | 500.56 s | 199.79 | 14.69 |
 | [Before tile maxima](results/attention-102400.csv) | 518.06 s | 193.04 | 14.47 |
 | [Previous attention, 52bc3c2](results/long-102400.csv) | 640.31 s | 156.18 | 12.68 |
 | [llama.cpp build 13171](results/reference-102400.csv) | 985.99 s | 101.43 | 11.55 |
@@ -80,9 +97,9 @@ Use `--expert-cache` to try the experimental path for long replies. It leaves pr
 
 1. During the first 12 decode steps, the runner counts the eight routed experts in each CPU layer. It uploads the most frequent Q4_K gate and up matrices on a separate CUDA stream while ordinary inference continues. It keeps the original matrix data and quantization.
 2. The cache borrows the prompt workspace and the unused end of each KV layer beyond the **entire** requested reply. The 5,120-token workspace holds 742 pairs. Extra slots depend on remaining space, up to 1,536 pairs total. Generation waits for the upload at turn end if necessary. The next prompt reclaims the buffers.
-3. Once the upload finishes, the GPU computes cached projections and the shared expert while CPU workers process misses. CPU workers apply the original activation and down projection to all eight routes, then sum them in rank order. The GPU returns 32 KiB per CPU layer. Both paths keep the same FP16 KV entries.
+3. Once the upload finishes, the GPU computes cached projections and the shared expert while CPU workers process misses. CPU workers apply the original activation and down projection to all eight routes, then sum them in rank order. On the release build the GPU returns 32 KiB per CPU layer with at least one hit. Both paths keep the same FP16 KV entries.
 
-The [paired inventory test](results/paired-experts.csv) used four resident GPU expert layers and 36 CPU expert layers, with eight CPU threads. Each position used two ordinary and two cached 96-step runs in ABBA order. The table averages [weight traffic](results/expert-traffic.csv) over both cached trials. The uncached path reads 526.125 MiB of CPU expert weights per token.
+Before the AVX2 change, the [paired inventory test](results/paired-experts.csv) used four resident GPU expert layers and 36 CPU expert layers, with eight CPU threads. Each position used two ordinary and two cached 96-step runs in ABBA order. The table averages [weight traffic](results/expert-traffic.csv) over both cached trials. The uncached path reads 526.125 MiB of CPU expert weights per token.
 
 | Positions | Ordinary tok/s | Cached tok/s | CPU MiB/token including upload | Reduction |
 |---:|---:|---:|---:|---:|
@@ -93,11 +110,13 @@ The [paired inventory test](results/paired-experts.csv) used four resident GPU e
 
 All four continuations matched token for token at each position. [Full prompt throughput](results/experts-102400.csv) was 202.29 tokens/s. The final 96-token response ran at 14.48 tokens/s, retrieved `marigold` and matched the earlier attention build byte for byte. The 30K trials spent more time in CPU experts than the later ones. System load can affect these rates, so compare the two modes within a row. The cache stays opt-in because lower traffic did not improve paired throughput on this workload.
 
-Each hit skips 1.125 MiB of compressed CPU projection reads. The traffic estimate adds back the full weight upload divided by the number of steps. These are logical weight bytes. Physical DRAM traffic also depends on cache lines, staging, activations and driver behavior. Timings include the 12 initial steps, concurrent uploads, GPU waits and final upload completion. The CPU stage timer includes overlapping GPU work and synchronization when caching is active.
+Each hit skips 1.125 MiB of compressed CPU projection reads. The traffic estimate adds back the full weight upload divided by the number of steps. These are logical weight bytes. Physical DRAM traffic also depends on cache lines, staging, activations and driver behavior. Timings include the 12 initial steps, concurrent uploads, GPU waits and final upload completion. The CPU stage timer includes graph dispatch and any waits for overlapping GPU work.
 
 ### Short coding prompt
 
-The [short chat regression test](results/optimized-8192.csv) on the new build averaged 21.05 generation tokens/s and 52.16 prompt tokens/s over the two coding turns. Reset, repeated output, conversation position and recall passed. The 8K generation path still uses the original attention kernel.
+The [8K release chat test](results/cpu-8192.csv) with ten GPU expert layers averaged **60.56 prompt and 21.34 generated tokens/s** on two coding turns. The [cached chat test](results/cpu-chat-cache.csv) used the same short input with a 102,400-position allocation and four GPU layers. It averaged 21.12 generation tokens/s. Each test passed reset, repeatability, position and recall checks. The cached replies matched the coding comparison above.
+
+The [short chat regression test](results/optimized-8192.csv) on the earlier attention build averaged 21.05 generation tokens/s and 52.16 prompt tokens/s over the two coding turns. Reset, repeated output, conversation position and recall passed. The 8K generation path still uses the original attention kernel.
 
 Before the attention changes, a [same-process sweep](results/final-sweep-8192.csv) used an 8,192-position cache, ten GPU expert layers and eight CPU threads. It evaluated the 38-token coding prompt with batch limits of 1, 128, 128 and 1, resetting between trials. Each response ran for 128 tokens. Rates below divide total token counts by total seconds in each mode.
 
@@ -133,6 +152,7 @@ From the `moe` folder after building, run
 cargo +stable-x86_64-pc-windows-gnu test --release --offline -- --include-ignored --test-threads=1
 cargo +stable-x86_64-pc-windows-gnu clippy --offline --release --all-targets -- -D warnings
 python benchmark.py --layers 10 --threads 8
+python benchmark.py --ctx 102400 --layers 4 --threads 8 --expert-cache
 python benchmark.py --batch-sweep
 .\reference.ps1 -Preload
 ```
