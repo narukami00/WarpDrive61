@@ -1,0 +1,8 @@
+engine,input_tokens,prefill_seconds,prefill_tokens_per_sec,decode_steps,decode_seconds,decode_tokens_per_sec
+pascal-probe,8192,12.042,680.29,64,1.729,37.02
+pascal-probe,16384,27.607,593.48,64,1.877,34.10
+pascal-probe,32768,69.441,471.88,64,2.102,30.45
+pascal-probe,65536,195.955,334.44,64,2.606,24.56
+pascal-probe,90112,328.012,274.72,64,2.952,21.68
+pascal,99984,390.178,256.25,128,6.203,20.64
+llama.cpp,99984,453.079,220.68,127,6.774,18.75

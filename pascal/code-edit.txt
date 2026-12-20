@@ -1,0 +1,43 @@
+Rewrite this Python module to use seconds instead of milliseconds. Replace every timeout_ms parameter with timeout_s, change defaults to seconds, and remove the divisions by 1000. Keep all other behavior and formatting. Output only the complete updated code.
+
+```python
+import json
+from urllib.request import Request, urlopen
+
+
+def get_json(url, timeout_ms=5000):
+    request = Request(url, headers={"Accept": "application/json"})
+    with urlopen(request, timeout=timeout_ms / 1000) as response:
+        return json.load(response)
+
+
+def post_json(url, payload, timeout_ms=10000):
+    body = json.dumps(payload).encode("utf-8")
+    request = Request(url, data=body, method="POST")
+    request.add_header("Content-Type", "application/json")
+    with urlopen(request, timeout=timeout_ms / 1000) as response:
+        return json.load(response)
+
+
+def fetch_page(url, timeout_ms=5000):
+    request = Request(url, headers={"Accept": "text/html"})
+    with urlopen(request, timeout=timeout_ms / 1000) as response:
+        return response.read().decode("utf-8")
+
+
+def check_status(url, timeout_ms=3000):
+    request = Request(url, method="HEAD")
+    with urlopen(request, timeout=timeout_ms / 1000) as response:
+        return response.status
+
+
+def download_file(url, path, timeout_ms=30000):
+    request = Request(url, headers={"Accept": "application/octet-stream"})
+    with urlopen(request, timeout=timeout_ms / 1000) as response:
+        with open(path, "wb") as output:
+            while True:
+                chunk = response.read(65536)
+                if not chunk:
+                    break
+                output.write(chunk)
+```

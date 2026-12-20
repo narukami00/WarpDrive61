@@ -1,0 +1,25 @@
+# This checkout can live inside an LM Studio model directory.
+# Only source, published measurements, and our own launchers belong in Git.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/start-pascal-*.bat
+!/pascal/
+!/moe/
+**/.commandcode/
+**/.cache/
+**/.toolchain/
+**/target/
+**/__pycache__/
+**/*.gguf
+**/*.safetensors
+**/*.exe
+**/*.dll
+**/*.cubin
+**/*.log
+**/.env*
+**/*.pyc
+**/results/**
+!**/results/**/
+!**/results/**/*.csv
