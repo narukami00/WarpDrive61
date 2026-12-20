@@ -20,10 +20,14 @@ fn signal(n: usize) -> Vec<f32> {
 #[test]
 #[ignore = "requires the P4000"]
 fn grouped_attention() {
+    for off in [1019, 99_989] {
+        check_attention(off);
+    }
+}
+fn check_attention(off: usize) {
     let mut g = Gpu::new();
     let b = 29usize;
-    let off = 1019;
-    let pitch = 2048;
+    let pitch = (off + b).next_multiple_of(1024);
     let kv = g.alloc((off + b) * 2048);
     let data: Vec<_> = (0..(off + b) * 1024)
         .flat_map(|i| (0x3000u16 + (i * 13 % 4096) as u16).to_le_bytes())
@@ -36,14 +40,17 @@ fn grouped_attention() {
     let pos = g.alloc(4);
     let tiles = (off + b).div_ceil(64);
     let tmp = g.alloc(tiles * 16 * 258 * 4);
-    let scores = g.alloc(512 * pitch * 4);
+    let scores = g.alloc(512 * (pitch + pitch / 128) * 4);
     let partial = g.alloc(512 * pitch);
     let out = g.alloc(b * 4096 * 4);
+    let tq = g.alloc(32 * 4096 * 4);
+    let tk = g.alloc(pitch * 1024);
+    let stats = g.alloc(512 * 8);
     let mut expected = vec![0.; 4096 * b];
     let mut got = expected.clone();
     for (name, heads, threads, dst) in [
         ("attention", 16, 128, &mut expected),
-        ("grouped", 2, 256, &mut got),
+        ("grouped", 2, 64, &mut got),
     ] {
         for j in 0..b {
             g.floats(pos, &[(off + j) as f32]);
@@ -60,10 +67,14 @@ fn grouped_attention() {
             );
             launch!(
                 g,
-                "merge",
-                16,
+                if name == "grouped" {
+                    "merge_long"
+                } else {
+                    "merge"
+                },
+                if name == "grouped" { 64 } else { 16 },
                 1,
-                256,
+                if name == "grouped" { 64 } else { 256 },
                 pos,
                 tmp,
                 gate + (j * 8192 * 4) as u64,
@@ -73,49 +84,60 @@ fn grouped_attention() {
         }
         g.read(out, dst);
     }
-    compare(&got, &expected, 1e-6);
-    launch!(
-        g,
-        "scores",
-        pitch / 128,
-        4,
-        256,
-        off,
-        b,
-        q,
-        kv,
-        scores,
-        pitch
-    );
-    launch!(g, "normalize", 512, 1, 1024, off, b, scores, pitch);
-    launch!(
-        g,
-        "values",
-        pitch / 512,
-        4,
-        256,
-        off,
-        b,
-        scores,
-        kv,
-        partial,
-        pitch
-    );
-    launch!(
-        g,
-        "combine",
-        16 * b,
-        1,
-        256,
-        off,
-        b,
-        partial,
-        out,
-        pitch,
-        gate
-    );
-    g.read(out, &mut got);
-    compare(&got, &expected, 2e-5);
+    compare(&got, &expected, 0.);
+    launch!(g, "pack_queries", 32, 4, 256, q, tq, b);
+    launch!(g, "pack_keys", 32, pitch / 64, 256, kv, tk, off + b);
+    let mut direct = vec![];
+    for (kernel, keys) in [("direct_scores", kv), ("scores", tk)] {
+        launch!(
+            g,
+            kernel,
+            pitch / 128,
+            4,
+            256,
+            off,
+            b,
+            tq,
+            keys,
+            scores,
+            pitch
+        );
+        launch!(g, "stats", 512, 1, 1024, off, b, scores, pitch, stats);
+        launch!(
+            g,
+            "values",
+            pitch / 512,
+            4,
+            256,
+            off,
+            b,
+            scores,
+            kv,
+            partial,
+            pitch,
+            stats
+        );
+        launch!(
+            g,
+            "combine",
+            16 * b,
+            1,
+            256,
+            off,
+            b,
+            partial,
+            out,
+            pitch,
+            gate
+        );
+        g.read(out, &mut got);
+        compare(&got, &expected, 2e-5);
+        if direct.is_empty() {
+            direct = got.clone();
+        } else {
+            compare(&got, &direct, 0.);
+        }
+    }
 }
 
 #[test]

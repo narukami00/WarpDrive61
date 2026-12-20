@@ -36,6 +36,8 @@ def main():
     parser.add_argument('--tokens', type=int, default=96)
     parser.add_argument('--model', type=Path)
     parser.add_argument('--profile', action='store_true')
+    parser.add_argument('--compare-decode', action='store_true',
+                        help='compare both attention implementations at each checkpoint')
     parser.add_argument('--summarize', action='store_true', help='read existing target/our-long files')
     args = parser.parse_args()
     logfile = TARGET / 'our-long.log'
@@ -49,6 +51,8 @@ def main():
             cmd.extend(['--probe', args.probe])
         if args.profile:
             cmd.append('--profile')
+        if args.compare_decode:
+            cmd.append('--compare-decode')
         if args.model:
             cmd.extend(['--model', str(args.model)])
         with output.open('wb') as out, logfile.open('wb') as err:
@@ -61,6 +65,22 @@ def main():
                     raise SystemExit(proc.returncode)
     log = logfile.read_text(encoding='utf8')
     rows = list(summarize(log))
+    pairs = re.findall(r'paired (\d+) (previous|current) (\d+) steps ([\d.]+)s CPU ([\d.]+)s', log)
+    if pairs:
+        with (TARGET / 'our-long-paired.csv').open('w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(['position', 'implementation', 'steps', 'seconds', 'cpu_experts_s'])
+            writer.writerows(pairs)
+        for pos, *_ in rows:
+            samples = [p for p in pairs if int(p[0]) == pos]
+            if [p[1] for p in samples] != ['previous', 'current', 'current', 'previous']:
+                raise ValueError(f'Incomplete decode comparison at {pos}')
+            for impl in ('previous', 'current'):
+                subset = [p for p in samples if p[1] == impl]
+                elapsed = sum(float(p[3]) for p in subset)
+                cpu = sum(float(p[4]) for p in subset)
+                steps = sum(int(p[2]) for p in subset)
+                print(f'{pos} {impl} {steps/elapsed:.2f} tok/s, CPU experts {1000*cpu/steps:.2f} ms/token')
     samples = re.findall(r'^seconds .*?\] \[([\d., ]+)\]\s+prefill (\d+)/', log, re.M)
     if samples:
         with (TARGET / 'our-long-stages.csv').open('w', newline='') as f:

@@ -285,8 +285,9 @@ K shared_gate(const float* w,const float* x,float* out){
 
 // Decode reads one key/value tile for all eight query heads in its group.
 // Use the same reduction order and partial layout as the scalar kernel.
-K grouped(const float* pos,const float* q,const u16* cache,float* tmp){
- constexpr int N=256,NT=256;
+template<int NT,int Unroll>
+D void grouped_tile(const float* pos,const float* q,const u16* cache,float* tmp){
+ constexpr int N=256;
  int end=(int)*pos+1,base=B*64;
  if(base>=end)return;
  int len=min(64,end-base);
@@ -316,8 +317,7 @@ K grouped(const float* pos,const float* q,const u16* cache,float* tmp){
   }
  }
  __syncthreads();
- {
-  int h=T/32;
+ for(int h=T/32;h<8;h+=NT/32){
   float a=logits[h][W],b=logits[h][W+32],peak=mx(fmaxf(a,b));
   a=__expf(a-peak);b=__expf(b-peak);
   logits[h][W]=a;logits[h][W+32]=b;
@@ -326,13 +326,53 @@ K grouped(const float* pos,const float* q,const u16* cache,float* tmp){
   if(!W){part[N]=peak;part[N+1]=z;}
  }
  __syncthreads();
- float acc[8]={};
- #pragma unroll 4
+ // In the optimized variant two warps cover a tile. Each lane loads four columns, then reuses
+ // those values for the eight query heads before advancing to the next key.
+ float acc[8][256/NT]={};
+ #pragma unroll Unroll
  for(int j=0;j<len;j++){
-  float a=fp(cache[((base+j)*4+2+Y)*N+T]);
+  const u16* v=cache+((base+j)*4+2+Y)*N;
   #pragma unroll
-  for(int h=0;h<8;h++)acc[h]+=logits[h][j]*a;
+  for(int i=0;i<256/NT;i++){
+   float a=fp(v[T+i*NT]);
+   #pragma unroll
+   for(int h=0;h<8;h++)acc[h][i]+=logits[h][j]*a;
+  }
  }
  #pragma unroll
- for(int h=0;h<8;h++)tmp[((Y*8+h)*gridDim.x+B)*(N+2)+T]=acc[h];
+ for(int h=0;h<8;h++){
+  float* p=tmp+((Y*8+h)*gridDim.x+B)*(N+2);
+  #pragma unroll
+  for(int i=0;i<256/NT;i++)p[T+i*NT]=acc[h][i];
+ }
+}
+
+K grouped(const float* pos,const float* q,const u16* cache,float* tmp){
+ grouped_tile<64,16>(pos,q,cache,tmp);
+}
+// Baseline for paired decode measurements. Same key/value and partial layouts.
+K grouped256(const float* pos,const float* q,const u16* cache,float* tmp){
+ grouped_tile<256,4>(pos,q,cache,tmp);
+}
+
+// Split each head over independent column strips and keep the tile summation order.
+K merge_long(const float* pos,const float* partial,const float* qg,float* out,int tiles){
+ constexpr int NT=64;
+ int n=(int)*pos/64+1,head=B/(256/NT),col=(B*NT+T)%256;
+ const float* a=partial+head*tiles*258;
+ float peak=-1e30f;
+ #pragma unroll 4
+ for(int i=T;i<n;i+=NT)peak=fmaxf(peak,a[i*258+256]);
+ peak=mx(peak);
+ __shared__ float top[NT/32];
+ if(!W)top[T/32]=peak;
+ __syncthreads();
+ peak=mx(W<NT/32?top[W]:-1e30f);
+ float z=0,v=0;
+ #pragma unroll 16
+ for(int i=0;i<n;i++){
+  float s=__expf(a[i*258+256]-peak);
+  z+=s*a[i*258+257];v+=s*a[i*258+col];
+ }
+ out[head*256+col]=v/z*sig(qg[head*512+256+col]);
 }

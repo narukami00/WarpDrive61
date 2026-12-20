@@ -3,9 +3,13 @@ use crate::{
     gguf::{Model, Tensor},
     gpu::{Gpu, Ptr},
 };
-use std::path::Path;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 #[path = "prefill.rs"]
 mod prefill;
+type DecodeGraphs = Vec<(usize, Option<[Tensor; 3]>)>;
 pub struct Engine {
     cache: Ptr,
     x: Ptr,
@@ -16,7 +20,8 @@ pub struct Engine {
     pub ctx: usize,
     gpu: Gpu,
     pool: Pool,
-    graphs: Vec<(usize, Option<[Tensor; 3]>)>,
+    graphs: DecodeGraphs,
+    reference: DecodeGraphs,
     state: Ptr,
     head: usize,
 }
@@ -38,6 +43,7 @@ impl Engine {
         threads: usize,
         batch: usize,
         probe: bool,
+        compare: bool,
     ) -> Self {
         assert!((1..=131072).contains(&ctx) && requested.is_none_or(|n| n <= 12));
         assert!(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("f16c"));
@@ -103,6 +109,7 @@ impl Engine {
         let state = g.alloc(STATE * 4);
         let scratch = g.alloc(prefill::bytes(batch, ctx));
         let checkpoint = if probe { g.alloc(STATE * 4) } else { 0 };
+        let mut reference = vec![];
         let mut graphs = vec![];
         macro_rules! run { ($name:expr,$grid:expr,$block:expr,$($arg:expr),+)=>{g.launch($name,($grid) as u32,1,$block,&mut[$($arg as u64),+])} }
         macro_rules! quant {
@@ -110,165 +117,182 @@ impl Engine {
                 run!("qact", $n / 256, 256, $a, packed, $n)
             };
         }
-        g.begin();
-        g.capture_input(input);
-        run!("embed", 8, 256, input, x, pos);
-        let mut recurrent = 0u64;
-        for i in 0..40 {
-            let get = |key: &str| m.ts[&format!("blk.{i}.{key}")];
-            let weight = |key: &str| get(&format!("{key}.weight"));
-            let wt = |key: &str, n: usize, r: usize, kind: usize| {
-                let t = weight(key);
-                assert_eq!((t.shape, t.kind), ([n, r, 1], kind), "{i} {key}");
-                assert_ne!(t.p, 0);
-                t.p
-            };
-            let small = |key: &str, n: usize| wt(key, n, 1, 0);
-            macro_rules! mv {
-                ($key:expr,$dst:expr,$n:expr,$rows:expr) => {
-                    proj(&mut g, wt($key, $n, $rows, 8), packed, $dst, $n, $rows)
-                };
+        for baseline in [true, false] {
+            if baseline && !compare {
+                continue;
             }
-            run!("rms", 1, 256, x, small("attn_norm", 2048), norm, 0);
-            quant!(norm, 2048);
-            if i % 4 != 3 {
-                let h = state + recurrent * (4096 * 128 + 3 * 8192) * 4;
-                recurrent += 1;
-                mv!("attn_qkv", qkv, 2048, 8192);
-                mv!("attn_gate", gate, 2048, 4096);
-                run!("mvf", 8, 128, wt("ssm_alpha", 2048, 32, 0), norm, alpha);
-                run!("mvf", 8, 128, wt("ssm_beta", 2048, 32, 0), norm, beta);
-                run!("conv", 32, 256, qkv, wt("ssm_conv1d", 4, 8192, 0), h);
-                run!("l2", 32, 128, qkv);
-                let a = m.get(&format!("blk.{i}.ssm_a"), [32, 1, 1], 0).p;
-                let dt = m.get(&format!("blk.{i}.ssm_dt.bias"), [32, 1, 1], 0).p;
-                run!(
-                    "delta",
-                    512,
-                    256,
-                    h + 3 * 8192 * 4,
-                    qkv,
-                    a,
-                    dt,
-                    alpha,
-                    beta,
-                    temp
-                );
-                run!("gated_norm", 32, 128, temp, small("ssm_norm", 128), gate);
-                quant!(temp, 4096);
-                mv!("ssm_out", out, 4096, 2048);
-            } else {
-                let kv = cache + (i / 4 * ctx * 2048) as u64;
-                mv!("attn_q", qkv, 2048, 8192);
-                mv!("attn_k", k, 2048, 512);
-                mv!("attn_v", v, 2048, 512);
-                run!(
-                    "heads",
-                    18,
-                    256,
-                    pos,
-                    small("attn_q_norm", 256),
-                    small("attn_k_norm", 256),
-                    qkv,
-                    k,
-                    v,
-                    temp,
-                    kv
-                );
-                g.launch(
-                    if ctx > 8192 { "grouped" } else { "attention" },
-                    tiles as u32,
-                    if ctx > 8192 { 2 } else { 16 },
-                    if ctx > 8192 { 256 } else { 128 },
-                    &mut [pos, temp, kv, partial],
-                );
-                run!("merge", 16, 256, pos, partial, qkv, aux, tiles);
-                quant!(aux, 4096);
-                mv!("attn_output", out, 4096, 2048);
-            }
-            run!(
-                "rms",
-                1,
-                256,
-                x,
-                small("post_attention_norm", 2048),
-                norm,
-                out
-            );
-            run!(
-                "mvf",
-                64,
-                128,
-                wt("ffn_gate_inp", 2048, 256, 0),
-                norm,
-                route
-            );
-            run!("route", 1, 256, route, ids);
-            // The shared gate has one row, not four.
-            run!(
-                "shared_gate",
-                1,
-                256,
-                small("ffn_gate_inp_shexp", 2048),
-                norm,
-                share
-            );
-            quant!(norm, 2048);
-            mv!("ffn_gate_shexp", eg, 2048, 512);
-            mv!("ffn_up_shexp", eu, 2048, 512);
-            run!("gated", 2, 256, eg, eu);
-            quant!(eg, 512);
-            mv!("ffn_down_shexp", out, 512, 2048);
-            run!("shared_add", 8, 256, x, out, share);
-            let experts = [
-                weight("ffn_gate_exps"),
-                weight("ffn_up_exps"),
-                weight("ffn_down_exps"),
-            ];
-            for (j, t) in experts.iter().enumerate() {
-                assert_eq!(
-                    t.shape,
-                    if j == 2 {
-                        [512, 2048, 256]
-                    } else {
-                        [2048, 512, 256]
-                    }
-                );
-                assert!((12..=14).contains(&t.kind));
-            }
-            if i < cpu {
-                g.capture_result(norm, 8256);
-                graphs.push((g.end(), Some(experts)));
-                g.begin();
-                g.capture_input(input);
-                run!("residual", 8, 256, x, input);
-            } else {
-                let mut expert = |t: Tensor, src, dst| {
+            g.begin();
+            g.capture_input(input);
+            run!("embed", 8, 256, input, x, pos);
+            let mut recurrent = 0u64;
+            for i in 0..40 {
+                let get = |key: &str| m.ts[&format!("blk.{i}.{key}")];
+                let weight = |key: &str| get(&format!("{key}.weight"));
+                let wt = |key: &str, n: usize, r: usize, kind: usize| {
+                    let t = weight(key);
+                    assert_eq!((t.shape, t.kind), ([n, r, 1], kind), "{i} {key}");
                     assert_ne!(t.p, 0);
+                    t.p
+                };
+                let small = |key: &str, n: usize| wt(key, n, 1, 0);
+                macro_rules! mv {
+                    ($key:expr,$dst:expr,$n:expr,$rows:expr) => {
+                        proj(&mut g, wt($key, $n, $rows, 8), packed, $dst, $n, $rows)
+                    };
+                }
+                run!("rms", 1, 256, x, small("attn_norm", 2048), norm, 0);
+                quant!(norm, 2048);
+                if i % 4 != 3 {
+                    let h = state + recurrent * (4096 * 128 + 3 * 8192) * 4;
+                    recurrent += 1;
+                    mv!("attn_qkv", qkv, 2048, 8192);
+                    mv!("attn_gate", gate, 2048, 4096);
+                    run!("mvf", 8, 128, wt("ssm_alpha", 2048, 32, 0), norm, alpha);
+                    run!("mvf", 8, 128, wt("ssm_beta", 2048, 32, 0), norm, beta);
+                    run!("conv", 32, 256, qkv, wt("ssm_conv1d", 4, 8192, 0), h);
+                    run!("l2", 32, 128, qkv);
+                    let a = m.get(&format!("blk.{i}.ssm_a"), [32, 1, 1], 0).p;
+                    let dt = m.get(&format!("blk.{i}.ssm_dt.bias"), [32, 1, 1], 0).p;
+                    run!(
+                        "delta",
+                        512,
+                        256,
+                        h + 3 * 8192 * 4,
+                        qkv,
+                        a,
+                        dt,
+                        alpha,
+                        beta,
+                        temp
+                    );
+                    run!("gated_norm", 32, 128, temp, small("ssm_norm", 128), gate);
+                    quant!(temp, 4096);
+                    mv!("ssm_out", out, 4096, 2048);
+                } else {
+                    let kv = cache + (i / 4 * ctx * 2048) as u64;
+                    mv!("attn_q", qkv, 2048, 8192);
+                    mv!("attn_k", k, 2048, 512);
+                    mv!("attn_v", v, 2048, 512);
+                    run!(
+                        "heads",
+                        18,
+                        256,
+                        pos,
+                        small("attn_q_norm", 256),
+                        small("attn_k_norm", 256),
+                        qkv,
+                        k,
+                        v,
+                        temp,
+                        kv
+                    );
+                    let (kernel, groups, threads) = match (ctx > 8192, baseline) {
+                        (false, _) => ("attention", 16, 128),
+                        (true, true) => ("grouped256", 2, 256),
+                        (true, false) => ("grouped", 2, 64),
+                    };
+                    g.launch(
+                        kernel,
+                        tiles as u32,
+                        groups,
+                        threads,
+                        &mut [pos, temp, kv, partial],
+                    );
+                    if ctx > 8192 && !baseline {
+                        run!("merge_long", 64, 64, pos, partial, qkv, aux, tiles);
+                    } else {
+                        run!("merge", 16, 256, pos, partial, qkv, aux, tiles);
+                    }
+                    quant!(aux, 4096);
+                    mv!("attn_output", out, 4096, 2048);
+                }
+                run!(
+                    "rms",
+                    1,
+                    256,
+                    x,
+                    small("post_attention_norm", 2048),
+                    norm,
+                    out
+                );
+                run!(
+                    "mvf",
+                    64,
+                    128,
+                    wt("ffn_gate_inp", 2048, 256, 0),
+                    norm,
+                    route
+                );
+                run!("route", 1, 256, route, ids);
+                // The shared gate has one row, not four.
+                run!(
+                    "shared_gate",
+                    1,
+                    256,
+                    small("ffn_gate_inp_shexp", 2048),
+                    norm,
+                    share
+                );
+                quant!(norm, 2048);
+                mv!("ffn_gate_shexp", eg, 2048, 512);
+                mv!("ffn_up_shexp", eu, 2048, 512);
+                run!("gated", 2, 256, eg, eu);
+                quant!(eg, 512);
+                mv!("ffn_down_shexp", out, 512, 2048);
+                run!("shared_add", 8, 256, x, out, share);
+                let experts = [
+                    weight("ffn_gate_exps"),
+                    weight("ffn_up_exps"),
+                    weight("ffn_down_exps"),
+                ];
+                for (j, t) in experts.iter().enumerate() {
+                    assert_eq!(
+                        t.shape,
+                        if j == 2 {
+                            [512, 2048, 256]
+                        } else {
+                            [2048, 512, 256]
+                        }
+                    );
+                    assert!((12..=14).contains(&t.kind));
+                }
+                if i < cpu {
+                    g.capture_result(norm, 8256);
+                    graphs.push((g.end(), Some(experts)));
+                    g.begin();
+                    g.capture_input(input);
+                    run!("residual", 8, 256, x, input);
+                } else {
+                    let mut expert = |t: Tensor, src, dst| {
+                        assert_ne!(t.p, 0);
+                        g.launch(
+                            &format!("ex{}", t.kind),
+                            (t.shape[1] / 4) as u32,
+                            8,
+                            128,
+                            &mut [t.p, src, ids, dst, t.shape[0] as u64],
+                        );
+                    };
+                    expert(experts[0], norm, eg);
+                    expert(experts[1], norm, eu);
+                    run!("gated", 16, 256, eg, eu);
+                    let t = experts[2];
                     g.launch(
                         &format!("ex{}", t.kind),
-                        (t.shape[1] / 4) as u32,
+                        512,
                         8,
                         128,
-                        &mut [t.p, src, ids, dst, t.shape[0] as u64],
+                        &mut [t.p, eg, ids, ex, 512],
                     );
-                };
-                expert(experts[0], norm, eg);
-                expert(experts[1], norm, eu);
-                run!("gated", 16, 256, eg, eu);
-                let t = experts[2];
-                g.launch(
-                    &format!("ex{}", t.kind),
-                    512,
-                    8,
-                    128,
-                    &mut [t.p, eg, ids, ex, 512],
-                );
-                run!("add_experts", 8, 256, x, ex, ids);
+                    run!("add_experts", 8, 256, x, ex, ids);
+                }
+            }
+            // The vocabulary projection reads 540 MB. Skip it on interior prompt tokens.
+            graphs.push((g.end(), None));
+            if baseline {
+                std::mem::swap(&mut graphs, &mut reference);
             }
         }
-        // The vocabulary projection reads 540 MB. Skip it on interior prompt tokens.
-        graphs.push((g.end(), None));
         g.begin();
         run!(
             "rms",
@@ -307,6 +331,7 @@ impl Engine {
             gpu: g,
             pool,
             graphs,
+            reference,
             head,
             state,
         };
@@ -321,6 +346,15 @@ impl Engine {
         self.pool = Pool::new(self.model.map.clone(), n);
     }
     pub fn step(&self, id: u32, pos: usize, predict: bool) -> u32 {
+        self.step_timed(id, pos, predict, None)
+    }
+    pub fn step_timed(
+        &self,
+        id: u32,
+        pos: usize,
+        predict: bool,
+        mut cpu: Option<&mut Duration>,
+    ) -> u32 {
         assert!(pos < self.ctx && id < 248320);
         let mut input = [0.; 2052];
         let mut out = [0.; 2064];
@@ -329,7 +363,13 @@ impl Engine {
         for (graph, weights) in &self.graphs {
             self.gpu.run(*graph, &input, &mut out);
             if let Some(w) = weights {
-                self.pool.eval(*w, &out, &mut input);
+                if let Some(total) = cpu.as_deref_mut() {
+                    let start = Instant::now();
+                    self.pool.eval(*w, &out, &mut input);
+                    *total += start.elapsed();
+                } else {
+                    self.pool.eval(*w, &out, &mut input);
+                }
             }
         }
         if !predict {

@@ -22,6 +22,7 @@ fn main() {
     let mut warm = true;
     let mut batches = Vec::<usize>::new();
     let mut probes: Vec<usize> = vec![];
+    let mut compare = false;
     let mut profile = false;
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -33,6 +34,7 @@ fn main() {
                     .map(|s| s.parse().expect("invalid batch"))
                     .collect()
             }
+            "--compare-decode" => compare = true,
             "--profile" => profile = true,
             "--probe" => {
                 probes = args
@@ -61,7 +63,7 @@ fn main() {
             "-p" | "--prompt" => prompt = args.next(),
             "--file" => prompt = Some(std::fs::read_to_string(args.next().unwrap()).unwrap()),
             _ => {
-                println!("warp-moe [--model PATH] [--ctx 8192] [--batch N] [--profile] [--probe 30000,50000,75000] [--gpu-layers COUNT] [--threads 8] [-n 128] [-p TEXT | --file PATH] [--lazy] [--raw] [--repeat N] [--tokens]");
+                println!("warp-moe [--model PATH] [--ctx 8192] [--batch N] [--profile] [--compare-decode] [--probe 30000,50000,75000] [--gpu-layers COUNT] [--threads 8] [-n 128] [-p TEXT | --file PATH] [--lazy] [--raw] [--repeat N] [--tokens]");
                 return;
             }
         }
@@ -111,13 +113,18 @@ fn main() {
     }
     let batch = *batches.iter().max().unwrap();
     assert!(probes.is_empty() || (prompt.is_some() && probes.windows(2).all(|w| w[0] < w[1])));
+    assert!(
+        !compare || (ctx > 8192 && prompt.is_some()),
+        "--compare-decode needs a one-shot prompt and --ctx above 8192"
+    );
     let mut e = engine::Engine::new(
         &path,
         ctx,
         gpu_layers,
         threads[0],
         batch,
-        !probes.is_empty(),
+        !probes.is_empty() || compare,
+        compare,
     );
     if warm {
         e.model.warm();
@@ -187,6 +194,10 @@ fn main() {
             probes.last().is_none_or(|&p| p < ids.len() && p + n <= ctx) && !probes.contains(&0),
             "invalid probe or no room for its output"
         );
+        assert!(
+            !compare || n <= ctx - pos - ids.len(),
+            "not enough space for paired decode"
+        );
         let mut pre = 0.;
         let mut id = 0;
         let mut done = 0;
@@ -214,8 +225,11 @@ fn main() {
                     );
                 }
             }
+            if compare {
+                e.compare_decode(id, pos, n);
+            }
             if end < ids.len() {
-                e.probe(id, pos, n);
+                e.probe(id, pos, n, profile);
             }
         }
         let mut steps = 0;
@@ -224,6 +238,7 @@ fn main() {
             print!("Coder> ");
         }
         let start = Instant::now();
+        let mut cpu = std::time::Duration::ZERO;
         while steps < n && pos < ctx && !matches!(id, 248044..=248046) {
             buf.extend(e.model.vocab.bytes(id));
             if let Ok(s) = std::str::from_utf8(&buf) {
@@ -231,12 +246,19 @@ fn main() {
                 io::stdout().flush().unwrap();
                 buf.clear();
             }
-            id = e.step(id, pos, true);
+            id = e.step_timed(id, pos, true, profile.then_some(&mut cpu));
             pos += 1;
             steps += 1;
         }
         println!("{}", String::from_utf8_lossy(&buf));
         let secs = start.elapsed().as_secs_f64();
+        if profile && steps > 0 {
+            eprintln!(
+                "CPU experts at {}: {:.3} ms/token",
+                pos - steps,
+                cpu.as_secs_f64() * 1000. / steps as f64
+            );
+        }
         eprintln!("prompt {} in {pre:.3}s ({:.2} tok/s) | decode {steps} in {secs:.3}s ({:.2} tok/s) | position {pos}",ids.len(),ids.len() as f64/pre,steps as f64/secs.max(1e-9));
         if !chat {
             repeat -= 1;

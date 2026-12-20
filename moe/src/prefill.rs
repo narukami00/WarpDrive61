@@ -3,26 +3,76 @@
 use super::*;
 use std::time::Instant;
 const STREAM: usize = 192;
+// Per query, 16 FP32 score rows, one maximum per 128 entries and
+// one 256-float weighted sum per 1024 entries, per head.
+fn query_bytes(pitch: usize) -> usize {
+    16 * 4 * (pitch + pitch / 128 + pitch / 4)
+}
 fn staging(batch: usize, ctx: usize) -> usize {
     if batch >= STREAM {
         210 << 20
     } else {
-        (80 * 16 * ctx.next_multiple_of(1024)).min(210 << 20)
+        (16 * query_bytes(ctx.next_multiple_of(1024))).min(210 << 20)
     }
 }
 pub(super) fn bytes(batch: usize, ctx: usize) -> usize {
-    (1 << 16) + batch * 32000 * 4 + staging(batch, ctx)
+    (320 << 10) + batch * 32000 * 4 + staging(batch, ctx)
 }
 impl Engine {
-    pub fn probe(&self, mut id: u32, pos: usize, n: usize) {
+    // Replay both decode graphs from an identical state. The ABBA order
+    // balances gradual speed changes. Only KV positions >= pos are modified.
+    pub fn compare_decode(&mut self, first: u32, pos: usize, n: usize) {
+        assert!(!self.reference.is_empty() && self.checkpoint != 0 && pos + n <= self.ctx);
+        self.gpu.copy(self.checkpoint, self.state, 4 * STATE);
+        let mut baseline = None;
+        for old in [true, false, false, true] {
+            self.gpu.copy(self.state, self.checkpoint, 4 * STATE);
+            self.gpu.sync();
+            if old {
+                std::mem::swap(&mut self.graphs, &mut self.reference);
+            }
+            let mut ids = Vec::with_capacity(n);
+            let mut id = first;
+            let mut cpu = Duration::ZERO;
+            let start = Instant::now();
+            for j in 0..n {
+                id = self.step_timed(id, pos + j, true, Some(&mut cpu));
+                ids.push(id);
+            }
+            let elapsed = start.elapsed().as_secs_f64();
+            if old {
+                std::mem::swap(&mut self.graphs, &mut self.reference);
+            }
+            if let Some(ref expected) = baseline {
+                assert_eq!(expected, &ids, "decode changed at {pos}");
+            } else {
+                baseline = Some(ids);
+            }
+            eprintln!(
+                "paired {pos} {} {n} steps {elapsed:.6}s CPU {:.6}s",
+                if old { "previous" } else { "current" },
+                cpu.as_secs_f64()
+            );
+        }
+        self.gpu.copy(self.state, self.checkpoint, 4 * STATE);
+        self.gpu.sync();
+    }
+    pub fn probe(&self, mut id: u32, pos: usize, n: usize, profile: bool) {
         assert!(self.checkpoint != 0 && pos + n <= self.ctx);
         self.gpu.copy(self.checkpoint, self.state, 4 * STATE);
         self.gpu.sync();
         let start = Instant::now();
+        let mut cpu = Duration::ZERO;
         for j in 0..n {
-            id = self.step(id, pos + j, true);
+            id = self.step_timed(id, pos + j, true, profile.then_some(&mut cpu));
         }
         let s = start.elapsed().as_secs_f64();
+        if profile {
+            eprintln!(
+                "CPU experts at {pos}: {:.3} ms/token",
+                cpu.as_secs_f64() * 1000. / n as f64
+            );
+        }
         // Probe keys at and beyond pos are overwritten before any later query sees them.
         self.gpu.copy(self.state, self.checkpoint, 4 * STATE);
         self.gpu.sync();
@@ -50,18 +100,17 @@ impl Engine {
             p
         };
         let x = alloc(2048 * b);
-        let norm = alloc(2048 * b);
-        let packed = alloc(1280 * b);
+
         // Attention and expert evaluation are disjoint. Reuse all large buffers.
-        let ex = alloc(16384 * b);
+        let padded = b.next_multiple_of(16);
+        let ex = alloc(16384 * b + 4096 * (padded - b));
         let qkv = ex;
         let gate = qkv + (8192 * 4 * b) as u64;
         let k = gate;
         let v = k + (512 * 4 * b) as u64;
-        let temp = gate + (4096 * 4 * b) as u64;
+        let temp = gate + (4096 * 4 * padded) as u64;
         let eg = alloc(4096 * b);
-        let eu = alloc(4096 * b);
-        let out = eu;
+
         let aux = eg;
         let alpha = alloc(32 * b);
         let beta = alloc(32 * b);
@@ -75,6 +124,13 @@ impl Engine {
         let position = alloc(1);
         let capacity = staging(self.batch, self.ctx);
         let stage = alloc(capacity / 4);
+        // The projection input and output buffers are idle between the heads
+        // and output projections. Lend those bytes to the attention kernel.
+        let eu = alloc(4096 * b);
+        let out = eu;
+        let norm = alloc(2048 * b);
+        let packed = alloc(1280 * b);
+        let arena = (next - stage) as usize;
         assert!(next - self.scratch <= bytes(self.batch, self.ctx) as u64);
         let mut host = vec![0f32; 2048 * b];
         let mut embedding = [0.; 2052];
@@ -172,25 +228,53 @@ impl Engine {
                 );
                 mark(g, 0);
                 let pitch = (pos + b).next_multiple_of(1024);
-                let step = (capacity / (80 * pitch)).min(256) / 16 * 16;
+                // Pack only if we can still fit a complete 16-position tile.
+                let per_query = query_bytes(pitch);
+                let use_packed = b >= STREAM && arena >= 1024 * pitch + 16 * per_query;
+                let room = if use_packed {
+                    arena - 1024 * pitch
+                } else {
+                    arena
+                };
+                let step = (room / per_query).min(256) / 16 * 16;
+                let (kernel, keys) = if use_packed {
+                    let dst = stage + room as u64;
+                    launch!("pack_keys", 32, pitch / 64, 256, kv, dst, pos + b);
+                    ("scores", dst)
+                } else {
+                    ("direct_scores", kv)
+                };
+                // After heads, gate holds obsolete K/V projections. The
+                // transposed queries fit there and stats can then reuse temp.
+                launch!("pack_queries", 32, padded / 8, 256, temp, gate, b);
                 for j in (0..b).step_by(step) {
                     let n = step.min(b - j);
                     let groups = n.div_ceil(16) * 2;
-                    let partial = stage + (groups * 128 * pitch * 4) as u64;
+                    let partial = stage + (groups * 128 * (pitch + pitch / 128) * 4) as u64;
                     let a = (j * 4096 * 4) as u64;
                     launch!(
-                        "scores",
+                        kernel,
                         pitch / 128,
                         groups,
                         256,
                         pos + j,
                         n,
-                        temp + a,
-                        kv,
+                        gate + a,
+                        keys,
                         stage,
                         pitch
                     );
-                    launch!("normalize", groups * 128, 1, 1024, pos + j, n, stage, pitch);
+                    launch!(
+                        "stats",
+                        groups * 128,
+                        1,
+                        1024,
+                        pos + j,
+                        n,
+                        stage,
+                        pitch,
+                        temp
+                    );
                     launch!(
                         "values",
                         pitch / 512,
@@ -201,7 +285,8 @@ impl Engine {
                         stage,
                         kv,
                         partial,
-                        pitch
+                        pitch,
+                        temp
                     );
                     launch!(
                         "combine",

@@ -176,85 +176,138 @@ ROUTED(12)
 ROUTED(13)
 ROUTED(14)
 
-// Sixteen successive tokens and eight query heads share one tile of keys
-// or values. Keep scores in FP32 and reuse the buffer across query slices.
-template<int Mode,int R,int C,int S,int Q,int Tile>
-D void product(int offset0,int count,const float* q,const u16* cache,float* output,int pitch){
- constexpr int NT=Q*Tile/(R*C), N=256, Step=1024;
- static_assert(Q==64 || Q==128, "query tile size");
- __shared__ __align__(16) float left[S][Q],right[S][Tile];
- const int h=Y%2,tok=Y/2*(Q/8),end=offset0+min(count,tok+Q/8);
- int tile=Mode==0?B:B%(N/Tile);
- int start=Mode==0?0:B/(N/Tile)*Step;
- if((Mode==0?B*Tile:start)>=end)return;
- int row=T/(Tile/C)*4,col=T%(Tile/C)*4;
- float acc[R][C]={};
- int stop=Mode==0?N:min(start+Step,end);
- #pragma unroll 1
- for(int k=start;k<stop;k+=S){
+// Pack queries and keys into dimension-major strips. This scratch view is
+// rebuilt per layer. The persistent FP16 cache stays token-major for decode.
+template<bool Keys,class V>
+D void transpose(const V* src,V* dst,int count){
+ __shared__ V block[32][33];
+ int h=Y%2,base=(Y/2)*128+(B/8)*32,dim=(B%8)*32;
+ #pragma unroll
+ for(int i=T/32;i<32;i+=8){
+  int r=base+i;
+  int t=Keys?r:r/8;
+  int p=Keys?(t*4+h)*256:((t*16+h*8+r%8)*256);
+  block[i][W]=t<count?src[p+dim+W]:0;
+ }
+ __syncthreads();
+ #pragma unroll
+ for(int i=T/32;i<32;i+=8){
+  dst[(Y*256+dim+i)*128+base%128+W]=block[W][i];
+ }
+}
+K pack_keys(const u16* src,u16* dst,int n){transpose<true>(src,dst,n);}
+K pack_queries(const float* src,float* dst,int n){transpose<false>(src,dst,n);}
+
+// 16 positions x 8 heads share a tile of 128 keys or value columns.
+// Mode 0 computes Q K^T. Mode 1 multiplies softmax scores by V.
+// Each thread computes four 4x4 blocks in FP32.
+template<int Mode,bool Transposed>
+D void tiled(int off,int count,const float* __restrict__ x,const u16* __restrict__ kv,float* __restrict__ y,int pitch,const float2* stats) {
+ constexpr int S=8;
+ const int h=Y%2,tok=Y/2*16,end=off+min(count,tok+16);
+ const int start=Mode==0?0:B/2*1024;
+ const int tile=Mode==0?B:B%2;
+ if((Mode==0?B*128:start)>=end)return;
+ const int stop=Mode==0?256:min(start+1024,end);
+ const float2 stat=Mode==0?make_float2(0,1):stats[Y*128+T/2];
+ const int row=T/16*4,col=T%16*4;
+ __shared__ __align__(16) float left[2][8][128],right[2][8][128];
+ float acc[8][8]={};
+ for(int k=start,i=0;k<stop;k+=S,i++){
+  // The barrier below also retires all reads from the previous page.
+  const int page=i%2;
+  float4 u;
+  int r=T/2,l=T%2*4;
+  int a=T%32*4,d=T/32;
+  if(Mode==0){
+    u=*(const float4*)(x+(Y*256+k+d)*128+a);
+  }else{
+    int idx=(Y*128+r)*pitch+k+l;
+    u=tok+r/8<count?*(const float4*)(x+idx):make_float4(0,0,0,0);
+  }
+  ushort4 v;
+  if(Mode==1){
+   v=k+d<end?*(const ushort4*)(kv+((k+d)*4+h+2)*256+tile*128+a):make_ushort4(0,0,0,0);
+  }else if(Transposed){
+   v=*(const ushort4*)(kv+(((tile*2+h)*256+k+d)*128+a));
+  }else{
+   int p=tile*128+r;
+   v=p<end?*(const ushort4*)(kv+(p*4+h)*256+k+l):make_ushort4(0,0,0,0);
+  }
+  // Normalize as scores enter shared memory, saving one full read and write.
+  if(Mode==1){
+   u.x=__expf(u.x-stat.x)*stat.y;u.y=__expf(u.y-stat.x)*stat.y;
+   u.z=__expf(u.z-stat.x)*stat.y;u.w=__expf(u.w-stat.x)*stat.y;
+  }
+  int rr=r^(l*2);
+  if(Mode==0){
+    *(float4*)(&left[page][d][a])=u;
+  }else{
+    left[page][l][rr]=u.x;left[page][l+1][rr]=u.y;
+    left[page][l+2][rr]=u.z;left[page][l+3][rr]=u.w;
+  }
+  if(Mode==1 || Transposed){
+   *(float4*)(&right[page][d][a])=make_float4(fp(v.x),fp(v.y),fp(v.z),fp(v.w));
+  }else{
+   right[page][l][rr]=fp(v.x);right[page][l+1][rr]=fp(v.y);
+   right[page][l+2][rr]=fp(v.z);right[page][l+3][rr]=fp(v.w);
+  }
   __syncthreads();
   #pragma unroll
-  for(int i=T;i<Q*S/4;i+=NT){
-   int r=i/(S/4),l=(i%(S/4))*4;
-   int qi=(tok+r/8)*16+h*8+r%8;
-   int offset=(Mode==0?qi*N:(Y*Q+r)*pitch)+k+l;
-   float4 u=tok+r/8<count?*(const float4*)(q+offset):make_float4(0,0,0,0);
-   int rr=r^((l/4)*8);
-   left[l][rr]=u.x;left[l+1][rr]=u.y;left[l+2][rr]=u.z;left[l+3][rr]=u.w;
-  }
-  #pragma unroll
-  for(int i=T;i<Tile*S/4;i+=NT){
-   if(Mode==0){
-    int r=i/(S/4),l=(i%(S/4))*4;
-    int pos=tile*Tile+r;
-    ushort4 a=pos<end?*(const ushort4*)(cache+((pos*4+h)*N+k+l)):make_ushort4(0,0,0,0);
-    int rr=r^((l/4)*8);
-    right[l][rr]=fp(a.x);right[l+1][rr]=fp(a.y);right[l+2][rr]=fp(a.z);right[l+3][rr]=fp(a.w);
-   }else{
-   int r=i%(Tile/4)*4, l=i/(Tile/4);
-   int pos=k+l,idx=(pos*4+h+2)*N+tile*Tile+r;
-   ushort4 a=pos<end?*(const ushort4*)(cache+idx):make_ushort4(0,0,0,0);
-   right[l][r]=fp(a.x);right[l][r+1]=fp(a.y);right[l][r+2]=fp(a.z);right[l][r+3]=fp(a.w);}
-  }
-  __syncthreads();
-  #pragma unroll
-  for(int l=0;l<S;l++){
+  for(int z=0;z<8;z++){
    #pragma unroll
-   for(int i=0;i<R;i++){
-    int r=row+i%4+(i/4)*Q/(R/4);
+   for(int ii=0;ii<8;ii++){
+    int rr=row+ii%4+ii/4*64;
     #pragma unroll
-    for(int j=0;j<C;j++){
-     int c=col+j%4+(j/4)*Tile/(C/4);
-     acc[i][j]+=left[l][r^((l/4)*8)]*right[l][Mode==0?c^((l/4)*8):c];
+    for(int jj=0;jj<8;jj++){
+     int c=col+jj%4+jj/4*64;
+     acc[ii][jj]+=left[page][z][(Mode==0)?rr:rr^((z/4)*8)]*
+                  right[page][z][Mode==1||Transposed?c:c^((z/4)*8)];
     }
    }
   }
  }
  #pragma unroll
- for(int i=0;i<R;i++){
-  int r=row+i%4+(i/4)*Q/(R/4),qi=(tok+r/8)*16+h*8+r%8;
+ for(int i=0;i<8;i++){
+  // One half warp owns each row. Append its peak to the score plane
+  // so the row reduction does not need a second pass through the logits.
+  float row_peak=-1e30f;
+  int r=row+i%4+i/4*64, qi=(tok+r/8)*16+h*8+r%8;
   #pragma unroll
-  for(int j=0;j<C;j++){
-   int c=tile*Tile+col+j%4+(j/4)*Tile/(C/4);
+  for(int j=0;j<8;j++){
+   int c=tile*128+col+j%4+j/4*64;
    if(Mode==0){
-    int pos=offset0+tok+r/8;
-    output[(Y*Q+r)*pitch+c]=c<=pos?acc[i][j]*0.0625f:-1e30f;
-   }else output[(qi*(pitch/Step)+start/Step)*256+c]=acc[i][j];
+    float val=c<=off+tok+r/8?acc[i][j]*0.0625f:-1e30f;
+    y[(Y*128+r)*pitch+c]=val;
+    row_peak=fmaxf(row_peak,val);
+   }
+   else y[(qi*(pitch/1024)+start/1024)*256+c]=acc[i][j];
+  }
+  if(Mode==0){
+   #pragma unroll
+   for(int q=8;q;q>>=1)row_peak=fmaxf(row_peak,__shfl_xor_sync(FULL,row_peak,q,16));
+   if(T%16==0)y[gridDim.y*128*pitch+(Y*128+r)*(pitch/128)+B]=row_peak;
   }
  }
 }
-
-K scores(int off,int count,const float* q,const u16* w,float* y,int p){product<0,8,8,8,128,128>(off,count,q,w,y,p);}
-K values(int off,int count,const float* q,const u16* w,float* y,int p){product<1,8,8,8,128,128>(off,count,q,w,y,p);}
-K normalize(int off,int count,float* scores,int pitch){
+K scores(int off,int n,const float* q,const u16* k,float* y,int pitch){
+ tiled<0,true>(off,n,q,k,y,pitch,nullptr);
+}
+K direct_scores(int off,int n,const float* q,const u16* k,float* y,int pitch){
+ tiled<0,false>(off,n,q,k,y,pitch,nullptr);
+}
+K values(int off,int n,const float* x,const u16* kv,float* y,int pitch,const float2* stats){
+ tiled<1,false>(off,n,x,kv,y,pitch,stats);
+}
+// At most 1024 tiles per row at the 131072-position limit.
+K stats(int off,int count,const float* scores,int pitch,float2* out){
  constexpr int Threads=1024;
  const int end=off+min(count,(B/256+1)*16);
  const int len=((end+127)/128)*128;
- float* x=scores+B*pitch;
+ const float* x=scores+B*pitch;
  __shared__ float mxs[Threads/32];
- float peak=-1e30f;
- #pragma unroll 4
- for(int i=T;i<len;i+=Threads)peak=fmaxf(peak,x[i]);
+ const float* maxima=scores+gridDim.x*pitch+B*(pitch/128);
+ float peak=T<len/128?maxima[T]:-1e30f;
  peak=mx(peak);if(!W)mxs[T/32]=peak;
  __syncthreads();
  peak=mx(W<Threads/32?mxs[W]:-1e30f);
@@ -262,8 +315,7 @@ K normalize(int off,int count,float* scores,int pitch){
  #pragma unroll 4
  for(int i=T;i<len;i+=Threads)z+=__expf(x[i]-peak);
  z=1.f/red(z);
- #pragma unroll 4
- for(int i=T;i<len;i+=Threads)x[i]=__expf(x[i]-peak)*z;
+ if(!T)out[B]=make_float2(peak,z);
 }
 
 K combine(int off,int count,const float* tmp,float* out,int pitch,const float* gate){
