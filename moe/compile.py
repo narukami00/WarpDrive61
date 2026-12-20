@@ -29,5 +29,3 @@ with os.add_dll_directory(str(folder)):
     binary = read('CUBIN')
     Path(dst).write_bytes(binary)
     print('sm_61 device code:',len(binary),'bytes')
-
-

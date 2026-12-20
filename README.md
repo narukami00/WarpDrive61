@@ -2,6 +2,17 @@
 
 A Rust and CUDA inference engine for the NVIDIA Quadro P4000. The target is a Windows laptop with 8 GiB of Pascal VRAM, four CPU cores and 32 GiB of RAM. The runner reads GGUF directly and uses the CUDA driver API. It has no runtime dependency on llama.cpp.
 
+## Cyber-Tiel-Coder 35B A3B
+
+This branch contains the [hybrid CPU and CUDA runner](moe/README.md) for the specific Qwen 3.5 MoE UD-Q4_K_XL file. The [dense baseline](https://github.com/narukami00/WarpDrive61/tree/gemma-p4000) remains available separately.
+
+```powershell
+.\moe\build.bat
+.\start-pascal-coder.bat --model "D:\models\Cyber-Tiel-Coder-35B-A3B-MTP-UD-Q4_K_XL.gguf"
+```
+
+The default 8,192-token chat uses greedy decoding. Expert placement adapts to available device memory when the process starts. Prompt ingestion is currently serial. See [measurements and limitations](moe/README.md#performance) before running long prompts.
+
 ## Gemma 4 E4B
 
 The `main` branch preserves the dense-model runner and its experiments. It currently implements one Gemma 4 E4B IT Q4_K_M layout. Other GGUF architectures need their own forward pass.
@@ -14,7 +25,7 @@ The `main` branch preserves the dense-model runner and its experiments. It curre
 
 See the [Gemma guide](pascal/README.md) for measurement methods, the llama.cpp comparisons, limitations and [recorded results](pascal/results/). All three measurements have speculation disabled.
 
-## Run on Windows
+## Run Gemma on Windows
 
 Use a Pascal GPU with compute capability 6.1, an NVIDIA driver, Python 3, the GNU Rust toolchain and w64devkit. The build installs NVRTC 12.6 into a local ignored directory on first use. Supply your own trusted model. Weights and build products are excluded from this repository.
 
