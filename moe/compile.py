@@ -1,7 +1,6 @@
 """Build device-only CUDA, without Visual Studio or the CUDA SDK."""
 import ctypes as c
 import os
-import sys
 from pathlib import Path
 os.chdir(Path(__file__).parent)
 src, dst = 'moe.cu', 'moe.cubin'
@@ -15,7 +14,9 @@ with os.add_dll_directory(str(folder)):
     def check(code):
         if code:
             raise RuntimeError(f'NVRTC error {code}')
-    check(lib.nvrtcCreateProgram(c.byref(prog), Path(src).read_bytes(), src.encode(), 0, None, None))
+    source = '\n'.join(Path(name).read_text(encoding='utf-8-sig')
+                       for name in (src, 'prefill.cu'))
+    check(lib.nvrtcCreateProgram(c.byref(prog), source.encode(), src.encode(), 0, None, None))
     opts = [b'-arch=sm_61', b'--std=c++17', b'--use_fast_math']
     err = lib.nvrtcCompileProgram(prog, len(opts), (c.c_char_p * len(opts))(*opts))
     def read(field):

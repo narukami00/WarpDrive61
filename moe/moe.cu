@@ -64,6 +64,7 @@ K mv8(const int4* __restrict__ w,const int4* __restrict__ x,float* y,int n,int m
  if(!l)y[row]=v;
 }
 K mvf(const float4* w,const float4* x,float* y){
+ x+=512*Y;y+=4*gridDim.x*Y;
  int r=B*4+T/32;
  float v=0;
  #pragma unroll 4
@@ -74,6 +75,7 @@ K mvf(const float4* w,const float4* x,float* y){
  v=sum(v);if(!W)y[r]=v;
 }
 K rms(float* x,const float* w,float* out,const float* add){
+ x+=Y*2048;out+=Y*2048;if(add)add+=Y*2048;
  float a[8],s=0;
  #pragma unroll
  for(int j=0;j<8;j++){
@@ -90,14 +92,14 @@ K residual(float* x,const float* v){int i=B*256+T;x[i]+=v[i];}
 K embed(const float* in,float* x,float* pos){int i=B*256+T;x[i]=in[i];if(!i)*pos=in[2048];}
 K gated(float* x,const float* u){int i=B*256+T;x[i]=silu(x[i])*u[i];}
 K shared_add(float* x,const float* y,const float* score){
- int i=B*256+T;x[i]+=y[i]*sig(*score);
+ int i=(Y*8+B)*256+T;x[i]+=y[i]*sig(score[Y]);
 }
 // Select eight experts and normalize their probabilities. Resolve ties by lower index.
 K route(const float* logits,float* out){
  __shared__ float w[8],chosen[8];
  __shared__ float maxima[8];
  __shared__ int ids[8];
- float v=logits[T];
+ float v=logits[T+Y*256];out+=16*Y;
  for(int i=0;i<8;i++){
   float top=mx(v);
   int lane=__ffs(__ballot_sync(FULL,top==v))-1;
@@ -125,7 +127,7 @@ K conv(float* qkv,const float* w,float* history){
  qkv[i]=silu(f.x*a+f.y*b+f.z*c+f.w*d);
 }
 K l2(float* qkv){
- int i=B*128+T;float v=qkv[i];
+ int i=Y*8192+B*128+T;float v=qkv[i];
  float s=rsqrtf(red(v*v)+1e-6f);
  qkv[i]=v*s*(B<16?0.08838834764831845f:1.f);
 }
@@ -143,12 +145,13 @@ K delta(float* state,const float* qkv,const float* a,const float* dt,const float
  if(!W)out[h*128+r]=z;
 }
 K gated_norm(float* x,const float* w,const float* gate){
- int i=B*128+T;
+ int i=Y*4096+B*128+T;
  float a=x[i];x[i]=a*rsqrtf(red(a*a)/128.f+1e-6f)*w[T]*silu(gate[i]);
 }
 // Full attention uses 64 rotary dimensions of each 256-wide head.
 K heads(const float* pos,const float* qw,const float* kw,const float* qg,const float* k,const float* v,float* q,u16* cache){
- int t=(int)*pos,h=B<16?B:B-16;
+ int t=(int)*pos+Y,h=B<16?B:B-16;
+ qg+=Y*8192;k+=Y*512;v+=Y*512;q+=Y*4096;
  float a=(B<16?qg[h*512+T]:k[h*256+T]);
  a*=rsqrtf(red(a*a)/256.f+1e-6f)*(B<16?qw[T]:kw[T]);
  __shared__ float tile[64];
@@ -252,6 +255,7 @@ EXP(12)
 EXP(13)
 EXP(14)
 K add_experts(float* x,const float* experts,const float* ids){
+ x+=2048*Y;experts+=16384*Y;ids+=16*Y;
  int i=B*256+T;float v=0;
  #pragma unroll
  for(int h=0;h<8;h++)v+=ids[h+8]*experts[2048*h+i];
@@ -275,6 +279,60 @@ K argmax(const float* x,float* result,int n){
 K shared_gate(const float* w,const float* x,float* out){
  float v=0;
  #pragma unroll
- for(int i=T;i<2048;i+=256)v+=w[i]*x[i];
- v=red(v);if(!T)out[0]=v;
+ for(int i=T;i<2048;i+=256)v+=w[i]*x[i+2048*Y];
+ v=red(v);if(!T)out[Y]=v;
+}
+
+// Decode reads one key/value tile for all eight query heads in its group.
+// Use the same reduction order and partial layout as the scalar kernel.
+K grouped(const float* pos,const float* q,const u16* cache,float* tmp){
+ constexpr int N=256,NT=256;
+ int end=(int)*pos+1,base=B*64;
+ if(base>=end)return;
+ int len=min(64,end-base);
+ __shared__ float logits[8][64];
+ float x[8][8];
+ #pragma unroll
+ for(int h=0;h<8;h++){
+  #pragma unroll
+  for(int m=0;m<8;m++)x[h][m]=q[(Y*8+h)*N+m*32+W];
+ }
+ #pragma unroll 1
+ for(int j=T/32;j<64;j+=NT/32){
+  float scores[8]={};
+  if(j<len){
+   int p=((base+j)*4+Y)*N;
+   #pragma unroll
+   for(int m=0;m<8;m++){
+    float k=fp(cache[p+m*32+W]);
+    #pragma unroll
+    for(int h=0;h<8;h++)scores[h]+=x[h][m]*k;
+   }
+  }
+  #pragma unroll
+  for(int h=0;h<8;h++){
+   float v=sum(scores[h]);
+   if(!W)logits[h][j]=j<len?v*0.0625f:-1e30f;
+  }
+ }
+ __syncthreads();
+ {
+  int h=T/32;
+  float a=logits[h][W],b=logits[h][W+32],peak=mx(fmaxf(a,b));
+  a=__expf(a-peak);b=__expf(b-peak);
+  logits[h][W]=a;logits[h][W+32]=b;
+  float z=sum(a+b);
+  float* part=tmp+((Y*8+h)*gridDim.x+B)*(N+2);
+  if(!W){part[N]=peak;part[N+1]=z;}
+ }
+ __syncthreads();
+ float acc[8]={};
+ #pragma unroll 4
+ for(int j=0;j<len;j++){
+  float a=fp(cache[((base+j)*4+2+Y)*N+T]);
+  #pragma unroll
+  for(int h=0;h<8;h++)acc[h]+=logits[h][j]*a;
+ }
+ #pragma unroll
+ for(int h=0;h<8;h++)tmp[((Y*8+h)*gridDim.x+B)*(N+2)+T]=acc[h];
 }

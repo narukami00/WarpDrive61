@@ -4,7 +4,14 @@ use crate::{
     gpu::{Gpu, Ptr},
 };
 use std::path::Path;
+#[path = "prefill.rs"]
+mod prefill;
 pub struct Engine {
+    cache: Ptr,
+    x: Ptr,
+    scratch: Ptr,
+    pub batch: usize,
+    checkpoint: Ptr,
     pub model: Model,
     pub ctx: usize,
     gpu: Gpu,
@@ -24,8 +31,15 @@ fn proj(g: &mut Gpu, w: Ptr, q: Ptr, y: Ptr, n: u32, m: u32) {
     )
 }
 impl Engine {
-    pub fn new(path: &Path, ctx: usize, requested: Option<usize>, threads: usize) -> Self {
-        assert!((1..=65536).contains(&ctx) && requested.is_none_or(|n| n <= 12));
+    pub fn new(
+        path: &Path,
+        ctx: usize,
+        requested: Option<usize>,
+        threads: usize,
+        batch: usize,
+        probe: bool,
+    ) -> Self {
+        assert!((1..=131072).contains(&ctx) && requested.is_none_or(|n| n <= 12));
         assert!(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("f16c"));
         let mut m = Model::load(path);
         let mut g = Gpu::new();
@@ -37,11 +51,13 @@ impl Engine {
                 + ctx * 20480
                 + tiles * 16 * 258 * 4
                 + (32 << 20)
+                + prefill::bytes(batch, ctx)
+                + if probe { 4 * STATE } else { 0 }
         };
         let ngpu = requested.unwrap_or_else(|| {
             (0usize..=10)
                 .rev()
-                .find(|&n| estimate(n) + (160 << 20) < free)
+                .find(|&n| estimate(n) + (150 << 20) < free)
                 .unwrap_or(0)
         });
         let need = estimate(ngpu);
@@ -85,6 +101,8 @@ impl Engine {
         let result = alloc(2);
         let cache = g.alloc(ctx * 20480);
         let state = g.alloc(STATE * 4);
+        let scratch = g.alloc(prefill::bytes(batch, ctx));
+        let checkpoint = if probe { g.alloc(STATE * 4) } else { 0 };
         let mut graphs = vec![];
         macro_rules! run { ($name:expr,$grid:expr,$block:expr,$($arg:expr),+)=>{g.launch($name,($grid) as u32,1,$block,&mut[$($arg as u64),+])} }
         macro_rules! quant {
@@ -158,10 +176,10 @@ impl Engine {
                     kv
                 );
                 g.launch(
-                    "attention",
+                    if ctx > 8192 { "grouped" } else { "attention" },
                     tiles as u32,
-                    16,
-                    128,
+                    if ctx > 8192 { 2 } else { 16 },
+                    if ctx > 8192 { 256 } else { 128 },
                     &mut [pos, temp, kv, partial],
                 );
                 run!("merge", 16, 256, pos, partial, qkv, aux, tiles);
@@ -280,6 +298,11 @@ impl Engine {
         );
         let engine = Self {
             model: m,
+            cache,
+            x,
+            scratch,
+            batch,
+            checkpoint,
             ctx,
             gpu: g,
             pool,
@@ -291,7 +314,8 @@ impl Engine {
         engine
     }
     pub fn reset(&self) {
-        self.gpu.upload(self.state, &vec![0; STATE * 4]);
+        self.gpu.clear(self.state, STATE);
+        self.gpu.sync();
     }
     pub fn threads(&mut self, n: usize) {
         self.pool = Pool::new(self.model.map.clone(), n);

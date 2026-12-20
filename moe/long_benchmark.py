@@ -1,0 +1,87 @@
+"""Time one continuous inventory prompt and fixed-length greedy branches."""
+import argparse
+import csv
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+TARGET = ROOT / 'target'
+
+
+def summarize(log):
+    prefills = {}
+    for pos, seconds in re.findall(r'prefill (\d+)/\d+ ([\d.]+)s', log):
+        prefills[int(pos)] = float(seconds)
+    probes = re.findall(r'probe at (\d+): (\d+) steps in ([\d.]+)s', log)
+    final = re.search(r'prompt (\d+) in .*?decode (\d+) in ([\d.]+)s', log)
+    if not final:
+        raise ValueError('No final timing record')
+    last, elapsed = 0, 0.0
+    for pos, steps, seconds in [*probes, final.groups()]:
+        pos = int(pos)
+        total = prefills[pos]
+        yield [pos, total, round(pos / total, 2), round((pos-last)/(total-elapsed), 2),
+               int(steps), float(seconds), round(int(steps)/max(float(seconds), .001), 2)]
+        last, elapsed = pos, total
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--ctx', type=int, default=102400)
+    parser.add_argument('--batch', type=int, default=5120)
+    parser.add_argument('--records', type=int, default=3702)
+    parser.add_argument('--probe', default='30000,50000,75000', help='comma-separated positions or none')
+    parser.add_argument('--tokens', type=int, default=96)
+    parser.add_argument('--model', type=Path)
+    parser.add_argument('--profile', action='store_true')
+    parser.add_argument('--summarize', action='store_true', help='read existing target/our-long files')
+    args = parser.parse_args()
+    logfile = TARGET / 'our-long.log'
+    output = TARGET / 'our-long.txt'
+    if not args.summarize:
+        subprocess.run([sys.executable, 'inventory.py', str(args.records)], cwd=ROOT, check=True)
+        cmd = [str(TARGET / 'release/warp-moe.exe'), '--ctx', str(args.ctx),
+               '--batch', str(args.batch), '-n', str(args.tokens),
+               '--file', str(TARGET / f'ledger-{args.records}.txt')]
+        if args.probe != 'none':
+            cmd.extend(['--probe', args.probe])
+        if args.profile:
+            cmd.append('--profile')
+        if args.model:
+            cmd.extend(['--model', str(args.model)])
+        with output.open('wb') as out, logfile.open('wb') as err:
+            with subprocess.Popen(cmd, stdout=out, stderr=subprocess.PIPE) as proc:
+                for line in proc.stderr:
+                    err.write(line)
+                    err.flush()
+                    print(line.decode(errors='replace').rstrip(), flush=True)
+                if proc.wait():
+                    raise SystemExit(proc.returncode)
+    log = logfile.read_text(encoding='utf8')
+    rows = list(summarize(log))
+    samples = re.findall(r'^seconds .*?\] \[([\d., ]+)\]\s+prefill (\d+)/', log, re.M)
+    if samples:
+        with (TARGET / 'our-long-stages.csv').open('w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(['position', 'dense_recurrent_s', 'attention_s', 'transfer_s',
+                             'gpu_experts_s', 'cpu_experts_s'])
+            for fields, pos in samples:
+                writer.writerow([int(pos), *(float(v) for v in fields.split(','))])
+    with logfile.with_suffix('.csv').open('w', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(['position', 'prompt_s', 'prompt_tok_s', 'interval_tok_s',
+                         'decode_tokens', 'decode_s', 'decode_tok_s'])
+        writer.writerows(rows)
+    answer = output.read_text(encoding='utf8').strip()
+    print(answer)
+    first = next((s.strip() for s in answer.splitlines()
+                  if s.strip() and not s.strip().startswith('```')), '')
+    if first.lower() != 'marigold':
+        raise SystemExit('First-line recall failed. See target/our-long.txt')
+    print('PASS first-line keyword recall')
+
+
+if __name__ == '__main__':
+    main()

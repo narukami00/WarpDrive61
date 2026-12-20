@@ -1,0 +1,310 @@
+//! Layer-major prompt evaluation. Decode graphs own separate scratch, but both
+//! paths write the same recurrent state and absolute-position KV cache.
+use super::*;
+use std::time::Instant;
+const STREAM: usize = 192;
+fn staging(batch: usize, ctx: usize) -> usize {
+    if batch >= STREAM {
+        210 << 20
+    } else {
+        (80 * 16 * ctx.next_multiple_of(1024)).min(210 << 20)
+    }
+}
+pub(super) fn bytes(batch: usize, ctx: usize) -> usize {
+    (1 << 16) + batch * 32000 * 4 + staging(batch, ctx)
+}
+impl Engine {
+    pub fn probe(&self, mut id: u32, pos: usize, n: usize) {
+        assert!(self.checkpoint != 0 && pos + n <= self.ctx);
+        self.gpu.copy(self.checkpoint, self.state, 4 * STATE);
+        self.gpu.sync();
+        let start = Instant::now();
+        for j in 0..n {
+            id = self.step(id, pos + j, true);
+        }
+        let s = start.elapsed().as_secs_f64();
+        // Probe keys at and beyond pos are overwritten before any later query sees them.
+        self.gpu.copy(self.state, self.checkpoint, 4 * STATE);
+        self.gpu.sync();
+        eprintln!(
+            "probe at {pos}: {n} steps in {s:.3}s ({:.2} tok/s)",
+            n as f64 / s
+        );
+    }
+
+    pub fn prefill(&mut self, tokens: &[u32], pos: usize, predict: bool, profile: bool) -> u32 {
+        let b = tokens.len();
+        assert!(b > 0 && b <= self.batch && pos + b <= self.ctx);
+        if b <= 3 {
+            let mut id = 0;
+            for (j, &t) in tokens.iter().enumerate() {
+                id = self.step(t, pos + j, predict && j + 1 == b);
+            }
+            return id;
+        }
+        let g = &mut self.gpu;
+        let mut next = self.scratch;
+        let mut alloc = |n: usize| {
+            let p = next;
+            next += (n * 4).next_multiple_of(256) as u64;
+            p
+        };
+        let x = alloc(2048 * b);
+        let norm = alloc(2048 * b);
+        let packed = alloc(1280 * b);
+        // Attention and expert evaluation are disjoint. Reuse all large buffers.
+        let ex = alloc(16384 * b);
+        let qkv = ex;
+        let gate = qkv + (8192 * 4 * b) as u64;
+        let k = gate;
+        let v = k + (512 * 4 * b) as u64;
+        let temp = gate + (4096 * 4 * b) as u64;
+        let eg = alloc(4096 * b);
+        let eu = alloc(4096 * b);
+        let out = eu;
+        let aux = eg;
+        let alpha = alloc(32 * b);
+        let beta = alloc(32 * b);
+        let route = alloc(256 * b);
+        let share = alloc(b);
+        let ids = alloc(b * 16);
+        let queues = alloc(b * 256);
+        let counts = alloc(256);
+        let max_tiles = 256 + b.div_ceil(4);
+        let tiles = alloc(max_tiles + 1);
+        let position = alloc(1);
+        let capacity = staging(self.batch, self.ctx);
+        let stage = alloc(capacity / 4);
+        assert!(next - self.scratch <= bytes(self.batch, self.ctx) as u64);
+        let mut host = vec![0f32; 2048 * b];
+        let mut embedding = [0.; 2052];
+        for (row, &t) in host.as_chunks_mut::<2048>().0.iter_mut().zip(tokens) {
+            self.model.embed(t, &mut embedding);
+            row.copy_from_slice(&embedding[..2048]);
+        }
+        g.floats(x, &host);
+        g.floats(position, &[pos as f32]);
+        let mut selected = vec![0.; 16 * b];
+        let mut recurrent = 0;
+        let mut times = [0.; 5];
+        let mut last = Instant::now();
+        let mut mark = |g: &Gpu, i: usize| {
+            if profile {
+                g.sync();
+                times[i] += last.elapsed().as_secs_f64();
+                last = Instant::now()
+            }
+        };
+        macro_rules! launch { ($name:expr,$grid:expr,$y:expr,$block:expr,$($arg:expr),+)=>{g.launch($name,($grid) as u32,($y) as u32,$block,&mut[$($arg as u64),+])} }
+        macro_rules! quant {
+            ($src:expr,$n:expr,$rows:expr) => {
+                launch!("quant_rows", $rows, $n / 256, 256, $src, packed, $n)
+            };
+        }
+        for i in 0..40 {
+            let get = |name: &str| self.model.ts[&format!("blk.{i}.{name}")];
+            let weight = |name: &str| get(&format!("{name}.weight"));
+            let w = |name: &str| weight(name).p;
+            macro_rules! mm {
+                ($name:expr,$dst:expr) => {{
+                    let t = weight($name);
+                    let [n, m, _] = t.shape;
+                    launch!(
+                        "mm8",
+                        m / 64,
+                        b.div_ceil(64),
+                        128,
+                        t.p,
+                        packed,
+                        $dst,
+                        m,
+                        n,
+                        b
+                    );
+                }};
+            }
+            launch!("rms", 1, b, 256, x, w("attn_norm"), norm, 0);
+            quant!(norm, 2048, b);
+            if i % 4 != 3 {
+                let h = self.state + recurrent * (4096 * 128 + 3 * 8192) * 4;
+                recurrent += 1;
+                mm!("attn_qkv", qkv);
+                mm!("attn_gate", gate);
+                launch!("mvf", 8, b, 128, w("ssm_alpha"), norm, alpha);
+                launch!("mvf", 8, b, 128, w("ssm_beta"), norm, beta);
+                launch!("scan_conv", 32, 1, 256, qkv, w("ssm_conv1d"), h, b);
+                launch!("l2", 32, b, 128, qkv);
+                launch!(
+                    "scan_delta",
+                    512,
+                    1,
+                    256,
+                    h + 3 * 8192 * 4,
+                    qkv,
+                    get("ssm_a").p,
+                    get("ssm_dt.bias").p,
+                    alpha,
+                    beta,
+                    temp,
+                    b
+                );
+                launch!("gated_norm", 32, b, 128, temp, w("ssm_norm"), gate);
+                quant!(temp, 4096, b);
+                mm!("ssm_out", out);
+            } else {
+                let kv = self.cache + (i / 4 * self.ctx * 2048) as u64;
+                mm!("attn_q", qkv);
+                mm!("attn_k", k);
+                mm!("attn_v", v);
+                launch!(
+                    "heads",
+                    18,
+                    b,
+                    256,
+                    position,
+                    w("attn_q_norm"),
+                    w("attn_k_norm"),
+                    qkv,
+                    k,
+                    v,
+                    temp,
+                    kv
+                );
+                mark(g, 0);
+                let pitch = (pos + b).next_multiple_of(1024);
+                let step = (capacity / (80 * pitch)).min(256) / 16 * 16;
+                for j in (0..b).step_by(step) {
+                    let n = step.min(b - j);
+                    let groups = n.div_ceil(16) * 2;
+                    let partial = stage + (groups * 128 * pitch * 4) as u64;
+                    let a = (j * 4096 * 4) as u64;
+                    launch!(
+                        "scores",
+                        pitch / 128,
+                        groups,
+                        256,
+                        pos + j,
+                        n,
+                        temp + a,
+                        kv,
+                        stage,
+                        pitch
+                    );
+                    launch!("normalize", groups * 128, 1, 1024, pos + j, n, stage, pitch);
+                    launch!(
+                        "values",
+                        pitch / 512,
+                        groups,
+                        256,
+                        pos + j,
+                        n,
+                        stage,
+                        kv,
+                        partial,
+                        pitch
+                    );
+                    launch!(
+                        "combine",
+                        n * 16,
+                        1,
+                        256,
+                        pos + j,
+                        n,
+                        partial,
+                        aux + a,
+                        pitch,
+                        qkv + a * 2
+                    );
+                }
+                mark(g, 1);
+                quant!(aux, 4096, b);
+                mm!("attn_output", out);
+            }
+            launch!("rms", 1, b, 256, x, w("post_attention_norm"), norm, out);
+            launch!("mvf", 64, b, 128, w("ffn_gate_inp"), norm, route);
+            launch!("route", 1, b, 256, route, ids);
+            launch!(
+                "shared_gate",
+                1,
+                b,
+                256,
+                w("ffn_gate_inp_shexp"),
+                norm,
+                share
+            );
+            quant!(norm, 2048, b);
+            mm!("ffn_gate_shexp", eg);
+            mm!("ffn_up_shexp", eu);
+            launch!("gated", 2 * b, 1, 256, eg, eu);
+            quant!(eg, 512, b);
+            mm!("ffn_down_shexp", out);
+            launch!("shared_add", 8, b, 256, x, out, share);
+            mark(g, 0);
+            let weights = [
+                weight("ffn_gate_exps"),
+                weight("ffn_up_exps"),
+                weight("ffn_down_exps"),
+            ];
+            if weights[0].p == 0 && b < STREAM {
+                g.read(norm, &mut host);
+                g.read(ids, &mut selected);
+                self.pool.batch(weights, &mut host, &selected);
+                g.floats(out, &host);
+                launch!("residual", 8 * b, 1, 256, x, out);
+                mark(g, 4);
+            } else {
+                g.clear(counts, 256);
+                g.clear(tiles, 1);
+                launch!("enqueue", b.div_ceil(32), 1, 256, ids, queues, counts, b);
+                launch!("make_tiles", 1, 1, 256, counts, tiles);
+                quant!(norm, 2048, b);
+                for (j, t) in weights.into_iter().enumerate() {
+                    if j == 2 {
+                        launch!("gated", 16 * b, 1, 256, eg, eu);
+                        quant!(eg, 512, b * 8);
+                    }
+                    let [n, m, _] = t.shape;
+                    let p = if t.p == 0 {
+                        mark(g, 3);
+                        assert!(t.len <= capacity);
+                        g.upload(stage, t.bytes(&self.model.map));
+                        mark(g, 2);
+                        stage
+                    } else {
+                        t.p
+                    };
+                    let dst = [eg, eu, ex][j];
+                    launch!(
+                        &format!("mm{}", t.kind),
+                        m / 64,
+                        max_tiles,
+                        128,
+                        p,
+                        packed,
+                        dst,
+                        m,
+                        n,
+                        b,
+                        queues,
+                        counts,
+                        tiles
+                    );
+                }
+                launch!("add_experts", 8, b, 256, x, ex, ids);
+                mark(g, 3);
+            }
+        }
+        g.copy(self.x, x + ((b - 1) * 8192) as u64, 8192);
+        g.sync();
+        if profile {
+            eprintln!("seconds [dense+recurrent, attention, transfer, GPU experts, CPU experts] {times:.3?}");
+        }
+        if !predict {
+            return 0;
+        }
+        let mut result = [0.; 2064];
+        g.run(self.head, &embedding, &mut result);
+        assert!(result[1].is_finite() && result[1] > -1e20, "invalid logits");
+        result[0] as u32
+    }
+}

@@ -23,6 +23,8 @@ extern "system" {
     fn cuMemFreeHost(p: *mut u8) -> i32;
     fn cuMemcpyDtoHAsync_v2(p: *mut u8, s: Ptr, n: usize, stream: Handle) -> i32;
     fn cuMemcpyHtoDAsync_v2(p: Ptr, s: *const u8, n: usize, stream: Handle) -> i32;
+    fn cuMemsetD32Async(p: Ptr, value: u32, n: usize, stream: Handle) -> i32;
+    fn cuMemcpyDtoDAsync_v2(p: Ptr, s: Ptr, n: usize, stream: Handle) -> i32;
     fn cuStreamCreate(h: *mut Handle, flags: u32) -> i32;
     fn cuStreamSynchronize(h: Handle) -> i32;
     fn cuLaunchKernel(
@@ -126,6 +128,28 @@ impl Gpu {
     pub fn upload(&self, p: Ptr, v: &[u8]) {
         unsafe {
             check(cuMemcpyHtoDAsync_v2(p, v.as_ptr(), v.len(), self.stream));
+            self.sync()
+        }
+    }
+    pub fn copy(&self, dst: Ptr, src: Ptr, n: usize) {
+        unsafe { check(cuMemcpyDtoDAsync_v2(dst, src, n, self.stream)) }
+    }
+    pub fn clear(&self, p: Ptr, n: usize) {
+        unsafe { check(cuMemsetD32Async(p, 0, n, self.stream)) }
+    }
+    pub fn floats(&self, p: Ptr, v: &[f32]) {
+        self.upload(p, unsafe {
+            std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v))
+        })
+    }
+    pub fn read(&self, p: Ptr, v: &mut [f32]) {
+        unsafe {
+            check(cuMemcpyDtoHAsync_v2(
+                v.as_mut_ptr().cast(),
+                p,
+                std::mem::size_of_val(v),
+                self.stream,
+            ));
             self.sync()
         }
     }

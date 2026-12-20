@@ -11,7 +11,7 @@ use std::{
 fn main() {
     let mut path=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF-MTP/Cyber-Tiel-Coder-35B-A3B-MTP-UD-Q4_K_XL.gguf");
     let mut args = std::env::args().skip(1);
-    let mut ctx = 8192;
+    let mut ctx: usize = 8192;
     let mut n = 128usize;
     let mut threads = vec![8usize];
     let mut gpu_layers = None;
@@ -20,8 +20,28 @@ fn main() {
     let mut raw = false;
     let mut inspect = false;
     let mut warm = true;
+    let mut batches = Vec::<usize>::new();
+    let mut probes: Vec<usize> = vec![];
+    let mut profile = false;
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--batch" => {
+                batches = args
+                    .next()
+                    .unwrap()
+                    .split(',')
+                    .map(|s| s.parse().expect("invalid batch"))
+                    .collect()
+            }
+            "--profile" => profile = true,
+            "--probe" => {
+                probes = args
+                    .next()
+                    .unwrap()
+                    .split(',')
+                    .map(|s| s.parse::<usize>().unwrap())
+                    .collect()
+            }
             "--model" => path = args.next().unwrap().into(),
             "--ctx" => ctx = args.next().unwrap().parse().unwrap(),
             "--gpu-layers" => gpu_layers = Some(args.next().unwrap().parse().unwrap()),
@@ -41,7 +61,7 @@ fn main() {
             "-p" | "--prompt" => prompt = args.next(),
             "--file" => prompt = Some(std::fs::read_to_string(args.next().unwrap()).unwrap()),
             _ => {
-                println!("warp-moe [--model PATH] [--ctx 8192] [--gpu-layers COUNT] [--threads 8] [-n 128] [-p TEXT | --file PATH] [--lazy] [--raw] [--repeat N] [--tokens]");
+                println!("warp-moe [--model PATH] [--ctx 8192] [--batch N] [--profile] [--probe 30000,50000,75000] [--gpu-layers COUNT] [--threads 8] [-n 128] [-p TEXT | --file PATH] [--lazy] [--raw] [--repeat N] [--tokens]");
                 return;
             }
         }
@@ -72,7 +92,33 @@ fn main() {
         );
         repeat = threads.len();
     }
-    let mut e = engine::Engine::new(&path, ctx, gpu_layers, threads[0]);
+    if batches.is_empty() {
+        batches.push(
+            if ctx > 8192 || prompt.as_ref().is_some_and(|p| p.len() > 512) {
+                5120
+            } else {
+                128
+            },
+        );
+    }
+    assert!(batches.iter().all(|v| (1..=8192).contains(v)));
+    if batches.len() > 1 {
+        assert!(
+            prompt.is_some() && threads.len() == 1 && repeat == 1,
+            "use a single -p prompt with a batch sweep"
+        );
+        repeat = batches.len();
+    }
+    let batch = *batches.iter().max().unwrap();
+    assert!(probes.is_empty() || (prompt.is_some() && probes.windows(2).all(|w| w[0] < w[1])));
+    let mut e = engine::Engine::new(
+        &path,
+        ctx,
+        gpu_layers,
+        threads[0],
+        batch,
+        !probes.is_empty(),
+    );
     if warm {
         e.model.warm();
     }
@@ -87,6 +133,14 @@ fn main() {
             let n = threads[threads.len() - repeat];
             e.threads(n);
             eprintln!("CPU thread sweep: {n}");
+        }
+        let limit = if batches.len() > 1 {
+            batches[batches.len() - repeat]
+        } else {
+            batch
+        };
+        if batches.len() > 1 {
+            eprintln!("Prefill batch sweep: {limit}");
         }
         let mut input = String::new();
         if let Some(ref s) = prompt {
@@ -129,21 +183,41 @@ fn main() {
             }
             std::process::exit(2)
         }
-        let start = Instant::now();
+        assert!(
+            probes.last().is_none_or(|&p| p < ids.len() && p + n <= ctx) && !probes.contains(&0),
+            "invalid probe or no room for its output"
+        );
+        let mut pre = 0.;
         let mut id = 0;
-        for (j, t) in ids.iter().enumerate() {
-            id = e.step(*t, pos, j + 1 == ids.len());
-            pos += 1;
-            if j == 0 || (j + 1) % 128 == 0 {
-                eprintln!(
-                    "prefill {}/{} {:.2}s",
-                    j + 1,
-                    ids.len(),
-                    start.elapsed().as_secs_f64()
-                );
+        let mut done = 0;
+        for end in probes.iter().copied().chain(std::iter::once(ids.len())) {
+            assert!(
+                done < end && end <= ids.len(),
+                "probes must be inside the prompt"
+            );
+            while done < end {
+                let left = end - done;
+                // Balance each interval to avoid streaming a layer for a tiny tail.
+                let count = left.div_ceil(left.div_ceil(limit));
+                let now = Instant::now();
+                id = e.prefill(&ids[done..done + count], pos, done + count == end, profile);
+                let dt = now.elapsed().as_secs_f64();
+                done += count;
+                pos += count;
+                pre += dt;
+                if limit >= 32 || done % 128 == 0 || done == end {
+                    eprintln!(
+                        "prefill {done}/{} {pre:.3}s ({:.2} tok/s, latest {:.2})",
+                        ids.len(),
+                        done as f64 / pre,
+                        count as f64 / dt
+                    );
+                }
+            }
+            if end < ids.len() {
+                e.probe(id, pos, n);
             }
         }
-        let pre = start.elapsed().as_secs_f64();
         let mut steps = 0;
         let mut buf = vec![];
         if chat {
@@ -151,7 +225,7 @@ fn main() {
         }
         let start = Instant::now();
         while steps < n && pos < ctx && !matches!(id, 248044..=248046) {
-            buf.extend(v.bytes(id));
+            buf.extend(e.model.vocab.bytes(id));
             if let Ok(s) = std::str::from_utf8(&buf) {
                 print!("{s}");
                 io::stdout().flush().unwrap();
@@ -174,3 +248,6 @@ fn main() {
         }
     }
 }
+
+#[cfg(test)]
+mod cuda_tests;

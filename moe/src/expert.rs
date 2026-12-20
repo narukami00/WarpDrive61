@@ -20,30 +20,57 @@ struct Block {
     sum: [i16; 16],
     d: f32,
 }
+// The model loader checks AVX2. Keep the same per-256 maximum and
+// ties-to-even quantization as the scalar reference.
 fn quant(x: &[f32]) -> Vec<Block> {
     x.as_chunks::<256>()
         .0
         .iter()
-        .map(|a| {
-            let peak = a.iter().fold(0f32, |s, v| s.max(v.abs()));
-            let mul = if peak > 0. { 127. / peak } else { 0. };
-            let mut b = Block {
-                q: [0; 256],
-                sum: [0; 16],
-                d: peak / 127.,
-            };
-            for (j, t) in a.as_chunks::<16>().0.iter().enumerate() {
-                let mut sum = 0;
-                for (i, v) in t.iter().enumerate() {
-                    let q = (v * mul).round_ties_even() as i8;
-                    b.q[j * 16 + i] = q;
-                    sum += q as i16;
-                }
-                b.sum[j] = sum;
-            }
-            b
-        })
+        .map(|a| unsafe { quant_block(a) })
         .collect()
+}
+#[inline(always)]
+unsafe fn quant_block(a: &[f32; 256]) -> Block {
+    let abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+    let mut peak = _mm256_setzero_ps();
+    for i in 0..32 {
+        let x = _mm256_loadu_ps(a.as_ptr().add(i * 8));
+        peak = _mm256_max_ps(peak, _mm256_and_ps(x, abs));
+    }
+    let mut max = _mm_max_ps(
+        _mm256_castps256_ps128(peak),
+        _mm256_extractf128_ps::<1>(peak),
+    );
+    max = _mm_max_ps(max, _mm_movehl_ps(max, max));
+    let d = _mm_cvtss_f32(_mm_max_ss(max, _mm_shuffle_ps::<0x55>(max, max)));
+    let factor = _mm256_set1_ps(if d > 0. { 127. / d } else { 0. });
+    let mut b = Block {
+        q: [0; 256],
+        sum: [0; 16],
+        d: d / 127.,
+    };
+    for i in 0..8 {
+        let cvt = |j: usize| {
+            _mm256_cvtps_epi32(_mm256_mul_ps(
+                factor,
+                _mm256_loadu_ps(a.as_ptr().add(32 * i + j)),
+            ))
+        };
+        let lo = _mm256_packs_epi32(cvt(0), cvt(8));
+        let hi = _mm256_packs_epi32(cvt(16), cvt(24));
+        let q = _mm256_permutevar8x32_epi32(
+            _mm256_packs_epi16(lo, hi),
+            _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7),
+        );
+        _mm256_store_si256(b.q.as_mut_ptr().add(32 * i).cast(), q);
+        let sums = _mm256_maddubs_epi16(_mm256_set1_epi8(1), q);
+        let pair = _mm256_madd_epi16(sums, _mm256_set1_epi16(1));
+        let t = _mm256_add_epi32(pair, _mm256_srli_si256::<8>(pair));
+        let t = _mm256_add_epi32(t, _mm256_srli_si256::<4>(t));
+        b.sum[2 * i] = _mm256_extract_epi32::<0>(t) as i16;
+        b.sum[2 * i + 1] = _mm256_extract_epi32::<4>(t) as i16;
+    }
+    b
 }
 #[inline(always)]
 unsafe fn hsum(x: __m256i) -> i32 {
@@ -186,7 +213,105 @@ fn work(job: &Job, map: &Map, lane: usize, n: usize) -> Box<[f32; 2048]> {
     }
     sum
 }
-type Worker = (Sender<Arc<Job>>, Receiver<Box<[f32; 2048]>>);
+
+// Keep adjacent routes through the same expert together. A worker loads one
+// compressed block for up to four tokens before advancing to the next block.
+fn project_group<const K: usize, const N: usize, const L: usize, const M: usize>(
+    w: &[u8],
+    x: [&[Block]; L],
+    out: &mut [[f32; M]; L],
+) {
+    let bytes = match K {
+        12 => 144,
+        13 => 176,
+        14 => 210,
+        _ => unreachable!(),
+    };
+    assert_eq!(w.len(), M * N * bytes);
+    for (row, data) in w.chunks_exact(N * bytes).enumerate() {
+        let mut sum = [0.; L];
+        for (k, block) in data.chunks_exact(bytes).enumerate() {
+            let ptr = block.as_ptr();
+            for j in 0..L {
+                sum[j] += unsafe { dot::<K>(ptr, &x[j][k]) };
+            }
+        }
+        for j in 0..L {
+            out[j][row] = sum[j];
+        }
+    }
+}
+fn batch_mv<const N: usize, const L: usize, const M: usize>(
+    t: Tensor,
+    map: &Map,
+    id: usize,
+    x: [&[Block]; L],
+    out: &mut [[f32; M]; L],
+) {
+    let size = t.len / 256;
+    let w = &t.bytes(map)[id * size..(id + 1) * size];
+    match t.kind {
+        12 => project_group::<12, N, L, M>(w, x, out),
+        13 => project_group::<13, N, L, M>(w, x, out),
+        14 => project_group::<14, N, L, M>(w, x, out),
+        _ => unreachable!(),
+    }
+}
+use std::sync::atomic::{AtomicUsize, Ordering};
+struct Group {
+    weights: [Tensor; 3],
+    input: Vec<Block>,
+    tasks: Vec<(usize, Vec<usize>)>,
+    cursor: AtomicUsize,
+}
+type Partials = Vec<(usize, Box<[f32; 2048]>)>;
+fn apply<const L: usize>(job: &Group, map: &Map, id: usize, slots: &[usize], parts: &mut Partials) {
+    let x = std::array::from_fn(|i| &job.input[slots[i] / 8 * 8..][..8]);
+    let mut gate = [[0.; 512]; L];
+    let mut up = [[0.; 512]; L];
+    batch_mv::<8, L, 512>(job.weights[0], map, id, x, &mut gate);
+    batch_mv::<8, L, 512>(job.weights[1], map, id, x, &mut up);
+    for j in 0..L {
+        for i in 0..512 {
+            let a = gate[j][i];
+            gate[j][i] = a / (1. + (-a).exp()) * up[j][i];
+        }
+    }
+    let h = quant(gate.as_flattened());
+    let mut down = [[0.; 2048]; L];
+    batch_mv::<2, L, 2048>(
+        job.weights[2],
+        map,
+        id,
+        std::array::from_fn(|j| &h[j * 2..][..2]),
+        &mut down,
+    );
+    for (slot, v) in slots.iter().zip(down) {
+        parts.push((*slot, Box::new(v)));
+    }
+}
+fn grouped(job: &Group, map: &Map) -> Partials {
+    let mut parts = vec![];
+    while let Some((id, slots)) = job.tasks.get(job.cursor.fetch_add(1, Ordering::Relaxed)) {
+        match slots.len() {
+            1 => apply::<1>(job, map, *id, slots, &mut parts),
+            2 => apply::<2>(job, map, *id, slots, &mut parts),
+            4 => apply::<4>(job, map, *id, slots, &mut parts),
+            _ => unreachable!(),
+        }
+    }
+    parts
+}
+enum Task {
+    One(Arc<Job>),
+    Batch(Arc<Group>),
+}
+enum Reply {
+    One(Box<[f32; 2048]>),
+    Batch(Partials),
+}
+type Worker = (Sender<Task>, Receiver<Reply>);
+
 pub struct Pool {
     map: Arc<Map>,
     threads: Vec<Worker>,
@@ -196,12 +321,16 @@ impl Pool {
         assert!((1..=8).contains(&n));
         let threads = (1..n)
             .map(|i| {
-                let (tx, rx) = mpsc::channel::<Arc<Job>>();
+                let (tx, rx) = mpsc::channel::<Task>();
                 let (ret, done) = mpsc::channel();
                 let model = map.clone();
                 thread::spawn(move || {
                     while let Ok(job) = rx.recv() {
-                        if ret.send(work(&job, &model, i, n)).is_err() {
+                        let reply = match job {
+                            Task::One(j) => Reply::One(work(&j, &model, i, n)),
+                            Task::Batch(j) => Reply::Batch(grouped(&j, &model)),
+                        };
+                        if ret.send(reply).is_err() {
                             break;
                         }
                     }
@@ -211,6 +340,49 @@ impl Pool {
             .collect();
         Self { map, threads }
     }
+    pub fn batch(&self, weights: [Tensor; 3], x: &mut [f32], ids: &[f32]) {
+        let mut by_expert = vec![vec![]; 256];
+        for (row, v) in ids.as_chunks::<16>().0.iter().enumerate() {
+            for i in 0..8 {
+                by_expert[v[i] as usize].push(row * 8 + i);
+            }
+        }
+        let mut tasks = vec![];
+        for (id, mut slots) in by_expert.into_iter().enumerate() {
+            for count in [4, 2, 1] {
+                while slots.len() >= count {
+                    tasks.push((id, slots.split_off(slots.len() - count)));
+                }
+            }
+        }
+        tasks.sort_by_key(|(_, s)| std::cmp::Reverse(s.len()));
+        let job = Arc::new(Group {
+            weights,
+            input: quant(x),
+            tasks,
+            cursor: AtomicUsize::new(0),
+        });
+        for (tx, _) in &self.threads {
+            tx.send(Task::Batch(job.clone())).unwrap();
+        }
+        let mut parts = grouped(&job, &self.map);
+        for (_, rx) in &self.threads {
+            let Reply::Batch(other) = rx.recv().unwrap() else {
+                unreachable!()
+            };
+            parts.extend(other);
+        }
+        // Merge in top-k order regardless of which worker took each group.
+        parts.sort_unstable_by_key(|p| p.0);
+        x.fill(0.);
+        for (slot, v) in parts {
+            let row = slot / 8;
+            let scale = ids[row * 16 + 8 + slot % 8];
+            for (dst, a) in x[row * 2048..][..2048].iter_mut().zip(v.iter()) {
+                *dst += a * scale;
+            }
+        }
+    }
     pub fn eval(&self, weights: [Tensor; 3], input: &[f32; 2064], out: &mut [f32; 2052]) {
         let job = Arc::new(Job {
             weights,
@@ -218,11 +390,13 @@ impl Pool {
             route: input[2048..].try_into().unwrap(),
         });
         for (tx, _) in &self.threads {
-            tx.send(job.clone()).unwrap();
+            tx.send(Task::One(job.clone())).unwrap();
         }
         let mut v = work(&job, &self.map, 0, self.threads.len() + 1);
         for (_, rx) in &self.threads {
-            let a = rx.recv().unwrap();
+            let Reply::One(a) = rx.recv().unwrap() else {
+                unreachable!()
+            };
             for j in 0..2048 {
                 v[j] += a[j];
             }
@@ -309,6 +483,26 @@ mod tests {
         check::<12>();
         check::<13>();
         check::<14>();
+    }
+    #[test]
+    fn quant_matches_scalar() {
+        let mut data = [0.; 256];
+        for seed in 0..100 {
+            for (i, x) in data.iter_mut().enumerate() {
+                *x = (((seed + 7) * (i + 19) * 117) % 509) as f32 * 0.5 - 127.;
+            }
+            data[seed] = 127. + (seed % 2) as f32 * 51.5;
+            let peak = data.iter().fold(0f32, |s, v| s.max(v.abs()));
+            let block = quant(&data);
+            let mut sums = [0i16; 16];
+            for (i, x) in data.iter().enumerate() {
+                let expected = (x * (127. / peak)).round_ties_even() as i8;
+                assert_eq!(block[0].q[i], expected);
+                sums[i / 16] += expected as i16;
+            }
+            assert_eq!(sums, block[0].sum);
+            assert_eq!(block[0].d, peak / 127.);
+        }
     }
     #[test]
     fn zero_block() {
