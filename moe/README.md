@@ -27,7 +27,8 @@ The launcher builds on first use. By default it looks for the model under `pecul
 | `--tokens` | Check tokenizer round trips and print prompt IDs without launching CUDA. |
 | `--batch 5120` | Maximum tokens per prefill chunk, from 1 to 8,192. Use 1 for the original sequential prompt path. Larger chunks reserve more VRAM. Comma-separated values sweep batch limits on a single prompt with placement fixed for the largest limit. |
 | `--probe 30000,50000,75000` | One-shot benchmark. Generate and discard `-n` greedy steps at each listed prefix before continuing the original prompt. Positions must be strictly increasing and inside the prompt. |
-| `--profile` | Synchronize at stage boundaries to time prompt work. This adds overhead. |
+| `--profile` | Time prompt stages and CPU expert calls during generation. This adds synchronization and timer overhead. |
+| `--compare-decode` | Benchmark both long-context attention kernels at each probe and after the full prompt. Requires a one-shot prompt and a context above 8,192. Reserve `-n` free positions after the prompt. |
 | `--repeat 2` | Reprocess a one-shot prompt with a fresh model state each time. |
 
 The default batch limit is 5,120 for contexts above 8,192 or one-shot inputs over 512 UTF-8 bytes. Otherwise the limit is 128 to keep room for resident experts. For a large paste into an 8K interactive session, pass `--batch 4096` at startup. The memory planner counts the entire cache, batch workspace and optional checkpoint before placing expert layers.
@@ -38,31 +39,40 @@ Use `/context` for position, `/reset` for a fresh conversation, and `/quit` to e
 
 ### A 100,006-token prompt
 
-Both runners read the same inventory with the same non-thinking chat envelope and a 102,400-position context on the P4000. Both returned `marigold` as the first answer line inside a Markdown fence. This tests one retrieval task. It does not measure overall coding quality.
+The P4000 processed the same 3,702-record inventory at each revision with a 102,400-position context. Each runner retrieved `marigold` from the first line. The three WarpDrive61 runs used a 5,120-token batch limit, four GPU expert layers, eight CPU threads, greedy decoding and the same FP16 cache. The full 96-token answer was byte-for-byte identical across the three WarpDrive61 runs. This checks one example of long-range retrieval. It does not establish general coding quality.
 
 | Runner | Prompt time | Prompt tokens/s | Generation tokens/s |
 |---|---:|---:|---:|
-| [WarpDrive61](results/long-102400.csv) | 640.31 s | 156.18 | 12.68 |
+| [Current attention](results/optimized-102400.csv) | 500.56 s | 199.79 | 14.69 |
+| [Before tile maxima](results/attention-102400.csv) | 518.06 s | 193.04 | 14.47 |
+| [Previous attention, 52bc3c2](results/long-102400.csv) | 640.31 s | 156.18 | 12.68 |
 | [llama.cpp build 13171](results/reference-102400.csv) | 985.99 s | 101.43 | 11.55 |
 
-WarpDrive61 kept four routed layers on the GPU and used a batch cap of 5,120. llama-completion used `--load-mode none -ngl 41 -ncmoe 38 -fa on -ub 512 -b 2048`. Both used eight CPU threads, greedy sampling and no draft model. This compares those configurations and their own timing counters. The reference counted 95 decode steps for 96 output tokens. WarpDrive61 measured 96 forward passes. The reference ran first and spent 78.01 s loading and the final WarpDrive61 run spent 22.84 s preparing with a warm file cache. All rates exclude loading. Some compilation and brief kernel checks took place during the reference run. Windows file caching and other processes can affect the results.
+The llama.cpp result comes from the previous benchmark session. It used `--load-mode none -ngl 41 -ncmoe 38 -fa on -ub 512 -b 2048`, eight threads and the same chat envelope. It counted 95 decode steps for the 96-token answer. WarpDrive61 counted 96. Both disabled draft decoding. The prompt timer excludes startup, tokenization, probe work and state snapshots. The profiled comparison reserved 6,994 MiB on the GPU, including the extra decode graphs and state snapshot. Other workloads and clock speeds can affect the numbers. Some compilation and kernel checks ran during the earlier reference session.
 
-| Input positions | Average prompt tokens/s so far | Prompt tokens/s since previous row | Generation tokens/s |
-|---:|---:|---:|---:|
-| 30,000 | 320.58 | 320.58 | 18.56 |
-| 50,000 | 244.85 | 180.78 | 16.53 |
-| 75,000 | 191.59 | 133.51 | 14.76 |
-| 100,006 | 156.18 | 100.49 | 12.68 |
+| Input positions | Cumulative prompt tokens/s | Prompt tokens/s since previous row | Previous decode | Current decode |
+|---:|---:|---:|---:|---:|
+| 30,000 | 355.47 | 355.47 | 17.08 | 17.84 |
+| 50,000 | 292.02 | 230.34 | 15.82 | 17.18 |
+| 75,000 | 237.16 | 172.39 | 13.84 | 15.81 |
+| 100,006 | 199.79 | 135.66 | 12.69 | 14.77 |
 
-The first three generation rates come from 96-step branches at intermediate positions in a single prompt. The last measures the actual answer. Only the complete prompt has a matching llama.cpp reference. See [benchmark method](#long-context-benchmark).
+The previous and current decode columns are [paired generation rates](results/paired-decode.csv) in tokens/s. The runner saves the recurrent state and executes four 96-step continuations at each position in the order previous, current, current, previous. It restores the same starting state between trials. Every predicted token ID matched across the four runs at each position. Both paths see the same prompt prefix and use the same CPU workers, resident weights, CUDA graph boundaries and vocabulary projection. Rates divide 192 steps by the combined time of two runs. These figures differ from the single actual response above. Only 100,006 positions have a matching llama.cpp reference.
 
-The [first pass](results/long-tile8.csv) used eight query positions per tile, a 6,144-token batch cap and three resident expert layers. It reached 149.54 prompt and 12.97 generation tokens/s at 100K. The final run doubled the query tile width and reduced workspace to keep another layer resident. It improved cumulative prefill at all four positions. Generation improved through 75K and fell by 0.29 tokens/s at 100K in this pair of runs. Several changes landed together, including the AVX2 activation quantizer, so the end-to-end difference cannot be attributed to any one change.
+### What changed in attention
 
-The [stage timings](results/long-stages.csv) show how the bottleneck shifts. In the last 5,001 tokens, attention alone took 45.88 s out of 55.31 s. Weight transfers took 2.58 s. Keeping more experts on the GPU can help generation and shorter prompts. At this depth the largest opportunity for faster prefill is reducing the cost of reading and attending to prior tokens. The cache remained FP16 and all prior positions were available.
+- For prompt processing, a transposed copy of the keys sits in temporary workspace when there is room. Short inputs read the native key layout. Queries use the same dimension order in both cases. Alternating shared-memory buffers let the next tile load while the GPU completes the preceding tile.
+- Each group of 16 lanes saves its maximum during score calculation. The softmax kernel reduces these maxima and computes a reciprocal sum. The value projection applies the normalization as it reads the scores. This avoids scanning all scores for the peak and writing an entire plane of normalized probabilities.
+- For generation above an 8K window, two warps share a 64-key tile across eight query heads. Each lane handles four value columns. The merge kernel divides each head into four blocks, preserving the summation order. The model weights, FP16 keys and values, FP32 score math, causal mask and number of visible positions are unchanged.
+- Across the long prompt, [attention time](results/optimized-stages.csv) fell from [460.96 seconds](results/long-stages.csv) to 314.94 seconds. The [intermediate result](results/attention-stages.csv) was 330.32 seconds. In the last 5,001 positions, attention used 30.63 of 39.96 seconds. CPU experts alone averaged 27.03 ms per generated token in the 100K paired run. For comparison, 50 tokens/s allows 20 ms for the entire step.
+
+The [isolated CUDA comparison](results/attention-kernels.csv) checked 745,472 FP32 outputs across six lengths from 1,025 to 131,072 positions. All matched bit-for-bit, including partial tiles, zero queries and high-magnitude queries. At 100,006 positions the median per-layer time went from 2.65 to 1.74 ms for decode, and from 29.86 to 21.47 ms for 32 prompt positions including key packing. These are individual kernel sequences with synthetic inputs. The largest real prompt here contained 100,006 tokens.
 
 ### Short coding prompt
 
-A [same-process sweep](results/final-sweep-8192.csv) used an 8,192-position cache, ten GPU expert layers and eight CPU threads. It evaluated the 38-token coding prompt with batch limits of 1, 128, 128 and 1, resetting between trials. Each response ran for 128 tokens. Rates below divide total token counts by total seconds in each mode.
+The [short chat regression test](results/optimized-8192.csv) on the new build averaged 21.05 generation tokens/s and 52.16 prompt tokens/s over the two coding turns. Reset, repeated output, conversation position and recall passed. The 8K generation path still uses the original attention kernel.
+
+Before the attention changes, a [same-process sweep](results/final-sweep-8192.csv) used an 8,192-position cache, ten GPU expert layers and eight CPU threads. It evaluated the 38-token coding prompt with batch limits of 1, 128, 128 and 1, resetting between trials. Each response ran for 128 tokens. Rates below divide total token counts by total seconds in each mode.
 
 | Runner | Prompt tokens/s | Generation tokens/s |
 |---|---:|---:|
@@ -107,20 +117,28 @@ The chat benchmark writes a transcript and timing CSV under `target`. It checks 
 From `moe`, run each command separately on the idle GPU.
 
 ```powershell
-python long_benchmark.py --profile
+python long_benchmark.py --profile --compare-decode
 .\long-reference.ps1
 ```
 
-The generator places a keyword on the first line, adds 3,702 numbered inventory records and asks for the keyword and a Python validator. The runner reads the full document in one conversation. Its log, transcript and timing CSV are written to `target/our-long.*`. The test checks the first nonempty answer line after skipping Markdown fences and never runs generated code. To try a shorter document, use `python long_benchmark.py --records 1110 --ctx 32768 --probe none` and `.\long-reference.ps1 -Records 1110 -Context 32768`.
+The generator places a keyword on the first line, adds 3,702 numbered inventory records and asks for the keyword and a Python validator. The runner reads the full document in one conversation. The optional comparison writes `target/our-long-paired.csv` and profiling writes `target/our-long-stages.csv`. Its log, transcript and timing CSV are written to `target/our-long.*`. The test checks the first nonempty answer line after skipping Markdown fences and never runs generated code. To try a shorter document, use `python long_benchmark.py --records 1110 --ctx 32768 --probe none` and `.\long-reference.ps1 -Records 1110 -Context 32768`.
 
 At each probe, the runner saves the convolution and delta state on the GPU. It times a fixed number of greedy steps even if the continuation contains a stop token, restores the state and resumes the original input. Later prompt tokens overwrite the temporary keys and values in causal order. The prompt timer excludes probe generation and state copies. The final response uses normal stopping rules. A probe measures throughput within the inventory, not answer quality at that position.
+
+To repeat the numerical comparison, use a separate checkout of commit `52bc3c2` to build the baseline using `moe/build.bat`. Keep the current checkout built as well. With NumPy installed, run the following from the current `moe` directory, substituting the path to your own trusted baseline.
+
+```powershell
+python compare_attention.py "D:\baseline\moe\moe.cubin"
+```
+
+The script loads both CUDA modules, uses the same random inputs, warms up each path and takes the median of five timed batches. It writes `target/attention.csv` and fails on non-finite values or any bit difference.
 
 ## Implementation notes
 
 - The custom GGUF reader memory-maps the file read-only. It uploads dense and shared weights plus selected routed layers in file order, then remaps the file so GPU upload pages can leave the working set. Preload is capped by a snapshot of available system RAM with a 1.5 GiB allowance for other applications. The OS can still evict pages.
 - The GPU runs Q8_0 projections with DP4A, full attention in ten layers, and gated delta recurrence in thirty. At each layer it chooses the eight highest-scoring experts from 256, normalizes their probabilities, and also evaluates a shared expert.
 - CPU workers read Q4_K, Q5_K and Q6_K expert blocks directly from the mapped weights. Unit tests compare integer dot products to scalar calculations. Activation quantization, reduction order and FP16 KV storage can change output relative to other runtimes.
-- Prompt chunks of at least 192 tokens stream each offloaded projection once per layer. A per-expert queue maps each selection back to its token and rank. CUDA tiles multiply up to 32 selections by 64 output rows via DP4A. The largest 210 MiB staging area doubles as attention workspace. Shorter chunks use the AVX2 workers for offloaded experts. The workers group up to four selections per expert and merge them in rank order.
+- Prompt chunks of at least 192 tokens stream each offloaded projection once per layer. A per-expert queue maps each selection back to its token and rank. CUDA tiles multiply up to 32 selections by 64 output rows via DP4A. The 210 MiB staging area and idle projection buffers double as attention workspace. Shorter chunks use the AVX2 workers for offloaded experts. The workers group up to four selections per expert and merge them in rank order.
 - Full attention batches sixteen query positions and eight query heads per KV head, with causal masking and FP32 softmax. The recurrent layers keep each state row in registers while scanning the chunk in order. Both paths populate the same cache used for generation.
 - Generation uses CUDA graphs between CPU expert calls. Windows above 8,192 positions use grouped attention to read the same key/value tile once for eight heads. The prompt path uses 32-element activation scales for GPU expert products. Decode retains the original CPU and GPU expert arithmetic. Output text can change with batch size or placement.
 - The implementation uses a plain non-thinking chat envelope and byte-level BPE. It does not interpret the complete model template. Unicode segmentation can differ from other tokenizers. There is no MTP draft execution, multimodal processing, tool calling, API server, or web app in this branch.

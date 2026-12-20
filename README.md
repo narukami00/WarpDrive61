@@ -15,10 +15,10 @@ The default 8,192-token chat uses greedy decoding. Expert placement adapts to av
 
 | 100,006-token inventory | Prompt tokens/s | Greedy tokens/s |
 |---|---:|---:|
-| WarpDrive61 | 156.18 | 12.68 |
+| WarpDrive61 | 199.79 | 14.69 |
 | llama.cpp build 13171 | 101.43 | 11.55 |
 
-Both retrieved the first-line keyword. See [the 30K–100K measurements, configurations and limitations](moe/README.md#performance) for the interval rates and how to reproduce the comparison.
+Both retrieved the first-line keyword. A separate paired test at 100K improved decode from 12.69 to 14.77 tokens/s with identical predicted IDs. See [the 30K–100K measurements, configurations and limitations](moe/README.md#performance) for the interval rates and how to reproduce the comparison.
 
 ## Gemma 4 E4B
 
