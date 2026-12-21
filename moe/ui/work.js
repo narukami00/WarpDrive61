@@ -3,6 +3,7 @@
  const token='__CONTROL__'
  const main=document.querySelector('main'),side=document.querySelector('aside')
  $('toggle').after($('modes'))
+ $('modes').after($('projectBar'))
  $('status').after($('engineOpen'))
  side.append($('projects'))
  main.append($('workApp'))
@@ -58,6 +59,7 @@
  }
  function controls(){
    $('workKind').value=config.mode
+   $('workPrompt').placeholder=config.mode==='plan'?'Ask about this project or plan a change…':'Describe changes to make in the review copy…'
    $('workCost').textContent=config.steps+' calls · '+config.budget+' thinking'
    const pending=project?.changes?.length||0
    const live=running()&&active===selected
@@ -76,7 +78,10 @@
      if($('reviewNotice').textContent!==review)$('reviewNotice').replaceChildren(button(review,()=>showPanel('changes')))
    }
    $('applyChanges').disabled=waiting||running()||!pending||!!project?.invalid||!!project?.failures?.length||project?.changes.some(c=>c.check==='error')
-   $('inspectFiles').textContent=pending?'Changes · '+pending:'Files'
+   const filesLabel=pending?'Changes · '+pending:'Files'
+   $('inspectFiles').querySelector('span').textContent=filesLabel
+   $('inspectFiles').title=filesLabel
+   $('inspectFiles').setAttribute('aria-label',filesLabel)
    $('workPrompt').disabled=waiting
    $('chatMode').title=running()?'Chat shares the worker with Pi':'Open chat'
  }
@@ -321,11 +326,20 @@
    updateAnswer(row,t,live)
    progress.hidden=!live
    if(live){
-     const phase=$('runInfo').hidden?'':$('runInfo').querySelector('b').textContent.replace(/^Agent /,'')
+     const phase=!$('status').classList.contains('tracking')?'':$('runInfo').querySelector('b').textContent.replace(/^Agent /,'')
      label.textContent=row.waiting||(phase?phase[0].toUpperCase()+phase.slice(1):t.attempt>1?'Checking edits':'Working')
    }else if(!row.finished){
      row.finished=true
      if(t.error||row.waiting)actions.before(el('p',[t.error,row.waiting].filter(Boolean).join(' · '),'workError'))
+     if(t.settings.mode==='plan'&&t.state==='done')actions.append(button('Switch to Build',()=>{
+       if(running())return toast('Wait for the current task to finish')
+       config.mode='build';saveOptions()
+       if(!$('workPrompt').value.trim()){
+         $('workPrompt').value=t.prompt
+         $('workPrompt').dispatchEvent(new Event('input'))
+       }
+       $('workPrompt').focus()
+     }))
      actions.append(button('Reuse prompt',()=>{
        $('workPrompt').value=t.prompt
        $('workPrompt').dispatchEvent(new Event('input'))
@@ -397,11 +411,12 @@
      }
    }
    $('landing').hidden=!!project
-   $('workSession').hidden=!project
+   $('workSession').hidden=$('projectBar').hidden=!project
    if(project){
       $('projectName').textContent=project.name
       $('projectRoot').textContent=project.root
       $('projectRoot').title=project.root
+      $('sessionMenu').title=project.name+' · '+project.root
       if(lastRevision!==project.revision||active||was){
         renderTurns()
         if(!active&&was===selected&&project.changes.length&&!mobile())showPanel('changes')
@@ -484,6 +499,8 @@
  }
  document.querySelectorAll('[data-dismiss]').forEach(b=>b.onclick=()=>b.closest('dialog').close())
  $('sessionMenu').onclick=()=>{
+   $('sessionTitle').textContent=project.name
+   $('openProject').hidden=!entryPath()||!!project.invalid
    $('activeFolder').textContent=project.root+' · '+project.id.slice(0,6)
    $('refreshProject').disabled=!!project.changes.length
    $('undoApply').disabled=!project.undo||!!project.changes.length
@@ -564,11 +581,17 @@
       fileRows()
    }catch(e){failure(e)}
  }
- $('runBrowser').onclick=async()=>{
-   if(!preview||!confirm('Run this trusted draft including JavaScript in a temporary Chrome window?'))return
+ function entryPath(){
+   const files=new Set([...project.files,...project.changes.map(c=>c.path)])
+   return [config.webEntry,'index.html'].find(p=>p&&files.has(p))
+ }
+ $('openProject').onclick=()=>{$('sessionActions').close();launchDraft(entryPath())}
+ $('runBrowser').onclick=()=>launchDraft(preview?.path)
+ async function launchDraft(path){
+   if(!path||!confirm('Run this trusted draft including JavaScript in a temporary Chrome window?'))return
    $('runBrowser').disabled=true
    try{
-     const result=await ask('browser',{...currentRef(),path:preview.path})
+     const result=await ask('browser',{...currentRef(),path})
      toast(result.errors[0]||'Draft opened in Chrome')
    }catch(e){failure(e)}finally{$('runBrowser').disabled=false}
  }

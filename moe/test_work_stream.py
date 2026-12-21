@@ -74,6 +74,32 @@ def exercise(s):
         page.on("pageerror", lambda exc: errors.append(str(exc)))
         page.goto(f"http://127.0.0.1:{s.server_port}")
 
+        s.worker.status = "generating"
+        s.worker.last = {
+            "prompt": 512,
+            "processed": 128,
+            "cached": 64,
+            "generated": 0,
+            "budget": 128,
+            "reasoning": 0,
+            "available": 1000,
+        }
+        page.locator('#status.tracking[title^="Agent reading"]').wait_for()
+        assert not page.is_visible("#runInfo")
+        page.click("#status")
+        assert "Agent reading" in page.inner_text("#runInfo")
+        s.worker.last.update(processed=512, generated=20, reasoning=20)
+        page.get_by_text("Agent thinking", exact=True).first.wait_for()
+        page.keyboard.press("Escape")
+        s.worker.last["generated"] = 40
+        page.locator('#status[title^="Agent generating"]').wait_for()
+        assert not page.is_visible("#runInfo")
+        page.click("#status")
+        page.click("#status")
+        assert not page.is_visible("#runInfo")
+        s.worker.status = "ready"
+        s.worker.last = {}
+
         def click(selector):
             page.click(selector)
 

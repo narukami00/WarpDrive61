@@ -1,34 +1,72 @@
 # WarpDrive61
 
-A Rust and CUDA inference engine for the NVIDIA Quadro P4000. The target is a Windows laptop with 8 GiB of Pascal VRAM, four CPU cores and 32 GiB of RAM. The runner reads GGUF directly and uses the CUDA driver API. It has no runtime dependency on llama.cpp.
+Local inference, chat and coding on an **8 GiB NVIDIA Quadro P4000**. This `moe` branch runs Cyber-Tiel-Coder 35B A3B on a Windows laptop with an i7-7820HQ and 32 GiB of RAM. Rust reads GGUF weights directly, AVX2 workers evaluate CPU experts and custom CUDA kernels handle the GPU work. The runtime is independent of llama.cpp.
 
-## Chat and coding
+[Quick start](#quick-start) · [Work with Pi](#work-with-pi) · [Measurements](#inference-pipeline) · [API and terminal](moe/SERVER.md) · [Gemma](#gemma-4-e4b)
 
-Double-click `start-pascal-server.bat` for [Chat and Work](http://127.0.0.1:8787/). Choose **Work → Open folder** to use Pi on a review copy of a trusted project. Start with **Plan**, switch to **Build**, then inspect the diff and apply or discard it. **Engine** changes context size, CPU threads, GPU layers and batch size without closing the browser. See the [browser guide](moe/SERVER.md#work-with-pi-in-the-browser) for checks, undo and file limits.
+![WarpDrive61 local chat with the reasoning toggle and context meter](moe/docs/screenshots/chat.png)
 
-Web chat streams local reasoning with a context-aware budget, offers reversible conversation summaries and includes a canvas for previewing and exporting files. For direct terminal edits, use `start-pascal-code.bat` with Pi or choose `--opencode`, `--omp` or `--codex`. See [setup, API examples and benchmark results](moe/SERVER.md).
+## Quick start
 
-For longer Pi projects, use `--session NAME` to resume work, `--plan` for read-only review and `--allow-edit FILE` for each file Pi may change. You can watch prompt reuse and decode speed by clicking the model status in web chat. The [Pi field trials](moe/pilot/README.md) cover an arcade game, an SVG poster, a two-file repair and a decision across 740 records.
-
-## Cyber-Tiel-Coder 35B A3B
-
-This branch contains the [hybrid CPU and CUDA runner](moe/README.md) for the specific Qwen 3.5 MoE UD-Q4_K_XL file. The [dense baseline](https://github.com/narukami00/WarpDrive61/tree/gemma-p4000) remains available separately.
+1. Set up Python 3.11+, the stable GNU Rust toolchain, w64devkit and an NVIDIA driver for Pascal compute capability 6.1. See the [build guide](moe/README.md) for the exact model layout and toolchain. The first build installs NVRTC locally.
+2. Supply the supported `Cyber-Tiel-Coder-35B-A3B-MTP-UD-Q4_K_XL.gguf`. The model is not included. From the repository root, run the following with your file path.
 
 ```powershell
 .\moe\build.bat
-.\start-pascal-coder.bat --model "D:\models\Cyber-Tiel-Coder-35B-A3B-MTP-UD-Q4_K_XL.gguf"
+.\start-pascal-server.bat --model "D:\models\Cyber-Tiel-Coder-35B-A3B-MTP-UD-Q4_K_XL.gguf"
 ```
 
-The default 8,192-token chat uses greedy decoding. Expert placement adapts to available device memory when the process starts. For long prompts, try `--ctx 102400 --batch 5120 --file prompt.txt`. The engine uses grouped CPU experts for short inputs and streams expert weights through CUDA for large batches.
+3. Open [localhost](http://127.0.0.1:8787/) and wait for the ready indicator. **Engine** changes context, CPU threads, GPU layers and batch size. Loading a new configuration restarts the model worker while the browser stays open. With the default model location, double-click `start-pascal-server.bat` for later launches.
 
-| 100,006-token inventory | Prompt tokens/s | Greedy tokens/s |
-|---|---:|---:|
-| WarpDrive61 with AVX2 and overlapped execution | 206.46 | 14.84 |
-| llama.cpp build 13171 | 101.43 | 11.55 |
+For an API client, use `http://127.0.0.1:8787/v1` and model ID `cyber-tiel`. For terminal coding, run `start-pascal-code.bat`. The [server guide](moe/SERVER.md) covers Pi setup, alternative harnesses, streaming, tool calls, access controls and supported API routes.
 
-Both retrieved the first-line keyword. The new default runs the shared GPU expert alongside the CPU workers. A paired test at 100K improved decode from 14.39 to 14.70 tokens/s with identical predicted IDs. See [the 30K–100K measurements, configurations and limitations](moe/README.md#performance) for the interval rates and how to reproduce the comparison.
+## Work with Pi
 
-An optional [CPU expert cache](moe/README.md#cpu-expert-cache) reuses idle GPU memory during generation. It cut estimated CPU weight reads by roughly 6–18% including uploads across the four long-context probes. The speed benefit varied by prompt, so caching is off by default.
+Open a trusted folder or start an empty project. **Plan** can inspect files. **Switch to Build** puts the request in the composer for review. **Build** edits a working copy. Inspect the changes, then apply or discard them. The project menu holds session actions and the full path. Tap the small ring at the top right for the current phase, tokens and cache reuse.
+
+![Work mode with a sample Plan conversation and a two-file change review](moe/docs/screenshots/work.png)
+
+Work needs Node and Pi. To check a trusted web project, install Playwright and Chrome and enter its HTML entry point under **Controls**. For a manual preview, choose **••• → Open draft in Chrome** or select an HTML file in **Files**. Closing the preview ends the temporary browser session. Pi has no general shell access in Work. See [permissions, review and recovery](moe/SERVER.md#work-with-pi-in-the-browser) and [Pi field trials](moe/pilot/README.md).
+
+## Chat and canvas
+
+Attach text, adjust reasoning and reply budgets, or compact a long conversation. Choose **Preview** on a code block to inspect its output alongside the source. HTML scripts start disabled. SVG can be exported as PNG.
+
+| SVG landscape | HTML dashboard |
+|---|---|
+| [![Landscape preview with editable SVG source](moe/docs/screenshots/svg.png)](moe/docs/screenshots/svg.png) | [![Lunar station dashboard in the HTML canvas](moe/docs/screenshots/html.png)](moe/docs/screenshots/html.png) |
+
+The Work screenshot uses a sample project and scripted conversation. Both canvas examples came from the local model with continuation enabled after the initial response limit.
+
+## Inference pipeline
+
+The runner targets this particular Qwen 3.5 MoE file. Each layer routes to eight of 256 experts and evaluates a shared expert. At startup, the worker places as many expert layers as its VRAM budget allows. For short inputs, CPU workers group tokens by expert. Large batches overlap weight uploads with CUDA computation. During generation, the GPU runs shared work while the CPU evaluates the selected offloaded experts.
+
+| Context | Prompt tokens/s | Greedy decode tokens/s |
+|---:|---:|---:|
+| 30,000 | 406.44 | 18.80 |
+| 50,000 | 323.88 | 17.94 |
+| 100,006 | 214.09 | 15.07 |
+
+The 102,400-position inventory test used four GPU expert layers, eight threads and a 5,120-token batch limit. Prompt rates are cumulative. Decode rates combine two 96-step branches at each checkpoint with the default CPU prefetch setting. At 100K, overlapped transfers saved 36 seconds and the model recalled the first-line keyword. All paired prompt states matched bit for bit. See the [benchmark method and limitations](moe/README.md#expert-transfers-and-long-context-results), [raw results](moe/results/) and [optional expert cache](moe/README.md#cpu-expert-cache).
+
+## Repository map
+
+| Path | Purpose |
+|---|---|
+| [moe/src](moe/src/) | Rust loader, tokenizer, CPU experts, CUDA driver and worker protocol |
+| [moe/moe.cu](moe/moe.cu) and [moe/prefill.cu](moe/prefill.cu) | Pascal decode and batched prompt kernels |
+| [moe/server.py](moe/server.py) and [moe/runtime.py](moe/runtime.py) | Local HTTP API and worker lifecycle |
+| [moe/ui](moe/ui/) | Chat, canvas, Work and engine controls |
+| [moe/workbench.py](moe/workbench.py) and [moe/projects.py](moe/projects.py) | Pi sessions, working copies, verification and apply |
+| [moe/docs/screenshots](moe/docs/screenshots/) | Browser screenshots with demo data |
+| [pascal](pascal/) | Dense Gemma implementation and experiments |
+
+Local builds, working copies and test output stay under ignored `target` directories. Back up playground projects before cleaning build outputs.
+
+### Next directions
+
+The next engine work is reducing CPU expert memory traffic and attention time at long context. For additional models, separate model-specific loading, routing and kernels from the shared worker and browser API. In the UI, keep the transcript central and put optional previews, diagnostics and future permissioned run controls in the side panel.
 
 ## Gemma 4 E4B
 

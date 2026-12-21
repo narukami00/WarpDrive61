@@ -26,10 +26,10 @@
 <small>Pi works in a private copy. Your files change only when you apply a diff.</small>
 </div>
 <div id="workSession" hidden>
-<div id="projectBar">
+<div id="projectBar" hidden>
 <div><b id="projectName"></b><small id="projectRoot"></small></div>
 <button id="sessionMenu" title="Session actions" aria-label="Session actions">•••</button>
-<button id="inspectFiles">Files</button>
+<button id="inspectFiles" title="Files and changes" aria-label="Files and changes"><svg viewBox="0 0 24 24"><path d="M3 6a2 2 0 012-2h5l2 3h7a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg><span>Files</span></button>
 </div>
 <div id="workFeed"><div id="workTurns"></div></div>
 <div id="workDock">
@@ -53,7 +53,8 @@
 <div id="reviewActions"><small id="checks"></small><div><button id="discardChanges">Discard</button><button id="applyChanges" class="primary">Apply changes</button></div></div>
 </div>
 </section>
-<dialog id="sessionActions"><h2>Project session</h2><p id="activeFolder"></p>
+<dialog id="sessionActions"><h2 id="sessionTitle">Project session</h2><p id="activeFolder"></p>
+<button id="openProject" hidden>Open draft in Chrome</button>
 <button id="forkSession">New session from disk</button>
 <button id="renameSession">Rename session</button>
 <button id="refreshProject">Refresh files from disk</button>

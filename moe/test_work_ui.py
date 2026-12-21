@@ -182,7 +182,8 @@ def exercise(httpd, root):
         source = root / "model.py"
         assert source.read_text() == "old"
         click("applyChanges")
-        p.wait_for_selector("#reviewNotice", state="hidden")
+        p.wait_for_selector("#inspector", state="hidden")
+        assert not p.is_visible("#reviewNotice")
         assert "return 42" in source.read_text()
         click("sessionMenu")
         click("undoApply")
@@ -223,6 +224,11 @@ def exercise(httpd, root):
             and "write" not in tools
             and "edit" not in tools
         )
+        assert "PLAN mode" in str(httpd.inputs[-1]["messages"])
+        p.get_by_text("Switch to Build", exact=True).last.click()
+        assert p.input_value("#workKind") == "build"
+        assert p.input_value("#workPrompt") == "Inspect the files"
+        p.select_option("#workKind", "plan")
         httpd.scenario = "long"
         httpd.calls = 0
         p.fill("#workPrompt", "Inspect multiple files")

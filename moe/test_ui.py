@@ -20,7 +20,7 @@ def main():
             path = route.request.url.split("/")[-1]
             if not path:
                 return route.fulfill(
-                    path=Path(__file__).with_name("index.html"),
+                    path=Path(__file__).parent / "ui" / "index.html",
                     content_type="text/html; charset=utf-8",
                 )
             if path == "health":

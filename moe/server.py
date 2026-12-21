@@ -338,11 +338,11 @@ class Handler(BaseHTTPRequestHandler):
             "context_length": worker.ctx,
         }
         if self.path == "/":
-            html = (ROOT / "index.html").read_text(encoding="utf8")
-            panel = (ROOT / "work.html").read_text(encoding="utf8")
-            css = (ROOT / "work.css").read_text(encoding="utf8")
+            html = (ROOT / "ui" / "index.html").read_text(encoding="utf8")
+            panel = (ROOT / "ui" / "work.html").read_text(encoding="utf8")
+            css = (ROOT / "ui" / "work.css").read_text(encoding="utf8")
             js = (
-                (ROOT / "work.js")
+                (ROOT / "ui" / "work.js")
                 .read_text(encoding="utf8")
                 .replace("__CONTROL__", self.server.control)
             )

@@ -1,7 +1,8 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WarpDrive61 · Local chat</title>
 <style>
-*{box-sizing:border-box}
+*{box-sizing:border-box;scrollbar-width:thin;scrollbar-color:#39444f transparent}
+*:hover{scrollbar-color:#50616f transparent}
 [hidden]{display:none!important}
 :root{color-scheme:dark;--ink:#f2f4f6;--muted:#969da8;--accent:#78f5d0;--line:#292e35;--panel:#181c22;--mono:Consolas,monospace}
 body{margin:0;background:#101318;color:var(--ink);font:14px 'Segoe UI',system-ui,sans-serif;display:flex;height:100dvh}
@@ -181,8 +182,19 @@ body.canvas #toggle{display:none}
 @media(max-width:550px){#phase{font-size:11px;margin:0}.bot.live{gap:5px}#recap{font-size:0}#recap:after{content:"Summary";font-size:11px}#meter{font-size:10px;padding:4px;gap:3px}#meter:before{display:none}.tools{padding:9px 6px}#quota{padding:6px 4px;font-size:10px}}
 
 #meter:disabled,#quota:disabled{opacity:1}
-#runInfo{margin:0 22px 12px;align-items:center;gap:12px;padding:12px 16px;background:#161e25;border:1px solid #293d43;border-radius:12px;font:12px var(--mono);color:#b8cad4}
-#runInfo:not([hidden]){display:flex}
+#status.tracking{width:36px;height:36px;flex:none;padding:0;position:relative;border-radius:50%}
+.tracking #state{display:none}
+.tracking .dot{width:21px;height:21px;display:grid;place-items:center;background:radial-gradient(circle,#172129 54%,transparent 56%),conic-gradient(var(--accent) var(--arc),#334149 0);box-shadow:0 0 12px #78f5d01f}
+.tracking .dot:after{content:"";width:6px;height:6px;background:var(--accent);border-radius:50%}
+#status[aria-expanded=true]{background:#263534}
+#runInfo{position:absolute;right:18px;top:60px;z-index:3;width:min(300px,calc(100% - 24px));gap:10px;padding:16px;background:#161e25;border:1px solid #31424b;box-shadow:0 16px 40px #0006;border-radius:14px;font:12px var(--mono);color:#b8cad4}
+#runInfo:not([hidden]){display:grid}
+#runInfo progress{width:100%}
+#runInfo button{padding:5px 0 0;justify-self:start;font:12px 'Segoe UI',sans-serif}
+@media(prefers-reduced-motion:no-preference){
+ .tracking .dot:after{animation:beacon 2s ease-in-out infinite}
+ @keyframes beacon{50%{opacity:.4}}
+}
 #runInfo b{color:var(--accent);font:600 13px 'Segoe UI',sans-serif}
 #runInfo progress{accent-color:var(--accent);height:5px;min-width:35px;flex:1}
 #runInfo span{white-space:pre-line}
@@ -196,7 +208,7 @@ body.canvas #toggle{display:none}
 #stage{overscroll-behavior:contain}
 #stage:has(iframe){overflow:hidden}
 #memoryStatus{line-height:1.55}
-@media(max-width:680px){#runInfo{flex-wrap:wrap;margin:0 10px;padding:10px}#runInfo span{font-size:11px;width:100%}#notice{font-size:12px;width:max-content}#meter{padding:3px;gap:1px}#model{font-size:13px}#state{font-size:11px}#quota{max-width:48px;white-space:normal}#liveThought summary span{font-size:11px}#meter:disabled{opacity:.9}}
+@media(max-width:680px){#runInfo{right:10px;top:56px}#runInfo span{font-size:11px;width:100%}#notice{font-size:12px;width:max-content}#meter{padding:3px;gap:1px}#model{font-size:13px}#state{font-size:11px}#quota{max-width:48px;white-space:normal}#liveThought summary span{font-size:11px}#meter:disabled{opacity:.9}}
 #archive{border-top:1px solid var(--line);padding:12px 0;margin-top:14px}
 #archive button{background:var(--line);padding:7px 11px;margin:0 7px 3px 0;font-size:13px}
 #archive p{font-size:12px;color:var(--muted);line-height:1.4;margin:5px 0 10px}
@@ -222,7 +234,7 @@ body.canvas #toggle{display:none}
 </aside>
 <main>
 <header><button id="toggle" title="Toggle sidebar"><i data-i="panel"></i></button><span id="model">Cyber-Tiel Coder</span><button id="recap" hidden>Summary active</button><span class="tag">35B · A3B</span><button id="status" title="Inspect local worker activity"><span class="dot"></span><span id="state">Connecting</span></button><button id="prefs" title="Chat settings"><i data-i="sliders"></i></button></header>
-<div hidden id="runInfo"><b>Local worker</b><progress></progress><span></span></div><section id="hero"><canvas id="wave"></canvas><h1>What are we building?</h1><p>Local inference on your Quadro P4000</p></section>
+<div hidden id="runInfo" role="region" aria-label="Agent progress"><b>Local worker</b><progress aria-label="Tokens"></progress><span></span><button id="inspectActivity">Worker details ↗</button></div><section id="hero"><canvas id="wave"></canvas><h1>What are we building?</h1><p>Local inference on your Quadro P4000</p></section>
 <div id="feed"><div id="messages" class="wrap"></div></div>
 <div id="dock"><button id="jump" title="Jump to latest" hidden>↓ Latest</button><div class="wrap">
 <div id="composer"><div id="files"></div><textarea rows="2" id="prompt" aria-label="Message" placeholder="Ask anything, paste code or drop a file…"></textarea>
@@ -748,18 +760,51 @@ function showActivity(info){
  ].join(''):'Waiting for the first request'
  $('requests').innerHTML=recent.map(x=>row(x.stamp+' · '+fmt(x.prompt)+' in · '+fmt(x.generated)+' out',fmt(x.tok_s)+' tok/s')).join('')
 }
-$('status').onclick=()=>{$('activity').showModal();health()}
+function setRunOpen(open){
+ $('runInfo').hidden=!open
+ $('status').setAttribute('aria-expanded',String(open))
+}
+function inspectActivity(){
+ setRunOpen(false)
+ $('activity').showModal();health()
+}
+$('status').setAttribute('aria-controls','runInfo')
+$('status').onclick=()=> $('status').classList.contains('tracking')?setRunOpen($('runInfo').hidden):inspectActivity()
+$('inspectActivity').onclick=inspectActivity
+document.addEventListener('click',e=>{if(!e.target.closest('#status,#runInfo'))setRunOpen(false)})
+document.addEventListener('keydown',e=>{
+ if(e.key==='Escape'&&!$('runInfo').hidden){setRunOpen(false);$('status').focus()}
+})
 $('closeActivity').onclick=()=>$('activity').close()
 function workerStatus(info){
  showActivity(info)
  const el=$('runInfo'),r=info.last
- el.hidden=!!busy||info.status!=='generating'||!r?.prompt
- if(el.hidden)return
+ const tracking=!busy&&(info.working||info.status==='generating'&&r?.prompt)
+ const trigger=$('status')
+ trigger.classList.toggle('tracking',!!tracking)
+ if(!tracking){
+   setRunOpen(false)
+   trigger.title='Inspect local worker activity'
+   trigger.setAttribute('aria-label',trigger.title)
+   return
+ }
+ if(info.status!=='generating'||!r?.prompt){
+   el.querySelector('b').textContent='Agent working'
+   el.querySelector('progress').removeAttribute('value')
+   el.querySelector('span').textContent='Between model requests'
+   trigger.style.setProperty('--arc','25%')
+   trigger.title='Agent working · Show progress'
+   trigger.setAttribute('aria-label',trigger.title)
+   return
+ }
  const bar=el.querySelector('progress'),writing=r.processed>=r.prompt
  const thinking=writing&&r.budget>0&&r.generated===r.reasoning
  bar.max=thinking?r.budget:writing?r.available:r.prompt
- bar.value=writing?r.generated:r.processed
+ bar.value=(writing?r.generated:r.processed)||0
+ trigger.style.setProperty('--arc',100*bar.position+'%')
  el.querySelector('b').textContent=writing?(thinking?'Agent thinking':'Agent generating'):'Agent reading'
+ trigger.title=el.querySelector('b').textContent+' · '+Math.round(bar.position*100)+'%'
+ trigger.setAttribute('aria-label',trigger.title)
  el.querySelector('span').textContent=fmt(bar.value)+' / '+fmt(bar.max)+' tokens · '+fmt(r.cached)+' cached'
 }
 async function health(){
@@ -771,7 +816,7 @@ async function health(){
 
  }
  }catch{status='offline'}
- if(status!=='generating')$('runInfo').hidden=true
+ if(status==='offline'||status==='key required'){setRunOpen(false);$('status').classList.remove('tracking')}
  $('state').textContent={ready:'Local · Ready',generating:'Generating',loading:'Loading model…',offline:'Offline'}[status]||status
  $('status').classList.toggle('ready',status==='ready'||status==='generating')
  update()
@@ -921,7 +966,7 @@ $('search').oninput=historyList
 $('send').onclick=()=>submit()
 $('prompt').oninput=()=>{resize();checkDraft();update()}
 $('prompt').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();if(!busy)submit()}}
-document.onkeydown=e=>{if(e.ctrlKey&&e.key==='u'){e.preventDefault();openChat()}if(e.key==='Escape'){if($('activity').open)return;if(manual)aborter.abort();else if(artifact)closeStudio();else if(busy)aborter.abort()}}
+document.onkeydown=e=>{if(e.ctrlKey&&e.key==='u'){e.preventDefault();openChat()}if(e.key==='Escape'){if($('activity').open||!$('runInfo').hidden)return;if(manual)aborter.abort();else if(artifact)closeStudio();else if(busy)aborter.abort()}}
 $('file').onchange=e=>{attach([...e.target.files]);e.target.value=''}
 $('attach').onclick=()=>$('file').click()
 document.ondragover=e=>e.preventDefault()
