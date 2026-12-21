@@ -7,6 +7,8 @@ use std::{io::Write, time::Instant};
 // One warp for each of eight state rows per block.
 const DELTA_THREADS: u32 = 8 * 32;
 const WINDOW: usize = 2048;
+const HEAD_BLOCKS: usize = 248320 * 8;
+const HEAD_EXTRA: usize = HEAD_BLOCKS * (274 - 210);
 const STATE: usize = 30 * (4096 * 128 + 3 * 8192);
 struct Runner {
     g: Gpu,
@@ -48,7 +50,14 @@ fn build(mut model: Weights, threads: usize, layers: Option<usize>, warm: bool) 
             .find(|&n| device_bytes(n) + (540 << 20) < free)
             .expect("insufficient VRAM"),
     };
-    let size = device_bytes(cpu);
+    // Choose placement first. Never drop a GPU expert layer for the head.
+    let fast_head = device_bytes(cpu) + HEAD_EXTRA + (540 << 20) < free
+        && std::env::var_os("WARP_Q4_COMPACT_HEAD").is_none();
+    let size = device_bytes(cpu) + if fast_head { HEAD_EXTRA } else { 0 };
+    eprintln!(
+        "Q6_K head layout: {}",
+        if fast_head { "expanded" } else { "compact" }
+    );
     assert!(size + (300 << 20) < free, "reduce --gpu-layers");
     eprintln!(
         "Qwen4: {cpu} CPU and {} GPU expert layers; {} MiB device weights, {} MiB available",
@@ -68,7 +77,22 @@ fn build(mut model: Weights, threads: usize, layers: Option<usize>, warm: bool) 
     for (key, w) in order {
         let src = &model.body.bytes()[w.offset as usize..(w.offset + w.bytes) as usize];
         ptrs.insert(key.as_str(), next);
-        if w.kind == 8 {
+        if fast_head && key == "output.weight" {
+            assert_eq!((w.kind, src.len()), (14, HEAD_BLOCKS * 210));
+            for off in (0..HEAD_BLOCKS).step_by(65536) {
+                let count = (HEAD_BLOCKS - off).min(65536);
+                g.upload(stage, &src[off * 210..(off + count) * 210]);
+                g.launch(
+                    "q4_pack_head",
+                    count.div_ceil(8) as u32,
+                    1,
+                    256,
+                    &mut [stage, next, HEAD_BLOCKS as u64, off as u64, count as u64],
+                );
+                g.sync();
+            }
+            next += HEAD_EXTRA as u64;
+        } else if w.kind == 8 {
             let blocks = src.len() / 34;
             for off in (0..blocks).step_by(524288) {
                 let count = (blocks - off).min(524288);
@@ -414,15 +438,21 @@ fn build(mut model: Weights, threads: usize, layers: Option<usize>, warm: bool) 
     segments.push(g.end());
     g.begin();
     hc!("output_hc", true);
-    launch!(
-        "q4_head",
-        248320 / 4,
-        1,
-        128,
-        wt("output.weight", 14, &[2048, 248320]),
-        norm,
-        logits
-    );
+    let vocab = wt("output.weight", 14, &[2048, 248320]);
+    if fast_head {
+        launch!(
+            "q4_fast_head",
+            248320 / 4,
+            1,
+            128,
+            vocab,
+            norm,
+            logits,
+            HEAD_BLOCKS as u64
+        );
+    } else {
+        launch!("q4_head", 248320 / 4, 1, 128, vocab, norm, logits);
+    }
     launch!("argmax", 1, 1, 1024, logits, result, 248320);
     g.capture_result(result, 8);
     let head = g.end();
@@ -753,4 +783,78 @@ fn pascal_parity() {
     g.launch("q4_expand", 32, 1, 256, &mut [inp, dst, scores]);
     check(&g, "expanded embedding", dst, &embedding[..2048].repeat(4));
     check(&g, "position", scores, &[37.]);
+}
+
+/// Optional standalone A/B measurement. Only the output projection is read.
+#[test]
+#[ignore = "requires Pascal GPU and WARP_TEST_Q4_HEADER pointing at a full body"]
+fn pascal_head_benchmark() {
+    let Some(path) = std::env::var_os("WARP_TEST_Q4_HEADER") else {
+        return;
+    };
+    let (directory, body) = mapped(Path::new(&path), 0).unwrap();
+    let w = &directory.entries["output.weight"];
+    assert_eq!((w.kind, w.bytes as usize), (14, HEAD_BLOCKS * 210));
+    let mut g = Gpu::from_cubin(include_bytes!("../../target/qwen4.cubin"));
+    let raw = g.alloc(HEAD_BLOCKS * 210);
+    let expanded = g.alloc(HEAD_BLOCKS * 274);
+    let input = g.alloc(2048 * 4);
+    let output = g.alloc(248320 * 4);
+    for off in (0..HEAD_BLOCKS).step_by(65536) {
+        let n = (HEAD_BLOCKS - off).min(65536);
+        let src = w.offset as usize + off * 210;
+        let p = raw + (off * 210) as u64;
+        g.upload(p, &body.bytes()[src..src + n * 210]);
+        g.launch(
+            "q4_pack_head",
+            n.div_ceil(8) as u32,
+            1,
+            256,
+            &mut [p, expanded, HEAD_BLOCKS as u64, off as u64, n as u64],
+        );
+    }
+    let mut timings = [Vec::new(), Vec::new()];
+    let mut seed = 7283u32;
+    for rep in 0..10 {
+        let x: Vec<_> = (0..2048)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                seed as i32 as f32 / 2147483648.
+            })
+            .collect();
+        g.floats(input, &x);
+        let mut results = [vec![0.; 248320], vec![0.; 248320]];
+        for i in [rep % 2, 1 - rep % 2] {
+            let start = Instant::now();
+            for _ in 0..10 {
+                if i == 0 {
+                    g.launch("q4_head", 248320 / 4, 1, 128, &mut [raw, input, output]);
+                } else {
+                    g.launch(
+                        "q4_fast_head",
+                        248320 / 4,
+                        1,
+                        128,
+                        &mut [expanded, input, output, HEAD_BLOCKS as u64],
+                    );
+                }
+            }
+            g.sync();
+            let ms = start.elapsed().as_secs_f64() * 100.;
+            if rep > 0 {
+                timings[i].push(ms);
+            }
+            g.read(output, &mut results[i]);
+        }
+        for (row, (a, b)) in results[0].iter().zip(&results[1]).enumerate() {
+            assert!(
+                a.is_finite() && a.to_bits() == b.to_bits(),
+                "row {row}: {a} != {b}"
+            );
+        }
+    }
+    for (kind, mut times) in ["compact", "expanded"].into_iter().zip(timings) {
+        times.sort_by(f64::total_cmp);
+        println!("{kind}: {:.3} ms per projection", times[4]);
+    }
 }

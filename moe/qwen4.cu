@@ -134,3 +134,44 @@ K q4_gated_norm(float* x,const float* w,const float* gate){
     float a=x[i];
     x[i]=a*rsqrtf(red(a*a)/128.f+1e-6f)*w[T]*sig(gate[i]);
 }
+
+// Preserve every Q6_K value and half scale. Each lane reads its eight
+// signed weights in one int2. For each block, group even scales for lanes
+// 0..15, then odd scales for lanes 16..31. The staging source is chunked.
+K q4_pack_head(const u8* src, u8* dst, int blocks, int offset, int count){
+    int b=B*8+T/32;
+    if(b>=count)return;
+    const u8* p=src+b*210;
+    int r=b+offset;
+    #pragma unroll
+    for(int j=0;j<8;j++){
+        int m=j/4,k=j%4;
+        int lo=(p[m*64+(k%2)*32+W]>>(4*(k/2)))&15;
+        int hi=(p[128+m*32+W]>>(2*k))&3;
+        dst[(r*32+W)*8+j]=lo+16*hi-32;
+    }
+    if(W<16)dst[blocks*256+16*r+(W%2)*8+W/2]=p[192+W];
+    if(W<2)dst[blocks*272+2*r+W]=p[208+W];
+}
+
+// Same accumulation order as q4_head. Inputs and dot products stay FP32.
+K q4_fast_head(const int2* __restrict__ vals,const float* __restrict__ x,
+               float* out,int blocks){
+    int row=B*4+T/32;
+    float v=0;
+    #pragma unroll 1
+    for(int b=0;b<8;b++){
+        int r=row*8+b;
+        int2 a=vals[r*32+W];
+        int2 sc=vals[blocks*32+2*r+W/16];
+        float d=fp(((const u16*)(vals+blocks*34))[r]);
+        #pragma unroll
+        for(int j=0;j<8;j++){
+            int q=(signed char)((j<4?a.x:a.y)>>((j%4)*8));
+            int s=(signed char)((j<4?sc.x:sc.y)>>((j%4)*8));
+            v+=x[b*256+j*32+W]*((d*s)*q);
+        }
+    }
+    v=sum(v);
+    if(!W)out[row]=v;
+}

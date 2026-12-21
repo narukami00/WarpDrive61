@@ -122,7 +122,8 @@ cargo +stable-x86_64-pc-windows-gnu test --offline --features qwen4 -- --include
 python -B research/qwen4/smoke.py --tokens 64
 ~~~
 
-The header test uses the `$body` path defined above. The smoke script checks
+For this test suite, `$body` must refer to the complete first shard. The
+optional GPU projection benchmark reads the vocabulary weights from it. The smoke script checks
 arithmetic, prompt lengths, a 64-token coding fixture and deterministic replay
 after independent resets. Use `--reference` with a llama.cpp completion JSON containing the greedy
 coding token IDs. It compares the emitted IDs without executing model output.
@@ -137,21 +138,49 @@ timing includes the first vocabulary projection. Startup is separate.
 | Engine | Prompt tok/s | Decode tok/s |
 |---|---:|---:|
 | llama.cpp Vulkan, one warmed completion | 13.23 | 9.10 |
-| WarpDrive61, median of four completions | 19.09 | 16.79 |
+| WarpDrive61 compact, median of four completions | 19.09 | 16.79 |
+| WarpDrive61 expanded, median of four completions | 20.85 | 18.90 |
 
-The native build used eight CPU threads and nine GPU expert layers. Its
-four generation rates were 15.23, 16.17, 17.46 and 17.41 tok/s. The
-reference server used temperature zero, no prompt reuse and three token
+Both native runs used eight CPU threads and nine GPU expert layers.
+Compact generation rates were 15.23, 16.17, 17.46 and 17.41 tok/s.
+Expanded rates were 16.41, 18.92, 19.07 and 18.87 tok/s. The runs had
+different disk activity. Use the isolated test below to assess the layout
+change. The output projection runs only once during prompt processing.
+The reference server used temperature zero, no prompt reuse and three token
 probabilities per step. The native CLI returned only the greedy ID.
 This compares local configurations on a single prompt. It does not establish
 general quality equivalence or a long-context speedup.
 
 The split files took 224 s to load in the first successful run and 447 s
-during the capped comparison with competing writes on F:. Keep the CLI
-open for repeated prompts. With a 96-token cap the first run completed
+during the compact comparison with competing writes on F:. The expanded
+run took 275 s to load after the writes stopped. Keep the CLI open for repeated prompts. With a 96-token cap the first run completed
 both functions. The character finder passed ten examples, and the prime
 checker agreed with trial division on integers from −10 through 1,000.
 The 64-token timing cap deliberately cuts off the longer function.
+
+### Q6_K vocabulary layout
+
+The loader chooses expert placement first. If another 121.25 MiB fits
+within the device budget, it unpacks each six-bit weight into a signed
+byte and groups the original signed scales by warp lane. The half scales
+and FP32 reduction order stay unchanged. The GGUF on disk stays intact.
+Set `$env:WARP_Q4_COMPACT_HEAD = '1'` before launching to force the smaller
+layout. Clear the override with `Remove-Item Env:WARP_Q4_COMPACT_HEAD`.
+
+For an isolated comparison with the GPU free, run this from `moe` after
+setting `$env:WARP_TEST_Q4_HEADER` as above.
+
+~~~powershell
+cargo +stable-x86_64-pc-windows-gnu test --offline --features qwen4 pascal_head_benchmark -- --ignored --nocapture
+~~~
+
+The test compares all 248,320 logits bit for bit on ten deterministic
+vectors. It alternates kernel order, discards the first pair and reports
+the median of nine batches of ten launches per kernel. Upload and packing
+are excluded. On this P4000 the compact kernel took 7.242 ms and the
+expanded kernel took 3.906 ms. All 2,483,200 comparisons matched.
+The separate argmax kernel took about 0.02 ms, so fusing
+it would save little on this card.
 
 ## Where to optimize next
 
@@ -168,8 +197,8 @@ Measure the critical path separately for CPU experts, shared GPU projections,
 lookup misses and the output projection. For prompt processing, the first
 candidate is grouping tokens by expert while preserving causal order in the
 recurrent blocks. Verify the token fixture after each scheduling change.
-For generation, time a fused Q6_K projection and argmax against the current
-two-pass head before testing MTP.
+For generation, compare expert cache hit rates and CPU time saved against
+the cost of making room for cached rows on the GPU.
 
 ## Speculation experiment
 
