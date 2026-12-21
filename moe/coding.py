@@ -36,7 +36,9 @@ def ready():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("project", nargs="?", type=Path)
-    parser.add_argument("--opencode", action="store_true")
+    engines = parser.add_mutually_exclusive_group()
+    for flag in ("--opencode", "--omp", "--codex"):
+        engines.add_argument(flag, action="store_true")
     parser.add_argument("--prompt", help="Run one task and exit")
     parser.add_argument(
         "--project-context",
@@ -57,7 +59,16 @@ def main():
     folder = folder.resolve(strict=True)
     if not folder.is_dir():
         sys.exit("Expected a project directory")
-    exe = shutil.which("opencode.cmd" if args.opencode else "pi.cmd")
+    binary = (
+        "codex.exe"
+        if args.codex
+        else "omp.exe"
+        if args.omp
+        else "opencode.cmd"
+        if args.opencode
+        else "pi.cmd"
+    )
+    exe = shutil.which(binary)
     if not exe:
         sys.exit("Install the selected harness and add it to PATH.")
     info = ready()
@@ -88,7 +99,62 @@ def main():
         flush=True,
     )
     env = os.environ.copy()
-    if args.opencode:
+    if args.omp:
+        config = ROOT / "target/warp-omp"
+        config.mkdir(exist_ok=True)
+        options = json.loads((ROOT / "pi-models.json").read_text(encoding="utf8"))
+        provider = options["providers"]["warp"]
+        provider["models"][0]["contextWindow"] = info["context"]
+        if os.getenv("WARP_API_KEY"):
+            provider["apiKey"] = "WARP_API_KEY"
+        (config / "models.yml").write_text(json.dumps(options), encoding="utf8")
+        env["PI_CODING_AGENT_DIR"] = str(config)
+        cmd = [
+            exe,
+            "--model",
+            "warp/cyber-tiel",
+            "--offline",
+            "--no-tools",
+            "--tools",
+            "read,write",
+            "--system-prompt",
+            "You are a concise coding assistant. Use read to inspect files and write for complete file replacements. Use only the listed tools and return a brief summary when done.",
+            "--no-skills",
+            "--no-extensions",
+        ]
+        if args.prompt:
+            cmd.extend(["--no-session", "--max-time", "300s", "-p"])
+    elif args.codex:
+        config = ROOT / "target/warp-codex"
+        config.mkdir(exist_ok=True)
+        env["CODEX_HOME"] = str(config)
+        (config / "instructions.md").write_text(
+            "You are a coding assistant. Use available tools to make the requested changes in the current project. Prefer apply_patch. Verify the result.",
+            encoding="utf8",
+        )
+        auth = 'env_key="WARP_API_KEY"' if os.getenv("WARP_API_KEY") else ""
+        (config / "config.toml").write_text(
+            f"""model="cyber-tiel"
+model_provider="warp"
+model_context_window={info["context"]}
+model_instructions_file="instructions.md"
+[model_providers.warp]
+name="WarpDrive61"
+base_url="http://127.0.0.1:8787/v1"
+wire_api="responses"
+request_max_retries=0
+stream_max_retries=0
+{auth}
+[windows]
+sandbox="unelevated"
+""",
+            encoding="utf8",
+        )
+        cmd = [exe]
+        if args.prompt:
+            cmd.extend(["exec", "--ephemeral", "--skip-git-repo-check"])
+        cmd.extend(["--no-subagents", "--sandbox", "workspace-write"])
+    elif args.opencode:
         config = ROOT / "target/opconfig"
         config.mkdir(exist_ok=True)
         options = json.loads(
@@ -149,7 +215,9 @@ def main():
             cmd.extend(["--no-session", "-p"])
     # Use Node/native entrypoints directly so prompt text never passes through cmd.exe.
     package = Path(exe).parent / "node_modules"
-    if args.opencode:
+    if args.omp or args.codex:
+        pass  # Native executables
+    elif args.opencode:
         cmd[0] = package / "@opencode/cli/bin/opencode.exe"
     else:
         manifest = package / "@earendil-works/pi-coding-agent/package.json"

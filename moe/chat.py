@@ -71,6 +71,16 @@ def format_call(c):
     )
 
 
+THINK = START + "assistant\n\x01T\n"
+
+
+def thinking(body):
+    flag = body.get("enable_thinking", False)
+    if not isinstance(flag, bool):
+        raise TypeError("enable_thinking must be boolean")
+    return flag
+
+
 def prompt(body, tools, prior=None):
     messages = body["messages"]
     if not isinstance(messages, list) or not messages:
@@ -104,12 +114,15 @@ def prompt(body, tools, prior=None):
                 key = compact(calls)
                 raw = prior.get(key) if prior else None
                 text = raw or (text + "\n".join(map(format_call, calls)))
-            parts.append(ASSISTANT + text + END)
+            prefix = ASSISTANT
+            if m.get("reasoning_content"):
+                prefix = THINK + clean(m["reasoning_content"]) + "\x01F"
+            parts.append(prefix + text + END)
         elif role == "tool":
             parts.append(START + "user\n\x01R\n" + text + "\n\x01Z" + END)
         else:
             raise ValueError("Unsupported message role")
-    return "".join(parts) + ASSISTANT
+    return "".join(parts) + (THINK if thinking(body) else ASSISTANT)
 
 
 def parse_calls(raw, tools):

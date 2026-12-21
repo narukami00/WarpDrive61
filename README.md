@@ -4,7 +4,7 @@ A Rust and CUDA inference engine for the NVIDIA Quadro P4000. The target is a Wi
 
 ## Chat and coding
 
-After building, double-click `start-pascal-server.bat` for [local web chat](http://127.0.0.1:8787/) or `start-pascal-code.bat` to pick a project for Pi. Pass `--opencode` to use OpenCode. The compact profiles can edit files directly. See [setup, API examples and benchmark results](moe/SERVER.md).
+After building, double-click `start-pascal-server.bat` for [local web chat](http://127.0.0.1:8787/) or `start-pascal-code.bat` to pick a project for Pi. Choose `--opencode`, `--omp` or `--codex` for an alternative harness. Web chat includes optional reasoning and a canvas for previewing and exporting generated files. The compact profiles can edit files directly. See [setup, API examples and benchmark results](moe/SERVER.md).
 
 ## Cyber-Tiel-Coder 35B A3B
 

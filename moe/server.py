@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import chat
+import responses
 
 ROOT = Path(__file__).resolve().parent
 MODEL = "cyber-tiel"
@@ -68,6 +69,8 @@ class Worker:
         self.status = "generating"
         self.send(f"{self.seq} {n} {len(data)}\n".encode() + data)
         dec = codecs.getincrementaldecoder("utf-8")("replace")
+        thinking = chat.thinking(body)
+        thought_tokens = 0
         raw = ""
         sent = 0
         done = stopped = False
@@ -99,7 +102,15 @@ class Worker:
                     self.last["processed"] = int(args[0])
                     tick()
                 elif event == "token" and not stopped:
-                    raw += dec.decode(bytes.fromhex(args[0]))
+                    piece = dec.decode(bytes.fromhex(args[0]))
+                    if thinking:
+                        thought_tokens += 1
+                        if piece == "</think>":
+                            thinking = False
+                        elif piece:
+                            emit({"reasoning_content": piece})
+                        continue
+                    raw += piece
                     stop = min((raw.index(s) for s in stops if s in raw), default=None)
                     if stop is not None:
                         raw = raw[:stop]
@@ -139,6 +150,7 @@ class Worker:
             usage = {
                 "prompt_tokens": total,
                 "completion_tokens": steps,
+                "completion_tokens_details": {"reasoning_tokens": thought_tokens},
                 "total_tokens": total + steps,
                 "prompt_tokens_details": {"cached_tokens": cached},
             }
@@ -192,7 +204,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+            "default-src 'none'; connect-src 'self'; frame-src 'self' blob:; img-src data: blob:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'",
         )
         self.end_headers()
         self.wfile.write(data)
@@ -252,7 +264,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply({"status": "stopping"})
             self.server.shutdown()
             return
-        if self.path != "/v1/chat/completions":
+        is_responses = self.path == "/v1/responses"
+        if not is_responses and self.path != "/v1/chat/completions":
             return self.error(404, "Use /v1/chat/completions")
         if self.headers.get_content_type() != "application/json":
             return self.error(415, "Expected application/json")
@@ -274,6 +287,8 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(size))
             if not isinstance(body, dict):
                 raise TypeError("Expected a JSON object")
+            if is_responses:
+                body, custom = responses.as_chat(body)
             if body.get("model", MODEL) != MODEL:
                 return self.error(404, "Use model " + MODEL)
             if (
@@ -307,6 +322,11 @@ class Handler(BaseHTTPRequestHandler):
             def emit(delta):
                 if stream:
                     chunk(delta)
+                elif "reasoning_content" in delta:
+                    message["reasoning_content"] = (
+                        message.get("reasoning_content", "")
+                        + delta["reasoning_content"]
+                    )
                 elif "tool_calls" in delta:
                     message["tool_calls"] = [
                         {k: v for k, v in c.items() if k != "index"}
@@ -327,6 +347,17 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header("Cache-Control", "no-cache")
                     self.end_headers()
                     started = True
+                if is_responses:
+                    response = responses.Response(
+                        MODEL, custom, sse if stream else None
+                    )
+                    response.event("created", response=response.data)
+                    reason, usage = worker.run(body, tools, response.emit, tick)
+                    result = response.finish(reason, usage)
+                    if not stream:
+                        self.reply(result)
+                    return
+                if stream:
                     chunk({"role": "assistant", "content": ""})
                 reason, usage = worker.run(body, tools, emit, tick)
                 if stream:
@@ -357,6 +388,15 @@ class Handler(BaseHTTPRequestHandler):
             OverflowError,
         ) as exc:
             if started:
+                if is_responses:
+                    sse(
+                        {
+                            "type": "error",
+                            "code": "invalid_request",
+                            "message": str(exc),
+                        }
+                    )
+                    return
                 sse({"error": {"message": str(exc)}})
                 sse("[DONE]")
             else:

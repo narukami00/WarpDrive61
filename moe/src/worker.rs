@@ -120,6 +120,7 @@ pub fn serve(mut e: Engine) {
         } else {
             history.push_str(
                 &String::from_utf8_lossy(&generated)
+                    .replace("</think>", "\x01F")
                     .replace("<tool_call>", "\x01C")
                     .replace("</tool_call>", "\x01D"),
             );

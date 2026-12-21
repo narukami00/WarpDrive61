@@ -2,6 +2,7 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WarpDrive61 · Local chat</title>
 <style>
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 :root{color-scheme:dark;--ink:#f2f4f6;--muted:#969da8;--accent:#78f5d0;--line:#292e35;--panel:#181c22;--mono:Consolas,monospace}
 body{margin:0;background:#101318;color:var(--ink);font:14px 'Segoe UI',system-ui,sans-serif;display:flex;height:100dvh}
 button,input,textarea,select{font:inherit;color:inherit;background:none;border:0}
@@ -90,6 +91,54 @@ dialog footer{display:flex;gap:8px;justify-content:flex-end;margin-top:18px}
 body.hide aside{display:none}
 @media(max-width:760px){aside{position:absolute;inset:0 auto 0 0;box-shadow:0 0 0 100vw #0008}header{padding:10px;gap:6px}#dock{padding:8px 12px 14px}.tag,kbd{display:none}.empty #dock{padding-bottom:3vh}#meter{font-size:11px}#suggestions button{padding:8px 10px}.historyItem button:last-child{opacity:1}}
 @media(max-height:580px){#wave,#hero p,.empty #suggestions{display:none}.empty #dock{padding-bottom:0}}
+#hero{position:relative;isolation:isolate;overflow:hidden;padding:6px 0}
+#hero:before{content:'';position:absolute;inset:0;z-index:-1;background:radial-gradient(ellipse 50% 65% at 50% 38%,#26857916,transparent)}
+#wave{width:min(650px,100%);height:156px;filter:drop-shadow(0 0 9px #53eac333)}
+#hero h1{background:linear-gradient(108deg,#f7fafb 36%,#7ef5d7 46%,#93caff 51%,#ecebff 57%,#f7fafb 64%);background-size:370% 100%;background-clip:text;color:transparent;animation:shine 10s ease-in-out infinite}
+@keyframes shine{0%,20%{background-position:100% 0}80%,100%{background-position:0 0}}
+@media(prefers-reduced-motion:reduce){#hero h1{animation:none}}
+#reason{border-radius:18px;border:1px solid #3b434f;padding:7px 12px;font-size:13px;gap:6px}
+#reason[aria-pressed=true],#studio button.active,.block .preview{color:var(--accent);background:#15342f;border-color:#367266}
+#reason svg{height:16px;width:16px}
+.thought{margin:4px 0 14px;background:#151a21;border-radius:12px;padding:11px 14px;color:#abb7c6;font-size:14px}
+.thought summary{cursor:pointer;color:#8bdacb;font-weight:550}
+.thought div{margin:10px 0;max-height:32vh;overflow:auto;white-space:pre-wrap;line-height:1.55}
+#note.thinking{color:var(--accent)}
+.block>div{justify-content:flex-start;gap:4px;padding:6px 9px 6px 15px}
+.block>div span{margin-right:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.block button,#studio button{font:12px 'Segoe UI',sans-serif;padding:7px 9px;gap:5px}
+.block button svg,#studio svg{height:15px;width:15px}
+.block .preview{margin-left:auto}
+.actions{flex-wrap:wrap}
+#studio{min-width:0;width:52vw;background:#11151a;border-left:1px solid #303740;flex:none;flex-direction:column;position:relative;z-index:5}
+#studio:not([hidden]){display:flex}
+#studio.wide{position:fixed;inset:0;width:100%}
+#studio header{padding:12px 16px;min-height:58px;gap:6px;border-bottom:1px solid var(--line)}
+#filename{font:13px var(--mono);flex:1;min-width:0;padding:7px;outline-color:var(--accent)}
+#viewbar{padding:9px 14px;display:flex;gap:4px;align-items:center;flex-wrap:wrap}
+#run{margin-left:auto;color:#f8c993}
+#stage,#source{flex:1;min-height:0;max-height:none;border:0;background:#0d1015}
+#stage{overflow:auto;position:relative}
+#stage iframe{border:0;width:100%;height:100%;display:block;background:white}
+#stage>img{display:block;width:100%;height:100%;object-fit:contain}
+#stage.grid{background:repeating-conic-gradient(#eceff2 0 25%,white 0 50%) 0/22px 22px}
+#stage.dark{background:#161a22}
+#source{font:14px/1.6 var(--mono);padding:20px;tab-size:2;color:#deebfa}
+#studio footer{padding:11px 16px;font-size:12px;color:#aeb6c2;border-top:1px solid var(--line)}
+#studio footer b{color:var(--accent)}
+#stage pre{white-space:pre-wrap;word-break:break-word}
+.markdown{max-width:850px;padding:22px 30px;margin:auto;font-size:16px;line-height:1.65;overflow-wrap:anywhere;color:#dde3ec}
+.markdown pre{margin:1em 0;border:1px solid var(--line);border-radius:10px}
+.markdown h1{font-size:30px;letter-spacing:-.7px}
+.markdown blockquote{margin:10px 0;border-left:3px solid var(--accent);padding-left:15px;color:#a6b8ca}
+.markdown table{border-collapse:collapse;display:block;overflow:auto}
+.markdown th,.markdown td{padding:6px 12px;border:1px solid #35404c;text-align:left}
+.markdown th{background:#202934}
+.markdown a{color:var(--accent)}
+body.canvas aside{display:none}
+body.canvas #toggle{display:none}
+@media(max-width:1050px){#studio{position:fixed;inset:0;width:100%}#expand{display:none}}
+@media(max-width:550px){#limit{display:none}#reason{padding:7px 9px}#meter{padding:0;font-size:10px}.tools{gap:3px}#wave{height:118px}.block button{padding:7px 5px}.block button svg{display:none}#studio header{padding:10px 6px;gap:0}#studio button{padding:8px 6px}#filename{font-size:12px}#studio footer{font-size:11px}.markdown{padding:15px}}
 </style></head>
 <body>
 <aside>
@@ -105,11 +154,16 @@ body.hide aside{display:none}
 <div id="feed"><div id="messages" class="wrap"></div></div>
 <div id="dock"><div class="wrap">
 <div id="composer"><div id="files"></div><textarea rows="2" id="prompt" aria-label="Message" placeholder="Ask anything, paste code or drop a file…"></textarea>
-<div class="tools"><input id="file" type="file" hidden multiple><button id="attach" title="Attach text or code"><i data-i="clip"></i></button><button id="limit" class="small"></button><span id="meter" title="Context used after last reply"></span><button id="send" title="Send message"></button></div></div>
+<div class="tools"><input id="file" type="file" hidden multiple><button id="attach" title="Attach text or code"><i data-i="clip"></i></button><button id="reason" aria-pressed="false" title="Let Cyber-Tiel think before answering. Thinking uses reply tokens."><i data-i="spark"></i>Reason</button><button id="limit" class="small"></button><span id="meter" title="Context used after last reply"></span><button id="send" title="Send message"></button></div></div>
 <div id="note"></div>
 <div id="suggestions"><button data-text="Review this code for correctness and suggest improvements:\n"><i data-i="code"></i>Review code</button><button data-text="Help me debug this error:\n"><i data-i="bug"></i>Debug an error</button><button data-text="Explain how this works, step by step:\n"><i data-i="book"></i>Explain a concept</button></div>
 </div></div>
 </main>
+<section id="studio" hidden aria-label="Canvas">
+<header><i data-i="code"></i><input id="filename" aria-label="Download filename"><button id="copySrc" title="Copy source"><i data-i="copy"></i></button><button id="saveSrc"><i data-i="save"></i>Download</button><button id="expand" title="Toggle full screen">⛶</button><button id="closeStudio" title="Close canvas"><i data-i="close"></i></button></header>
+<div id="viewbar"><button id="view">Preview</button><button id="editSrc">Source</button><button id="restore">Reset</button><button id="png" hidden>Save PNG</button><button id="bg" hidden>Background</button><button id="run" hidden>Run scripts</button></div>
+<div id="stage"></div><textarea id="source" aria-label="Source editor" spellcheck="false" hidden></textarea>
+<footer id="studioNote"></footer></section>
 <dialog id="dialog"><form id="form"><h2>Chat settings</h2>
 <div class="small">Cyber-Tiel · Q4_K_XL · Greedy decoding</div>
 <label for="sys">System prompt for this chat</label><textarea id="sys" rows="4" placeholder="How should the model respond?"></textarea>
@@ -120,36 +174,213 @@ body.hide aside{display:none}
 <div hidden id="notice"></div>
 <script>
 const $=id=>document.getElementById(id)
-const paths={logo:'M1 4h5l2 10L14 4h5L9 21H5z M13 16l3 5L26 4h-5z',plus:'M5 12h14M12 5v14',search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6',save:'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',settings:'M9 3h6l.6 2.7 2.6 1.6 2.3-.3 2 5-2.6 1.7-.8 2.5.6 2.2-4.3 3-1.9-1.9h-3l-1.9 1.9-4.3-3 .6-2.2-.8-2.5L1.5 12l2-5 2.3.3 2.6-1.6zM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0',panel:'M3 4h18v16H3zM9 4v16',sliders:'M3 7h4m5 0h9M3 17h9m5 0h4M7 5h5v4H7zM12 15h5v4h-5z',clip:'M20 12 11 21a6 6 0 0 1-8-8L14 2a4 4 0 0 1 6 6L9 19a2.2 2.2 0 0 1-3-3l10-10',code:'m7 6-6 6 6 6m10-12 6 6-6 6M14 4l-4 16',book:'M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14',bug:'M7 9h10v6a5 5 0 0 1-10 0zM9 9V5h6v4m-8 3H3m14 0h4M7 9 3 5m14 4 4-4M7 16l-4 4m14-4 4 4',send:'M12 20V4m-7 7 7-7 7 7',stop:'M6 6h12v12H6z',close:'M6 6l12 12M6 18 18 6',copy:'M8 8h12v13H8zM4 16H3V3h12v1',retry:'M3 11a9 9 0 1 1 2 7M3 4v7h7',edit:'M4 16 17 3l4 4L8 20l-5 1zM14 6l4 4'}
+const paths={spark:'M10 3l2.6 6.4L19 12l-6.4 2.6L10 21l-2.6-6.4L1 12l6.4-2.6zM20 2v6m-3-3h6',eye:'M1 12Q12 -4 23 12Q12 28 1 12zM16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0',logo:'M1 4h5l2 10L14 4h5L9 21H5z M13 16l3 5L26 4h-5z',plus:'M5 12h14M12 5v14',search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6',save:'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',settings:'M9 3h6l.6 2.7 2.6 1.6 2.3-.3 2 5-2.6 1.7-.8 2.5.6 2.2-4.3 3-1.9-1.9h-3l-1.9 1.9-4.3-3 .6-2.2-.8-2.5L1.5 12l2-5 2.3.3 2.6-1.6zM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0',panel:'M3 4h18v16H3zM9 4v16',sliders:'M3 7h4m5 0h9M3 17h9m5 0h4M7 5h5v4H7zM12 15h5v4h-5z',clip:'M20 12 11 21a6 6 0 0 1-8-8L14 2a4 4 0 0 1 6 6L9 19a2.2 2.2 0 0 1-3-3l10-10',code:'m7 6-6 6 6 6m10-12 6 6-6 6M14 4l-4 16',book:'M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14',bug:'M7 9h10v6a5 5 0 0 1-10 0zM9 9V5h6v4m-8 3H3m14 0h4M7 9 3 5m14 4 4-4M7 16l-4 4m14-4 4 4',send:'M12 20V4m-7 7 7-7 7 7',stop:'M6 6h12v12H6z',close:'M6 6l12 12M6 18 18 6',copy:'M8 8h12v13H8zM4 16H3V3h12v1',retry:'M3 11a9 9 0 1 1 2 7M3 4v7h7',edit:'M4 16 17 3l4 4L8 20l-5 1zM14 6l4 4'}
 function icon(k){return '<svg aria-hidden="true" viewBox="0 0 26 24"><path d="'+paths[k]+'"/></svg>'}
 document.querySelectorAll('[data-i]').forEach(el=>el.outerHTML=icon(el.dataset.i))
-function wave(){
+const reduce=matchMedia('(prefers-reduced-motion: reduce)')
+let frame=0,lastWave=0
+function wave(now=0){
+ cancelAnimationFrame(frame)
  const c=$('wave'),w=c.clientWidth,h=c.clientHeight
- if(!w)return
- c.width=w*2;c.height=h*2
- const g=c.getContext('2d');g.scale(w*2/540,2)
- let paint=g.createLinearGradient(0,0,540,0)
- ;['#52b9ff00','#56bfff','#72ffcf','#89a3ff','#899aff00'].forEach((k,i)=>paint.addColorStop(i/4,k))
- g.strokeStyle=paint
- for(let i=0;i<46;i++){
-  g.beginPath();g.globalAlpha=.18+.35*Math.pow(Math.cos(i/14),4);g.lineWidth=.83
-  for(let x=0;x<=540;x+=2){
-   const s=(x-270)/90,t=i/45
-   let y=63+Math.exp(-s*s*.48)*(43*Math.sin(3.5*s+t*5.2)+10*Math.cos(t*5+s*2))+(t-.5)*8
+ if(!w||!h||document.hidden)return
+ if(!reduce.matches)frame=requestAnimationFrame(wave)
+ if(now&&now-lastWave<32&&!reduce.matches)return
+ lastWave=now
+ const ratio=Math.min(2,devicePixelRatio)
+ if(c.width!==Math.round(w*ratio)||c.height!==Math.round(h*ratio)){
+  c.width=Math.round(w*ratio);c.height=Math.round(h*ratio)
+ }
+ const g=c.getContext('2d'),t=reduce.matches?0:now*.00068
+ g.setTransform(c.width/640,0,0,c.height/160,0,0)
+ g.clearRect(0,0,640,160)
+ const paint=g.createLinearGradient(0,0,640,0)
+ paint.addColorStop(0,'#49aeff00');paint.addColorStop(.25,'#45bfff')
+ paint.addColorStop(.49+.08*Math.sin(t),'#78ffda')
+ paint.addColorStop(.74,'#a29bff');paint.addColorStop(1,'#9077ff00')
+ g.strokeStyle=paint;g.globalCompositeOperation='lighter'
+ for(let i=0;i<43;i++){
+  const phase=i*.108, gleam=Math.pow(Math.cos(phase*.76+t*.95),8)
+  g.beginPath();g.globalAlpha=.17+.47*gleam;g.lineWidth=.84+gleam*.58
+  for(let x=0;x<=640;x+=3){
+   const s=(x-320)/105
+   const amp=Math.exp(-.43*(s-.21*Math.sin(t))**2)
+   const y=80+amp*(44*Math.sin(3.9*s+phase-1.65*t)+17*Math.cos(1.9*s-phase*.86+t))+(i-21)*.22
    g.lineTo(x,y)
-  }g.stroke()
+  }
+  g.stroke()
  }
 }
+document.addEventListener('visibilitychange',()=>wave())
+reduce.onchange=()=>wave()
 const esc=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
 const fence=String.fromCharCode(96).repeat(3)
-function rich(s){
- return s.split(fence).map((part,i)=>{
- if(!(i%2))return esc(part).replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>').replace(/\x60([^\x60\n]+)\x60/g,'<code>$1</code>').replace(/^#{1,4} (.*)$/gm,'<strong>$1</strong>')
- let cut=part.indexOf('\n'),lang=cut<0?'code':part.slice(0,cut)
- const code=esc(part.slice(cut+1)).replace(/("[^"\n]*"|'[^'\n]*')|\b(function|async|const|let|def|return|import|from|class|fn|use|for|in|if|elif|else|true|false|await|while|match|pub|struct|var|new|export|break|try|catch|None|True|False)\b|\b(\d+)\b/g,(m,a,b)=>'<span class="'+(a?'str':b?'kw':'num')+'">'+m+'</span>')
- return '<div class="block"><div>'+esc(lang||'code')+'<button class="copyCode">'+icon('copy')+'Copy</button></div><pre>'+code+'</pre></div>'
- }).join('')
+const aliases={js:'javascript',md:'markdown',htm:'html',py:'python',ts:'typescript',rs:'rust',yml:'yaml'}
+const extensions={python:'py',javascript:'js',typescript:'ts',markdown:'md',rust:'rs',shell:'sh',bash:'sh',powershell:'ps1',csharp:'cs','c++':'cpp',text:'txt',code:'txt',plaintext:'txt'}
+function detect(lang,source){
+ let t=lang.toLowerCase().trim().split(/\s+/)[0].split('.').pop()
+ const start=source.trimStart().replace(/^<\?xml.*?\?>\s*/i,'')
+ if(/^<svg\b/i.test(start))return 'svg'
+ if(/^<(?:!doctype html|html)\b/i.test(start))return 'html'
+ return aliases[t]||t||'text'
 }
+function fileName(t){return 'snippet.'+(Object.hasOwn(extensions,t)?extensions[t]:/^[\w]{1,12}$/.test(t)?t:'txt')}
+function download(name,text){
+ const a=document.createElement('a')
+ a.download=name.replace(/[\\/:*?"<>|]/g,'_')||'snippet.txt'
+ a.href=URL.createObjectURL(new Blob([text],{type:'text/plain;charset=utf-8'}))
+ a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000)
+}
+function sourceBlock(lang,source){
+ const t=detect(lang,source)
+ const code=esc(source).replace(/("[^"\n]*"|'[^'\n]*')|\b(function|async|const|let|def|return|import|from|class|fn|use|for|in|if|elif|else|true|false|await|while|match|pub|struct|var|new|export|break|try|catch|None|True|False)\b|\b(\d+)\b/g,(m,a,b)=>'<span class="'+(a?'str':b?'kw':'num')+'">'+m+'</span>')
+ const label=['html','svg','markdown','json','csv','tsv'].includes(t)?'Preview':'Open'
+ return '<div class="block"><div><span>'+esc(t)+'</span><button class="preview">'+icon('eye')+label+'</button><button class="saveCode">'+icon('save')+'Save</button><button class="copyCode">'+icon('copy')+'Copy</button></div><pre>'+code+'</pre></div>'
+}
+function inline(s){
+ return esc(s).replace(/\*\*([^*\n]+)\*\*/g,'<strong>$1</strong>').replace(/\x60([^\x60\n]+)\x60/g,'<code>$1</code>').replace(/(^|\s)\*([^*\n]+)\*/g,'$1<em>$2</em>').replace(/~~([^~]+)~~/g,'<del>$1</del>')
+}
+function rich(s){
+ if(['svg','html'].includes(detect('',s)))return sourceBlock('',s)
+ // Match the opening fence length, preserving embedded shorter fences.
+ const pat=/^(\x60{3,}|~{3,})([^\n]*)\n([\s\S]*?)(?:^\1[ \t]*(?=\n|$)|(?![\s\S]))/gm
+ let out='',i=0
+ const prose=t=>inline(t).replace(/^#{1,6} (.*)$/gm,'<strong>$1</strong>')
+ for(const m of s.matchAll(pat)){
+  out+=prose(s.slice(i,m.index))+sourceBlock(m[2],m[3])
+  i=m.index+m[0].length
+ }
+ return out+prose(s.slice(i))
+}
+function table(rows,header=true){
+ return '<table>'+rows.map((row,i)=>{const tag=header&&!i?'th':'td';return '<tr>'+row.map(x=>'<'+tag+'>'+esc(x)+'</'+tag+'>').join('')+'</tr>'}).join('')+'</table>'
+}
+function markdown(text){
+ const lines=text.split(/\r?\n/),blocks=[]
+ for(let i=0;i<lines.length;i++){
+  let line=lines[i],m
+  if((m=line.match(/^(\x60{3,}|~{3,})/))){
+   let code=[]
+   while(++i<lines.length&&!lines[i].startsWith(m[1]))code.push(lines[i])
+   blocks.push('<pre>'+esc(code.join('\n'))+'</pre>')
+  }else if((m=line.match(/^(#{1,6}) (.*)$/))){
+   const tag='h'+m[1].length;blocks.push('<'+tag+'>'+inline(m[2])+'</'+tag+'>')
+  }else if(line.includes('|')&&/^\s*\|?\s*:?-{3,}/.test(lines[i+1]||'')){
+   const cells=l=>l.trim().replace(/^\||\|$/g,'').split('|').map(x=>x.trim())
+   const rows=[cells(line)];i++
+   while(lines[i+1]?.includes('|'))rows.push(cells(lines[++i]))
+   blocks.push(table(rows))
+  }else if(/^[-*+] |^\d+\. /.test(line)){
+   const ordered=/^\d/.test(line),tag=ordered?'ol':'ul',pat=ordered?/^\d+\. /:/^[-*+] /
+   let items=''
+   do{items+='<li>'+inline(lines[i].replace(pat,'')).replace(/^\[x\]/i,'☑').replace(/^\[ \]/,'☐')+'</li>'}while(pat.test(lines[i+1])&&++i)
+   blocks.push('<'+tag+'>'+items+'</'+tag+'>')
+  }else if(/^> /.test(line))blocks.push('<blockquote>'+inline(line.slice(2))+'</blockquote>')
+  else if(/^---+$/.test(line))blocks.push('<hr>')
+  else if(line.trim())blocks.push('<p>'+inline(line)+'</p>')
+ }
+ return blocks.join('')
+}
+function csv(text,sep){
+ const rows=[],row=[];let v='',q=false
+ for(let i=0;i<text.length;i++){
+  const c=text[i]
+  if(c==='"'){if(q&&text[i+1]==='"'){v+='"';i++}else q=!q}
+  else if(!q&&c===sep){row.push(v);v=''}
+  else if(!q&&c==='\n'){row.push(v);rows.push(row.splice(0));v=''}
+  else if(c!=='\r')v+=c
+ }
+ if(v||row.length)rows.push([...row,v])
+ return table(rows)
+}
+let artifact=null,objectUrl=null
+function clearStage(){
+ $('stage').replaceChildren()
+ if(objectUrl)URL.revokeObjectURL(objectUrl)
+ objectUrl=null
+}
+function closeStudio(){
+ clearStage();$('studio').hidden=true;$('studio').classList.remove('wide')
+ document.body.classList.remove('canvas');artifact=null
+}
+function openStudio(type,source){
+ artifact={type,source}
+ $('source').value=source;$('filename').value=fileName(type)
+ $('studio').hidden=false;document.body.classList.add('canvas')
+ $('stage').className=type==='svg'?'grid':''
+ display(['html','svg','markdown','json','csv','tsv'].includes(type))
+}
+function display(preview,run=false){
+ const t=artifact.type,code=$('source').value,stage=$('stage')
+ clearStage()
+ $('view').classList.toggle('active',preview);$('editSrc').classList.toggle('active',!preview)
+ $('source').hidden=preview;stage.hidden=!preview
+ $('run').hidden=!preview||t!=='html'
+ $('png').hidden=$('bg').hidden=!preview||t!=='svg'
+ $('studioNote').textContent='Edits stay in this canvas. Download to keep them.'
+ if(!preview){$('source').focus();return}
+ try{
+  if(t==='html'){
+   const frame=document.createElement('iframe')
+   frame.title='HTML preview'
+   frame.setAttribute('sandbox',run?'allow-scripts':'')
+   frame.referrerPolicy='no-referrer'
+   const policy="default-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src "+(run?"'unsafe-inline'":"'none'")
+   // Strip navigational markup in the inert template. Never attach generated HTML to this page.
+   const tpl=document.createElement('template');tpl.innerHTML=code
+   tpl.content.querySelectorAll('base,meta[http-equiv],iframe,object,embed').forEach(n=>n.remove())
+   tpl.content.querySelectorAll('a,area').forEach(n=>{n.removeAttribute('href');n.removeAttribute('xlink:href')})
+   frame.srcdoc='<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="'+policy+'">'+tpl.innerHTML
+   stage.append(frame)
+   $('run').textContent=run?'Stop scripts':'Run scripts'
+   $('studioNote').textContent=run?'Scripts running in an isolated frame.':'Static preview · Scripts are off. External assets are blocked.'
+  }else if(t==='svg'){
+   const svg=code.replace(/<svg\b(?![^>]*\sxmlns=)/i,'<svg xmlns="http://www.w3.org/2000/svg"')
+   const doc=new DOMParser().parseFromString(svg,'image/svg+xml')
+   if(doc.querySelector('parsererror')||doc.documentElement.localName!=='svg')throw Error('Invalid SVG. Check the source.')
+   const img=new Image()
+   img.alt='SVG preview';objectUrl=URL.createObjectURL(new Blob([svg],{type:'image/svg+xml'}))
+   img.src=objectUrl;stage.append(img)
+  }else if(['markdown','csv','tsv'].includes(t)){
+   const div=document.createElement('div');div.className='markdown'
+   div.innerHTML=t==='markdown'?markdown(code):csv(code,t==='csv'?',':'\t')
+   stage.append(div)
+  }else{
+   const pre=document.createElement('pre');pre.textContent=t==='json'?JSON.stringify(JSON.parse(code),null,2):code;stage.append(pre)
+  }
+ }catch(err){stage.textContent=err.message}
+}
+$('closeStudio').onclick=closeStudio
+$('expand').onclick=()=>$('studio').classList.toggle('wide')
+$('restore').onclick=()=>{$('source').value=artifact.source;display(true)}
+$('png').onclick=async()=>{
+ const img=$('stage').querySelector('img')
+ if(!img)return toast('No valid SVG to export')
+ try{
+  await img.decode()
+  const root=new DOMParser().parseFromString($('source').value,'image/svg+xml').documentElement
+  const box=root.viewBox.baseVal
+  const ratio=box.width&&box.height?box.width/box.height:img.naturalWidth/img.naturalHeight
+  const c=document.createElement('canvas')
+  c.width=Math.max(1,Math.round(1600*Math.min(1,ratio)))
+  c.height=Math.max(1,Math.round(1600*Math.min(1,1/ratio)))
+  c.getContext('2d').drawImage(img,0,0,c.width,c.height)
+  c.toBlob(blob=>{
+   if(!blob)return toast('PNG export failed')
+   const a=document.createElement('a');a.href=URL.createObjectURL(blob)
+   a.download=($('filename').value.replace(/\.svg$/i,'')||'graphic')+'.png'
+   a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000)
+  })
+ }catch{toast('Unable to render this SVG as PNG')}
+}
+$('bg').onclick=()=>$('stage').className=$('stage').className==='grid'?'dark':'grid'
+$('run').onclick=()=>{
+ if($('run').textContent==='Stop scripts')display(true)
+ else if(confirm('Run this HTML’s JavaScript in a sandboxed frame? Only run code you trust.'))display(true,true)
+}
+$('view').onclick=()=>display(true)
+$('editSrc').onclick=()=>display(false)
+$('copySrc').onclick=async()=>{await navigator.clipboard.writeText($('source').value);toast('Copied')}
+$('saveSrc').onclick=()=>download($('filename').value,$('source').value)
 let chats=JSON.parse(localStorage.warpChats||'[]'), current, busy=false, aborter, attachments=[], status='loading', ctx=32768, timer
 const mobile=()=>innerWidth<=760
 document.body.classList.toggle('hide',mobile())
@@ -175,15 +406,19 @@ function historyList(){
 }
 function openChat(c){
  if(busy)return toast('Stop generation first')
- current=c||{id:crypto.randomUUID(),messages:[],system:'',limit:Number(localStorage.warpLimit)||4096}
+ closeStudio()
+ current=c||{id:crypto.randomUUID(),messages:[],system:'',thinking:false,limit:Number(localStorage.warpLimit)||4096}
  if(mobile())document.body.classList.add('hide')
  attachments=[];showFiles();$('prompt').value='';resize();historyList();render();$('note').textContent='';update()
+}
+function reasoning(m){
+ return m.reasoning_content?'<details class="thought"><summary>Reasoning · '+(m.thoughtCount||'Cyber-Tiel')+' </summary><div>'+esc(m.reasoning_content)+'</div></details>':''
 }
 function render(){
  $('messages').innerHTML=current.messages.map((m,i)=>{
  const last=i===current.messages.length-1
  return m.role==='user'?'<div class="user">'+esc(m.content)+'</div>':
- '<div class="bot">'+icon('logo')+'Cyber-Tiel</div><div class="answer">'+rich(m.content)+'</div><div class="actions"><button title="Copy response" data-copy="'+i+'">'+icon('copy')+'</button>'+
+ '<div class="bot">'+icon('logo')+'Cyber-Tiel</div>'+reasoning(m)+'<div class="answer">'+rich(m.content)+'</div><div class="actions"><button title="Copy response" data-copy="'+i+'">'+icon('copy')+'</button><button title="View as Markdown" data-markdown="'+i+'">'+icon('book')+'</button>'+
  (last&&!busy?'<button title="Regenerate" id="retry">'+icon('retry')+'</button><button title="Edit last message" id="edit">'+icon('edit')+'</button>':'')+'<span class="small">'+esc(m.stats||'')+'</span></div>'
  }).join('')
  const empty=!current.messages.length
@@ -191,7 +426,9 @@ function render(){
  if(empty)wave()
  $('feed').scrollTop=$('feed').scrollHeight
 }
+$('reason').onclick=()=>{current.thinking=!current.thinking;persist();update();toast(current.thinking?'Reasoning on · Uses reply tokens':'Direct answers on')}
 function update(){
+ $('reason').setAttribute('aria-pressed',String(!!current.thinking));$('reason').disabled=busy
  $('send').innerHTML=icon(busy?'stop':'send')
  $('send').title=busy?'Stop generating':'Send message'
  $('send').disabled=!busy&&(status!=='ready'||!($('prompt').value.trim()||attachments.length))
@@ -205,7 +442,7 @@ async function health(){
  if(!r.ok)status=r.status===401?'key required':'offline'
  else{
  const info=await r.json();status=info.status;ctx=info.context
- if(busy&&info.last.prompt&&!current.messages.at(-1).content)$('note').textContent='Processing '+info.last.processed.toLocaleString()+' / '+info.last.prompt.toLocaleString()+' tokens'
+ if(busy&&info.last.prompt&&!current.messages.at(-1).reasoning_content&&!current.messages.at(-1).content)$('note').textContent='Processing '+info.last.processed.toLocaleString()+' / '+info.last.prompt.toLocaleString()+' tokens'
  }
  }catch{status='offline'}
  $('state').textContent={ready:'Local · Ready',generating:'Generating',loading:'Loading model…',offline:'Offline'}[status]||status
@@ -236,7 +473,7 @@ async function submit(retry=false){
  current.messages.push({role:'user',content:text})
  p.value='';resize();attachments=[];showFiles()
  }
- const messages=current.messages.map(({role,content})=>({role,content}))
+ const messages=current.messages.map(({role,content,reasoning_content})=>({role,content,reasoning_content}))
  if(current.system)messages.unshift({role:'system',content:current.system})
  busy=true;aborter=new AbortController()
  const answer={role:'assistant',content:''}
@@ -246,7 +483,7 @@ async function submit(retry=false){
  let usage,first,finished=false
  try{
  const r=await fetch('/v1/chat/completions',{method:'POST',headers:headers(),signal:aborter.signal,
- body:JSON.stringify({model:'cyber-tiel',messages,stream:true,max_tokens:current.limit,stream_options:{include_usage:true}})})
+ body:JSON.stringify({model:'cyber-tiel',messages,enable_thinking:!!current.thinking,stream:true,max_tokens:current.limit,stream_options:{include_usage:true}})})
  if(!r.ok)throw Error((await r.json()).error.message)
  let buf=''
  for await(const piece of r.body.pipeThrough(new TextDecoderStream())){
@@ -259,9 +496,19 @@ async function submit(retry=false){
  if(obj.usage){usage=obj.usage;current.used=usage.total_tokens}
  const part=obj.choices[0]
  if(part?.finish_reason==='length')answer.stats='Token limit reached · '
+ const thought=part?.delta?.reasoning_content
+ if(thought){
+  if(!first)first=performance.now()
+  answer.reasoning_content=(answer.reasoning_content||'')+thought
+  $('note').className='thinking'
+  $('note').textContent='Thinking · '+((performance.now()-first)/1000).toFixed(1)+'s'
+  continue
+ }
  const delta=part?.delta?.content
  if(delta){
- if(!first){first=performance.now();$('note').textContent=''}
+ if(!first)first=performance.now()
+ if(!answer.content&&answer.reasoning_content)area.insertAdjacentHTML('beforebegin',reasoning(answer))
+ $('note').textContent=''
  const feed=$('feed'),follow=feed.scrollHeight-feed.scrollTop-feed.clientHeight<90
  answer.content+=delta;area.innerHTML=rich(answer.content)
  if(follow)feed.scrollTop=feed.scrollHeight
@@ -269,10 +516,14 @@ async function submit(retry=false){
  }
  }
  if(!finished)throw Error('Connection interrupted')
+ if(answer.reasoning_content){
+  answer.thoughtCount=usage?.completion_tokens_details?.reasoning_tokens+' tokens'
+  if(!answer.content.trim())answer.stats='Reasoning used the reply budget. Increase max tokens or disable Reason and regenerate. '
+ }
  if(usage&&first)answer.stats=(answer.stats||'')+usage.completion_tokens+' tokens · '+(usage.completion_tokens/Math.max(.01,(performance.now()-first)/1000)||0).toFixed(1)+' tok/s · '+usage.prompt_tokens_details.cached_tokens.toLocaleString()+' cached'
  }catch(e){answer.stats=e.name==='AbortError'?'Stopped':e.message}
  finally{
- busy=false;$('note').textContent='';persist();render();update();health()
+ busy=false;$('note').className='';$('note').textContent='';persist();render();update();health()
  }
 }
 $('messages').onclick=async e=>{
@@ -283,7 +534,14 @@ $('messages').onclick=async e=>{
  openChat({...current,id:crypto.randomUUID(),messages:current.messages.slice(0,-2)})
  $('prompt').value=text;resize();update();$('prompt').focus();return
  }
- const text=b.classList.contains('copyCode')?b.parentNode.nextElementSibling.textContent:current.messages[b.dataset.copy]?.content
+ if(b.dataset.markdown)return openStudio('markdown',current.messages[b.dataset.markdown].content)
+ const block=b.closest('.block')
+ const text=block?block.querySelector('pre').textContent:current.messages[b.dataset.copy]?.content
+ if(block){
+  const type=block.querySelector('span').textContent
+  if(b.classList.contains('preview'))return openStudio(type,text)
+  if(b.classList.contains('saveCode'))return download(fileName(type),text)
+ }
  if(text){await navigator.clipboard.writeText(text);toast('Copied')}
 }
 $('toggle').onclick=()=>{document.body.classList.toggle('hide');wave()}
@@ -292,7 +550,7 @@ $('search').oninput=historyList
 $('send').onclick=()=>submit()
 $('prompt').oninput=()=>{resize();update()}
 $('prompt').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();if(!busy)submit()}}
-document.onkeydown=e=>{if(e.ctrlKey&&e.key==='u'){e.preventDefault();openChat()}if(e.key==='Escape'&&busy)aborter.abort()}
+document.onkeydown=e=>{if(e.ctrlKey&&e.key==='u'){e.preventDefault();openChat()}if(e.key==='Escape'){if(artifact)closeStudio();else if(busy)aborter.abort()}}
 $('file').onchange=e=>{attach([...e.target.files]);e.target.value=''}
 $('attach').onclick=()=>$('file').click()
 document.ondragover=e=>e.preventDefault()
@@ -319,7 +577,7 @@ $('export').onclick=()=>{
  const a=document.createElement('a')
  a.download='warp-chat.md';a.href=URL.createObjectURL(new Blob([current.messages.map(m=>'## '+m.role+'\n\n'+m.content).join('\n\n')],{type:'text/markdown'}));a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)
 }
-window.onresize=wave
+window.onresize=()=>wave()
 document.querySelector('main').addEventListener('click',e=>{if(mobile()&&!e.target.closest('#toggle'))document.body.classList.add('hide')})
 openChat();health();setInterval(health,2000)
 </script></body></html>

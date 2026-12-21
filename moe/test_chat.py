@@ -2,6 +2,7 @@ import json
 import unittest
 
 import chat
+import responses
 
 TOOLS = {
     "probe": {
@@ -64,6 +65,80 @@ class EnvelopeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             chat.tools_for(
                 {"tools": spec, "tool_choice": {"function": {"name": "other"}}}
+            )
+
+
+class ReasoningAndResponses(unittest.TestCase):
+    def test_reason_mode(self):
+        body = {"enable_thinking": True, "messages": [{"role": "user", "content": "A"}]}
+        start = chat.prompt(body, {})
+        self.assertTrue(start.endswith(chat.THINK))
+        body["messages"].extend(
+            [
+                {"role": "assistant", "reasoning_content": "r", "content": "\n\nB"},
+                {"role": "user", "content": "C"},
+            ]
+        )
+        self.assertTrue(
+            chat.prompt(body, {}).startswith(start + "r\x01F\n\nB" + chat.END)
+        )
+        with self.assertRaises(TypeError):
+            chat.prompt({**body, "enable_thinking": "false"}, {})
+
+    def test_response_stream(self):
+        events = []
+        r = responses.Response(
+            "cyber-tiel",
+            set(),
+            lambda evt: events.append(json.loads(chat.compact(evt))),
+        )
+        r.event("created", response=r.data)
+        r.emit({"content": "hello"})
+        r.emit({"content": " world"})
+        r.emit(
+            {
+                "tool_calls": [
+                    {"id": "call_1", "function": {"name": "read", "arguments": "{}"}}
+                ]
+            }
+        )
+        result = r.finish(
+            "tool_calls",
+            {
+                "prompt_tokens": 10,
+                "completion_tokens": 20,
+                "total_tokens": 30,
+                "prompt_tokens_details": {"cached_tokens": 4},
+            },
+        )
+        self.assertEqual(result["output"][0]["content"][0]["text"], "hello world")
+        self.assertEqual(result["output"][1]["call_id"], "call_1")
+        self.assertEqual(events[-1]["type"], "response.completed")
+        self.assertEqual(
+            [e["sequence_number"] for e in events], list(range(len(events)))
+        )
+        req, _ = responses.as_chat(
+            {
+                "instructions": "use tools",
+                "input": result["output"]
+                + [
+                    {
+                        "type": "function_call_output",
+                        "call_id": "call_1",
+                        "output": "42",
+                    }
+                ],
+            }
+        )
+        self.assertEqual(req["messages"][-1]["content"], "42")
+        self.assertEqual(req["messages"][-2]["tool_calls"][0]["id"], "call_1")
+
+    def test_unsupported_inputs(self):
+        with self.assertRaises(ValueError):
+            responses.as_chat({"previous_response_id": "missing", "input": "next"})
+        with self.assertRaises(ValueError):
+            responses.as_chat(
+                {"input": [{"role": "user", "content": [{"type": "input_image"}]}]}
             )
 
 
