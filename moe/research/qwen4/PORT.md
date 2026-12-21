@@ -7,7 +7,9 @@ is the requested uncensored candidate. [Pinned checksums](huihui.json) differ
 from standard Unsloth on shard 1 only. The publisher describes a modification
 of layers 3 through 31. The effect on tool reliability is unknown.
 
-- Body, 22,655,508,576 bytes, in F:/AI Models/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF.
+- Body, 22,655,508,576 bytes. The launchers prefer
+  %USERPROFILE%/.lmstudio/models/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF
+  and fall back to the same relative folder in F:/AI Models.
 - Lookup table, 11,520,258,240 bytes, under the same relative path in
   %USERPROFILE%/.lmstudio/models on the SSD.
 - Files have a .part suffix until the background transfer validates SHA-256.
@@ -20,7 +22,8 @@ From the moe directory after download, inspect the pair without GPU execution.
 
 ~~~powershell
 $rel = 'huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF'
-$folder = Join-Path 'F:/AI Models' $rel
+$folder = Join-Path "$env:USERPROFILE/.lmstudio/models" $rel
+if (!(Test-Path (Join-Path $folder '*-00001-of-00002.gguf'))) { $folder = Join-Path 'F:/AI Models' $rel }
 $body = Join-Path $folder 'Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf'
 $table = Join-Path "$env:USERPROFILE/.lmstudio/models/$rel" 'Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf'
 python -B research/qwen4/plan.py --variant huihui --folder $folder --table $table --verify
@@ -29,7 +32,7 @@ python -B research/qwen4/plan.py --variant huihui --folder $folder --table $tabl
 
 The Rust inspection path checks directory structure, dimensions, offsets and
 expert encodings. The optional Python verification reads both files to check
-the publisher hashes. A truncated shard should fail inspection. The HTTP worker has its own model-specific state and remains on Cyber.
+the publisher hashes. A truncated shard should fail inspection. Use the Qwen4 server launcher for Chat and Work.
 
 ## Which variant to test next
 
@@ -103,8 +106,45 @@ The server uses the effort preamble and contiguous thinking tokens from
 the local GGUF. Reason off selects `off`. Reason on selects `high` and
 the worker enforces the requested token budget. Generation is greedy.
 The last exact prompt and reply can be reused for the next turn. Editing
-earlier text, changing the preamble or cancelling a generation can require
-a new prefill. Chat compaction is distinct from sparse attention.
+earlier text, changing the preamble or switching models can require a
+new prefill. Chat compaction is distinct from sparse attention.
+
+### Stop and resume
+
+Work stops both the Pi subprocess and its active inference request.
+A scoped cancellation signal cannot affect unrelated API clients. The
+worker may need to finish one prompt chunk. Type the next request while
+it stops. The draft survives a page reload in the same tab.
+
+The native worker retains up to four recent recurrent checkpoints in
+host RAM (about 253 MiB), sharing the live KV cache. After a cancelled
+request or a rejected tool reply, it can restore a matching earlier
+prefix. On a fresh prompt of at least 2,048 tokens, two intermediate
+checkpoints also cover late edits. They fall on existing batch boundaries
+near halfway and near the start of the last eighth (up to 2,048 tokens
+from the end). Newer turns can evict them. A mismatch invalidates later
+checkpoints before any KV writes.
+A worker exit, engine reload or changed earlier messages can still cause
+a full prefill. The activity panel reports the actual number reused.
+Malformed JSON tool batches are rejected as a unit. Build mode can retry
+once when repair is enabled and the tool budget permits.
+
+Run `python research/qwen4/recovery_smoke.py` from `moe` with an idle
+Qwen4 server. This discards one completed reply, tests a new continuation
+and compares the output with a forced cold replay. It replaces the
+current prefix. On the P4000 this replay reused 3,193 of 3,220 prompt
+tokens and took 0.61 s to prefill. Cold replay took 55.26 s and gave
+the same answer. In an isolated Work playground, cancelling during
+reasoning returned Build in 0.35 s. The continuation reused 3,178 of
+3,227 tokens. Cancelling during prefill returned Build in 3.99 s and
+recovered 3,628 processed tokens after a page refresh. These are single
+measurements, including the UI poll delay, on the 32K server.
+
+The SSD build also ran the recovery script with `--rows 160`. After
+discarding a reply it reused 2,300 of 2,327 tokens (0.72 s prefill
+versus 35.64 s cold). Editing the question near the end of the original
+message reused 2,075 of 2,308 tokens (3.75 s versus 34.98 s). Both
+answers matched independent cold replays.
 
 For an optional live check, run `python research/qwen4/server_smoke.py --browser`
 from `moe` with the Qwen4 server ready. This requires Chrome and Playwright,
@@ -120,7 +160,7 @@ were also exercised. These checks cover text chat and one read tool.
 ## Native CLI
 
 From the repository root, build once and keep the terminal open to avoid
-repeated HDD loads. The launcher uses the split paths above. It builds on
+repeated model loads. The launcher uses the shard paths above. It builds on
 first use if the executable is missing.
 
 ~~~powershell
@@ -289,6 +329,44 @@ token at batch 128 and 126.16 MiB at batch 256, compared with 445.50 MiB
 sequentially. The estimate counts one pass per expert group and excludes
 cache effects. The larger batch saved 0.089 s, so 128 remains the default.
 Both batch sizes fit the full 43-token prompt in one chunk.
+
+### CPU group width
+
+The default reduces four independent integer dot products together with
+AVX2, retaining the original FP32 operation order. For a paired timing run,
+use the release-mode Rust test `bench_four` with `--ignored --nocapture`.
+On the i7-7820HQ the synthetic Q4_K, Q5_K and IQ4_XS projections took
+1.873, 2.105 and 3.820 ms, down from 2.185, 2.670 and 4.132 ms.
+All output bits matched. These are kernel timings only.
+
+Set `WARP_Q4_WIDE=1` before starting the Qwen4 worker to let eight
+tokens share a weight block. The ignored `bench_group_width` test uses
+real weights from four layers with synthetic 128-token routing. Wider
+groups reduced estimated reads per layer from 4.86 to 4.41 MiB/token.
+They won two of four paired runs, so four remains the default. The
+`grouped_expert_parity` test checks 13 rows against single-token experts
+with 1, 3, 4 and 8 CPU threads.
+
+### Resident HTTP benchmarks
+
+Run `python -B research/qwen4/live_bench.py` from `moe` on an idle
+32,768-token worker. It replaces the current prefix. These measurements
+used 32 CPU and eight GPU expert layers, eight CPU threads and batch 128.
+Each pass alternates a 901-token retrieval prompt with a 43-token Python
+request producing 64 tokens. The table reports medians of four pairs
+after one warm-up pair. Cached input was zero for each request.
+
+| Worker | Load (s) | Retrieval prefill (tok/s) | Python decode (tok/s) |
+|---|---:|---:|---:|
+| Earlier worker, body on HDD | 296.42 | 63.27 | 18.13 |
+| Vector reduction, both shards on SSD | 65.33 | 63.02 | 16.48 |
+| Same SSD worker, second pass | already loaded | 66.96 | 18.76 |
+
+Both answer hashes matched across every pass. Startup includes warming
+14,992 MiB of CPU weights. Windows file caching and other workloads were
+uncontrolled. The load measurements are single observations. The spread
+across the SSD passes is larger than the difference from baseline, so
+these runs do not establish a steady-state throughput improvement.
 
 ### Generation after prefill
 

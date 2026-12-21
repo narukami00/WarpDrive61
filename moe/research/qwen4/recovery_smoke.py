@@ -72,6 +72,17 @@ def main():
     cold, cold_count, hit = ask(revised)
     assert hit == 0 and cold_count == count and cold == saved, (cold, saved)
     print("Rewind and cold replay agree.")
+    if count >= 2048:
+        # Change the actual prompt before the assistant header. The
+        # original end anchor can no longer match, but earlier ones can.
+        edited = [user(text.replace("What is the code?", "Recall the code."))]
+        replay, _, hit = ask(edited)
+        assert count * 0.85 <= hit < n - 8, hit
+        assert "ORCHID" in replay.upper(), replay
+        ask([user("Output just 7.")])
+        fresh, _, hit = ask(edited)
+        assert hit == 0 and replay == fresh, (hit, replay, fresh)
+        print("Late edit used an interior checkpoint and matched cold replay.")
 
 
 if __name__ == "__main__":

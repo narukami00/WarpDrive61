@@ -10,6 +10,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 REL = Path("huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF")
 BASE = "Qwen4-35B-A3B-UD-Q4_K_S-0000"
+BODY = Path.home() / ".lmstudio/models" / REL / (BASE + "1-of-00002.gguf")
+if not BODY.is_file():
+    BODY = Path("F:/AI Models") / REL / BODY.name
 CODE = "Write a Python function that returns the first non-repeating character in a string. Return only code."
 PROMPTS = [
     "What is 17 + 25? Reply with just the number.",
@@ -99,7 +102,7 @@ if __name__ == "__main__":
         command = [
             ROOT / "target/release/warp-qwen4.exe",
             "--model",
-            Path("F:/AI Models") / REL / (BASE + "1-of-00002.gguf"),
+            BODY,
             "--qwen4",
             Path.home() / ".lmstudio/models" / REL / (BASE + "2-of-00002.gguf"),
             "-n",

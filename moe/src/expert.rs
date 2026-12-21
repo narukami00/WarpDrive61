@@ -78,10 +78,30 @@ unsafe fn hsum(x: __m256i) -> i32 {
     let t = _mm_add_epi32(t, _mm_srli_si128::<8>(t));
     _mm_cvtsi128_si32(_mm_add_epi32(t, _mm_srli_si128::<4>(t)))
 }
+// Reduce four independent AVX2 integer accumulators together. Each lower
+// and upper half yields one sum per token before the final cross-lane add.
 #[inline(always)]
-// Reuse the unpacked integer weights and scales across up to four rows.
+unsafe fn four_sums(x: [__m256i; 4]) -> __m128 {
+    let a = _mm256_hadd_epi32(x[0], x[1]);
+    let b = _mm256_hadd_epi32(x[2], x[3]);
+    let p = _mm256_hadd_epi32(a, b);
+    _mm_cvtepi32_ps(_mm_add_epi32(
+        _mm256_castsi256_si128(p),
+        _mm256_extracti128_si256::<1>(p),
+    ))
+}
+
+#[inline(always)]
+// Reuse unpacked weights and scales across rows routed to one expert.
 // Each lane of the array still has an independent, ordered FP32 dot.
 unsafe fn dot_rows<const K: usize, const L: usize>(w: *const u8, b: [&Block; L]) -> [f32; L] {
+    dot_impl::<K, L, true>(w, b)
+}
+#[inline(always)]
+unsafe fn dot_impl<const K: usize, const L: usize, const FOUR: bool>(
+    w: *const u8,
+    b: [&Block; L],
+) -> [f32; L] {
     let mut acc = [_mm256_setzero_si256(); L];
     let mask = _mm256_set1_epi8(15);
     if K == 23 {
@@ -109,6 +129,20 @@ unsafe fn dot_rows<const K: usize, const L: usize>(w: *const u8, b: [&Block; L])
             }
         }
         let d = half(w.cast::<u16>().read_unaligned());
+        if (L == 4 || L == 8) && FOUR {
+            let mut out = [0.; L];
+            for i in (0..L).step_by(4) {
+                let acc = &acc[i..];
+                let b = &b[i..];
+                let sum = four_sums([acc[0], acc[1], acc[2], acc[3]]);
+                let scales = _mm_setr_ps(b[0].d, b[1].d, b[2].d, b[3].d);
+                _mm_storeu_ps(
+                    out.as_mut_ptr().add(i),
+                    _mm_mul_ps(_mm_mul_ps(sum, _mm_set1_ps(d)), scales),
+                );
+            }
+            return out;
+        }
         return std::array::from_fn(|t| hsum(acc[t]) as f32 * d * b[t].d);
     }
     if K == 14 {
@@ -200,6 +234,24 @@ unsafe fn dot_rows<const K: usize, const L: usize>(w: *const u8, b: [&Block; L])
     }
     let d = half(w.cast::<u16>().read_unaligned());
     let m = half(w.add(2).cast::<u16>().read_unaligned());
+    if (L == 4 || L == 8) && FOUR {
+        let mut out = [0.; L];
+        for i in (0..L).step_by(4) {
+            let acc = &acc[i..];
+            let b = &b[i..];
+            let sum = four_sums([acc[0], acc[1], acc[2], acc[3]]);
+            let bias = four_sums(std::array::from_fn(|t| {
+                _mm256_madd_epi16(_mm256_loadu_si256(b[t].sum.as_ptr().cast()), mins)
+            }));
+            let diff = _mm_sub_ps(
+                _mm_mul_ps(sum, _mm_set1_ps(d)),
+                _mm_mul_ps(bias, _mm_set1_ps(m)),
+            );
+            let scales = _mm_setr_ps(b[0].d, b[1].d, b[2].d, b[3].d);
+            _mm_storeu_ps(out.as_mut_ptr().add(i), _mm_mul_ps(diff, scales));
+        }
+        return out;
+    }
     std::array::from_fn(|t| {
         let sums = _mm256_loadu_si256(b[t].sum.as_ptr().cast());
         let sub = hsum(_mm256_madd_epi16(sums, mins));
@@ -314,7 +366,7 @@ fn work_inner<const PREFETCH: i32>(
 }
 
 // Keep adjacent routes through the same expert together. A worker loads one
-// compressed block for up to four tokens before advancing to the next block.
+// compressed block for up to eight tokens before advancing to the next block.
 fn project_group<const K: usize, const N: usize, const L: usize, const M: usize>(
     w: &[u8],
     x: [&[Block]; L],
@@ -410,6 +462,7 @@ fn grouped(job: &Group, map: &Map) -> Partials {
             2 => apply::<2>(job, map, *id, slots, &mut parts),
             3 => apply::<3>(job, map, *id, slots, &mut parts),
             4 => apply::<4>(job, map, *id, slots, &mut parts),
+            8 => apply::<8>(job, map, *id, slots, &mut parts),
             _ => unreachable!(),
         }
     }
@@ -427,6 +480,8 @@ type Worker = (Sender<Task>, Receiver<Reply>);
 
 pub struct Pool {
     pub prefetch: i32,
+    #[cfg(feature = "qwen4")]
+    wide: bool,
     map: Arc<Map>,
     threads: Vec<Worker>,
 }
@@ -456,6 +511,8 @@ impl Pool {
             map,
             threads,
             prefetch: _MM_HINT_T0,
+            #[cfg(feature = "qwen4")]
+            wide: std::env::var("WARP_Q4_WIDE").as_deref() == Ok("1"),
         }
     }
     pub fn batch(
@@ -465,13 +522,13 @@ impl Pool {
         ids: &[f32],
         optimized: bool,
     ) -> usize {
-        self.batch_inner(weights, x, ids, optimized, 8)
+        self.batch_inner(weights, x, ids, optimized, 8, false)
     }
     // Single-token CPU workers sum their own ranks before the main thread
     // combines them. Preserve that association even with fewer than 8 workers.
     #[cfg(feature = "qwen4")]
     pub fn batch_exact(&self, weights: [Tensor; 3], x: &mut [f32], ids: &[f32]) -> usize {
-        self.batch_inner(weights, x, ids, true, self.threads.len() + 1)
+        self.batch_inner(weights, x, ids, true, self.threads.len() + 1, self.wide)
     }
     fn batch_inner(
         &self,
@@ -480,6 +537,7 @@ impl Pool {
         ids: &[f32],
         optimized: bool,
         lanes: usize,
+        wide: bool,
     ) -> usize {
         let mut by_expert = vec![vec![]; 256];
         for (row, v) in ids.as_chunks::<16>().0.iter().enumerate() {
@@ -490,8 +548,8 @@ impl Pool {
         let mut tasks = vec![];
         for (id, mut slots) in by_expert.into_iter().enumerate() {
             // A three-token remainder used to cost two passes over the same weights.
-            for count in [4, 3, 2, 1] {
-                if count == 3 && !optimized {
+            for count in [8, 4, 3, 2, 1] {
+                if (count == 8 && !wide) || (count == 3 && !optimized) {
                     continue;
                 }
                 while slots.len() >= count {
@@ -771,7 +829,7 @@ mod tests {
             let input = std::slice::from_ref(&b);
             project::<K, 1, 0>(&w, input, &mut out);
             let baseline = out[0].to_bits();
-            let vectors: Vec<f32> = (0..1024).map(|_| byte() as f32 - 127.).collect();
+            let vectors: Vec<f32> = (0..2048).map(|_| byte() as f32 - 127.).collect();
             let blocks = quant(&vectors);
             macro_rules! compare {
                 ($l:literal) => {{
@@ -789,6 +847,7 @@ mod tests {
             compare!(2);
             compare!(3);
             compare!(4);
+            compare!(8);
             project::<K, 1, _MM_HINT_T0>(&w, input, &mut out);
             assert_eq!(out[0].to_bits(), baseline);
             project::<K, 1, _MM_HINT_T1>(&w, input, &mut out);
@@ -802,6 +861,146 @@ mod tests {
         check::<14>();
         check::<23>();
     }
+    #[test]
+    #[ignore = "isolated CPU expert throughput experiment"]
+    fn bench_four() {
+        fn run<const K: usize, const VECTOR: bool>(
+            weights: &[u8],
+            stride: usize,
+            b: &[Block],
+            dst: &mut [[f32; 4]],
+        ) {
+            for (row, v) in weights.chunks_exact(stride * 8).zip(dst) {
+                let mut acc = [0.; 4];
+                for (k, chunk) in row.chunks_exact(stride).enumerate() {
+                    let q = unsafe {
+                        dot_impl::<K, 4, VECTOR>(
+                            chunk.as_ptr(),
+                            std::array::from_fn(|t| &b[t * 8 + k]),
+                        )
+                    };
+                    for j in 0..4 {
+                        acc[j] += q[j];
+                    }
+                }
+                *v = acc;
+            }
+        }
+        fn bench<const K: usize>(stride: usize) {
+            let mut seed = 13u32;
+            let mut w = vec![0; stride * 8 * 8192];
+            for block in w.chunks_exact_mut(stride) {
+                for x in block.iter_mut() {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *x = (seed >> 24) as u8;
+                }
+                block[1] = 0x1e;
+                block[3] = 0x22;
+            }
+            let b = quant(
+                &(0..8192)
+                    .map(|i| ((i * 71 % 91) as f32 - 40.) * (1 + i / 2048) as f32)
+                    .collect::<Vec<_>>(),
+            );
+            let mut results = [vec![[0.; 4]; 8192], vec![[0.; 4]; 8192]];
+            let mut times = [vec![], vec![]];
+            for j in 0..14 {
+                for i in [j % 2, 1 - j % 2] {
+                    let start = std::time::Instant::now();
+                    for _ in 0..5 {
+                        if i == 0 {
+                            run::<K, false>(&w, stride, &b, &mut results[i])
+                        } else {
+                            run::<K, true>(&w, stride, &b, &mut results[i])
+                        }
+                        std::hint::black_box(&results[i]);
+                    }
+                    if j >= 3 {
+                        times[i].push(start.elapsed().as_secs_f64() * 200.)
+                    }
+                }
+                for (a, b) in results[0]
+                    .as_flattened()
+                    .iter()
+                    .zip(results[1].as_flattened())
+                {
+                    assert!(a.is_finite() && a.to_bits() == b.to_bits(), "{K} {a} {b}");
+                }
+            }
+            for x in &mut times {
+                x.sort_by(f64::total_cmp)
+            }
+            println!(
+                "kind {K}: original {:.3}ms, vector {:.3}ms",
+                times[0][5], times[1][5]
+            );
+        }
+        bench::<12>(144);
+        bench::<13>(176);
+        bench::<23>(136);
+    }
+
+    #[cfg(feature = "qwen4")]
+    #[test]
+    #[ignore = "requires WARP_TEST_Q4_HEADER and WARP_TEST_Q4_TABLE"]
+    fn bench_group_width() {
+        use std::path::PathBuf;
+        let body = PathBuf::from(std::env::var_os("WARP_TEST_Q4_HEADER").unwrap());
+        let table = PathBuf::from(std::env::var_os("WARP_TEST_Q4_TABLE").unwrap());
+        let weights = crate::qwen4::Weights::open(&body, &table).unwrap();
+        let pool = Pool::new(weights.body.clone(), 8);
+        let data: Vec<_> = (0..128 * 2048).map(|i| (0.0021 * i as f32).cos()).collect();
+        // Fixed synthetic routes. Two frequently chosen ranks, six spread
+        // across the remaining experts, no duplicates within one token.
+        let mut ids = vec![0.; 128 * 16];
+        for (row, choices) in ids.chunks_exact_mut(16).enumerate() {
+            for rank in 0..8 {
+                choices[rank] = if rank < 2 {
+                    (row * 5 + rank) % 16
+                } else {
+                    16 + (row * 71 + rank * 37) % 240
+                } as f32;
+                choices[8 + rank] = (rank + 1) as f32 / 36.;
+            }
+        }
+        let mut results = [data.clone(), data.clone()];
+        let mut elapsed = [vec![], vec![]];
+        let mut bytes = [0; 2];
+        for round in 0..13 {
+            for i in [round % 2, 1 - round % 2] {
+                bytes[i] = 0;
+                let start = std::time::Instant::now();
+                for layer in [0, 8, 16, 24] {
+                    results[i].copy_from_slice(&data);
+                    bytes[i] += pool.batch_inner(
+                        weights.experts[layer],
+                        &mut results[i],
+                        &ids,
+                        true,
+                        8,
+                        i == 1,
+                    );
+                }
+                if round >= 2 {
+                    elapsed[i].push(start.elapsed().as_secs_f64() * 250.);
+                }
+            }
+            for (a, b) in results[0].iter().zip(&results[1]) {
+                assert!(a.is_finite() && a.to_bits() == b.to_bits());
+            }
+        }
+        assert!(bytes[1] < bytes[0]);
+        for i in 0..2 {
+            elapsed[i].sort_by(f64::total_cmp);
+            println!(
+                "width {} estimated {:.2} MiB/token median {:.3} ms/layer",
+                4 + 4 * i,
+                bytes[i] as f64 / (4. * 128. * 1048576.),
+                elapsed[i][5]
+            );
+        }
+    }
+
     #[test]
     fn quant_matches_scalar() {
         let mut data = [0.; 256];

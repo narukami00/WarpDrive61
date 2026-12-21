@@ -509,8 +509,8 @@ fn grouped_expert_parity() {
         return;
     };
     let weights = Weights::open(Path::new(&body), Path::new(&table)).unwrap();
-    let input: Vec<_> = (0..5 * 2048).map(|i| (0.0021 * i as f32).cos()).collect();
-    let mut ids = vec![0.; 5 * 16];
+    let input: Vec<_> = (0..13 * 2048).map(|i| (0.0021 * i as f32).cos()).collect();
+    let mut ids = vec![0.; 13 * 16];
     for (row, choices) in ids.chunks_exact_mut(16).enumerate() {
         for rank in 0..8 {
             choices[rank] = ((row + rank) % 11) as f32;
@@ -523,8 +523,8 @@ fn grouped_expert_parity() {
             let experts = weights.experts[layer];
             let mut batch = input.clone();
             let bytes = pool.batch_exact(experts, &mut batch, &ids);
-            assert!(bytes < experts.iter().map(|w| w.len / 256 * 8 * 5).sum());
-            for row in 0..5 {
+            assert!(bytes < experts.iter().map(|w| w.len / 256 * 8 * 13).sum());
+            for row in 0..13 {
                 let mut single = [0.; 2064];
                 single[..2048].copy_from_slice(&input[row * 2048..][..2048]);
                 single[2048..].copy_from_slice(&ids[row * 16..][..16]);

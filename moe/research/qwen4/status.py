@@ -1,4 +1,4 @@
-"""Progress for the two-drive Huihui transfer. No model or GPU execution."""
+"""Inspect the active Huihui shard paths and any pending transfers."""
 from pathlib import Path
 import json
 import sys
@@ -23,6 +23,9 @@ def check():
         ready = False
     for folder, spec in zip((hdd, ssd), inventory["files"], strict=True):
         path = folder / inventory["repo"] / Path(spec["path"]).name
+        local = ssd / inventory["repo"] / path.name
+        if local.is_file() or local.with_suffix(".gguf.part").exists():
+            path = local
         part = path.with_suffix(".gguf.part")
         if path.exists() and path.stat().st_size == spec["bytes"]:
             print("Final file:", path)

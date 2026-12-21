@@ -127,9 +127,15 @@ fn plan<S>(
             ids: encode(&prompt[live.len()..]),
         };
     }
+    // Several anchors from the same long prompt share a base. A late
+    // edit must not tokenize that entire prompt once per checkpoint.
+    let mut encoded = None;
     for (i, a) in anchors.iter().enumerate().rev() {
         if let Some(suffix) = prompt.strip_prefix(&a.base) {
-            let ids = encode(suffix);
+            if encoded.as_ref().is_none_or(|(len, _)| *len != a.base.len()) {
+                encoded = Some((a.base.len(), encode(suffix)));
+            }
+            let ids = &encoded.as_ref().unwrap().1;
             // Re-evaluate at least one input to produce the first prediction.
             if ids.len() > a.tail.len() && ids.starts_with(&a.tail) {
                 return Plan {
@@ -137,7 +143,7 @@ fn plan<S>(
                     base_len: a.base.len(),
                     pos: a.pos,
                     skip: a.tail.len(),
-                    ids,
+                    ids: encoded.unwrap().1,
                 };
             }
         }
@@ -147,8 +153,21 @@ fn plan<S>(
         base_len: 0,
         pos: 0,
         skip: 0,
-        ids: encode(prompt),
+        ids: match encoded {
+            Some((0, ids)) => ids,
+            _ => encode(prompt),
+        },
     }
+}
+
+// Keep the existing chunk boundaries. On an initial long read the last
+// assistant-header checkpoint alone cannot survive edits inside the prompt.
+fn crossed_checkpoint(total: usize, cached: usize, before: usize, after: usize) -> bool {
+    cached == 0
+        && total >= 2048
+        && [total / 2, total - (total / 8).min(2048)]
+            .into_iter()
+            .any(|cut| before < cut && cut <= after)
 }
 
 fn save<E: Backend>(
@@ -264,7 +283,9 @@ pub fn serve(mut e: impl Backend) {
             id = e.ingest(&ids[done..done + count], pos, count == left);
             done += count;
             pos += count;
-            if done == split && done < ids.len() {
+            if done < ids.len()
+                && (done == split || crossed_checkpoint(total, cached, done - count, done))
+            {
                 save(&mut anchors, &e, base, &plan.ids[..plan.skip + done], pos);
             }
             writeln!(out, "progress {pos}").unwrap();
@@ -357,6 +378,31 @@ mod tests {
         assert_eq!(plan(&saved, "", 0, "First second", encode).pos, 0);
         assert_eq!(saved.len(), 2);
     }
+    #[test]
+    fn long_prompt_edit() {
+        assert!(crossed_checkpoint(3200, 0, 1500, 1628));
+        assert!(crossed_checkpoint(3200, 0, 2770, 2898));
+        assert!(!crossed_checkpoint(3200, 500, 1500, 1628));
+        assert!(!crossed_checkpoint(1024, 0, 480, 600));
+        assert!(crossed_checkpoint(100000, 0, 97900, 98028));
+        let calls = std::cell::Cell::new(0);
+        let encode = |s: &str| {
+            calls.set(calls.get() + 1);
+            s.bytes().map(u32::from).collect::<Vec<_>>()
+        };
+        let anchors = [1600, 2800, 3192].map(|pos| Anchor {
+            base: String::new(),
+            tail: vec![97; pos],
+            pos,
+            state: (),
+        });
+        let edited = "a".repeat(2900) + "b";
+        let p = plan(&anchors, "", 0, &edited, encode);
+        assert_eq!((p.pos, calls.get()), (2800, 1));
+        assert_eq!(plan(&anchors, "", 0, "different", encode).pos, 0);
+        assert_eq!(calls.get(), 2);
+    }
+
     #[test]
     fn reserves_answer_space() {
         assert_eq!(budget(32768, 15000, usize::MAX), 1024);

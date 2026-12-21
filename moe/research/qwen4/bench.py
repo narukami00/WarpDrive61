@@ -8,7 +8,7 @@ import statistics
 import subprocess
 from pathlib import Path
 
-from smoke import BASE, CODE, PROMPTS, REFERENCE, REL, ROOT
+from smoke import BASE, BODY, CODE, PROMPTS, REFERENCE, REL, ROOT
 
 
 def paired_decode(log, repeat, requested):
@@ -133,7 +133,7 @@ if __name__ == "__main__":
         cmd = [
             ROOT / "target/release/warp-qwen4.exe",
             "--model",
-            Path("F:/AI Models") / REL / (BASE + "1-of-00002.gguf"),
+            BODY,
             "--qwen4",
             Path.home() / ".lmstudio/models" / REL / (BASE + "2-of-00002.gguf"),
             "-p",
