@@ -83,7 +83,7 @@ impl Map {
             eprintln!("Available RAM below preload target. Warming up to {} MiB and loading other experts on demand.",budget>>20);
         }
         eprintln!(
-            "Reading {} MiB of CPU expert weights into the Windows file cache",
+            "Reading {} MiB of CPU weights into the Windows file cache",
             total.min(budget) >> 20
         );
         let mut done = 0;

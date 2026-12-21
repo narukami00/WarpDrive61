@@ -79,8 +79,10 @@ unsafe fn hsum(x: __m256i) -> i32 {
     _mm_cvtsi128_si32(_mm_add_epi32(t, _mm_srli_si128::<4>(t)))
 }
 #[inline(always)]
-unsafe fn dot<const K: usize>(w: *const u8, b: &Block) -> f32 {
-    let mut acc = _mm256_setzero_si256();
+// Reuse the unpacked integer weights and scales across up to four rows.
+// Each lane of the array still has an independent, ordered FP32 dot.
+unsafe fn dot_rows<const K: usize, const L: usize>(w: *const u8, b: [&Block; L]) -> [f32; L] {
+    let mut acc = [_mm256_setzero_si256(); L];
     let mask = _mm256_set1_epi8(15);
     if K == 23 {
         // IQ4_XS: eight signed six-bit scales and a nonlinear nibble codebook.
@@ -95,57 +97,64 @@ unsafe fn dot<const K: usize>(w: *const u8, b: &Block) -> f32 {
             let packed = _mm_loadu_si128(w.add(8 + j * 16).cast());
             let both = _mm256_set_m128i(_mm_srli_epi16::<4>(packed), packed);
             let weights = _mm256_shuffle_epi8(lut, _mm256_and_si256(both, mask));
-            let x = _mm256_loadu_si256(b.q.as_ptr().add(j * 32).cast());
-            // Unsigned |x| includes 128. No LUT entry is -128, so negation
-            // is exact and every pair fits in signed 16 bits.
-            let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(x), _mm256_sign_epi8(weights, x));
-            acc = _mm256_add_epi32(
-                acc,
-                _mm256_madd_epi16(pairs, _mm256_set1_epi16(scale as i16)),
-            );
+            for t in 0..L {
+                let x = _mm256_loadu_si256(b[t].q.as_ptr().add(j * 32).cast());
+                // Unsigned |x| includes 128. No LUT entry is -128, so negation
+                // is exact and every pair fits in signed 16 bits.
+                let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(x), _mm256_sign_epi8(weights, x));
+                acc[t] = _mm256_add_epi32(
+                    acc[t],
+                    _mm256_madd_epi16(pairs, _mm256_set1_epi16(scale as i16)),
+                );
+            }
         }
-        return hsum(acc) as f32 * half(w.cast::<u16>().read_unaligned()) * b.d;
+        let d = half(w.cast::<u16>().read_unaligned());
+        return std::array::from_fn(|t| hsum(acc[t]) as f32 * d * b[t].d);
     }
     if K == 14 {
-        // One signed scale per 16 weights. Fold the zero-point correction
-        // into the vector before the horizontal reduction.
-        let sc = _mm256_cvtepi8_epi16(_mm_loadu_si128(w.add(192).cast()));
-        let sums = _mm256_loadu_si256(b.sum.as_ptr().cast());
-        let bias = _mm256_madd_epi16(sc, sums);
-        for j in 0..8 {
-            let p = j / 4;
-            let g = j % 4;
-            let lo = _mm256_loadu_si256(w.add(p * 64 + (g % 2) * 32).cast());
-            let hi = _mm256_loadu_si256(w.add(128 + p * 32).cast());
-            let lo = _mm256_and_si256(
-                if g < 2 {
-                    lo
-                } else {
-                    _mm256_srli_epi16::<4>(lo)
-                },
-                mask,
-            );
-            let hi = _mm256_and_si256(
-                match g {
-                    0 => _mm256_slli_epi16::<4>(hi),
-                    1 => _mm256_slli_epi16::<2>(hi),
-                    2 => hi,
-                    _ => _mm256_srli_epi16::<2>(hi),
-                },
-                _mm256_set1_epi8(48),
-            );
-            let pair = _mm256_permutevar8x32_epi32(sc, _mm256_set1_epi32(j as i32));
-            let scale = _mm256_shuffle_epi8(
-                pair,
-                _mm256_set_m128i(_mm_set1_epi16(0x0302), _mm_set1_epi16(0x0100)),
-            );
-            let x = _mm256_load_si256(b.q.as_ptr().add(j * 32).cast());
-            let pair = _mm256_maddubs_epi16(_mm256_or_si256(lo, hi), x);
-            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pair, scale));
-        }
-        return hsum(_mm256_sub_epi32(acc, _mm256_slli_epi32::<5>(bias))) as f32
-            * half(w.add(208).cast::<u16>().read_unaligned())
-            * b.d;
+        return std::array::from_fn(|t| {
+            let b = b[t];
+            let mut acc = _mm256_setzero_si256();
+            // One signed scale per 16 weights. Fold the zero-point correction
+            // into the vector before the horizontal reduction.
+            let sc = _mm256_cvtepi8_epi16(_mm_loadu_si128(w.add(192).cast()));
+            let sums = _mm256_loadu_si256(b.sum.as_ptr().cast());
+            let bias = _mm256_madd_epi16(sc, sums);
+            for j in 0..8 {
+                let p = j / 4;
+                let g = j % 4;
+                let lo = _mm256_loadu_si256(w.add(p * 64 + (g % 2) * 32).cast());
+                let hi = _mm256_loadu_si256(w.add(128 + p * 32).cast());
+                let lo = _mm256_and_si256(
+                    if g < 2 {
+                        lo
+                    } else {
+                        _mm256_srli_epi16::<4>(lo)
+                    },
+                    mask,
+                );
+                let hi = _mm256_and_si256(
+                    match g {
+                        0 => _mm256_slli_epi16::<4>(hi),
+                        1 => _mm256_slli_epi16::<2>(hi),
+                        2 => hi,
+                        _ => _mm256_srli_epi16::<2>(hi),
+                    },
+                    _mm256_set1_epi8(48),
+                );
+                let pair = _mm256_permutevar8x32_epi32(sc, _mm256_set1_epi32(j as i32));
+                let scale = _mm256_shuffle_epi8(
+                    pair,
+                    _mm256_set_m128i(_mm_set1_epi16(0x0302), _mm_set1_epi16(0x0100)),
+                );
+                let x = _mm256_load_si256(b.q.as_ptr().add(j * 32).cast());
+                let pair = _mm256_maddubs_epi16(_mm256_or_si256(lo, hi), x);
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pair, scale));
+            }
+            hsum(_mm256_sub_epi32(acc, _mm256_slli_epi32::<5>(bias))) as f32
+                * half(w.add(208).cast::<u16>().read_unaligned())
+                * b.d
+        });
     }
     // Layout after unpacking is four scales, four minima, then the
     // remaining four scales and four minima. Pair the minima with both
@@ -164,8 +173,7 @@ unsafe fn dot<const K: usize>(w: *const u8, b: &Block) -> f32 {
     );
     let params = _mm_shuffle_epi32::<0xd8>(_mm_unpacklo_epi64(lo, hi));
     let mins = _mm256_cvtepu8_epi16(_mm_unpackhi_epi8(params, params));
-    let sums = _mm256_loadu_si256(b.sum.as_ptr().cast());
-    let sub = hsum(_mm256_madd_epi16(sums, mins));
+
     let scales = _mm256_broadcastsi128_si256(params);
     for j in 0..8 {
         let sc = _mm256_shuffle_epi8(scales, _mm256_set1_epi16(0x8000u16 as i16 | j as i16));
@@ -184,13 +192,23 @@ unsafe fn dot<const K: usize>(w: *const u8, b: &Block) -> f32 {
             let has = _mm256_cmpeq_epi8(_mm256_and_si256(h, bit), bit);
             q = _mm256_or_si256(q, _mm256_and_si256(has, _mm256_set1_epi8(16)));
         }
-        let x = _mm256_load_si256(b.q.as_ptr().add(j * 32).cast());
-        let pair = _mm256_maddubs_epi16(q, x);
-        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pair, sc));
+        for t in 0..L {
+            let x = _mm256_load_si256(b[t].q.as_ptr().add(j * 32).cast());
+            let pair = _mm256_maddubs_epi16(q, x);
+            acc[t] = _mm256_add_epi32(acc[t], _mm256_madd_epi16(pair, sc));
+        }
     }
     let d = half(w.cast::<u16>().read_unaligned());
     let m = half(w.add(2).cast::<u16>().read_unaligned());
-    (hsum(acc) as f32 * d - sub as f32 * m) * b.d
+    std::array::from_fn(|t| {
+        let sums = _mm256_loadu_si256(b[t].sum.as_ptr().cast());
+        let sub = hsum(_mm256_madd_epi16(sums, mins));
+        (hsum(acc[t]) as f32 * d - sub as f32 * m) * b[t].d
+    })
+}
+#[inline(always)]
+unsafe fn dot<const K: usize>(w: *const u8, b: &Block) -> f32 {
+    dot_rows::<K, 1>(w, [b])[0]
 }
 // Non-faulting x86 hint only. Never dereference the wrapping lookahead.
 // Fetch every line of the block one page before we need it.
@@ -314,8 +332,9 @@ fn project_group<const K: usize, const N: usize, const L: usize, const M: usize>
         let mut sum = [0.; L];
         for (k, block) in data.chunks_exact(bytes).enumerate() {
             let ptr = block.as_ptr();
+            let dots = unsafe { dot_rows::<K, L>(ptr, std::array::from_fn(|j| &x[j][k])) };
             for j in 0..L {
-                sum[j] += unsafe { dot::<K>(ptr, &x[j][k]) };
+                sum[j] += dots[j];
             }
         }
         for j in 0..L {
@@ -446,6 +465,22 @@ impl Pool {
         ids: &[f32],
         optimized: bool,
     ) -> usize {
+        self.batch_inner(weights, x, ids, optimized, 8)
+    }
+    // Single-token CPU workers sum their own ranks before the main thread
+    // combines them. Preserve that association even with fewer than 8 workers.
+    #[cfg(feature = "qwen4")]
+    pub fn batch_exact(&self, weights: [Tensor; 3], x: &mut [f32], ids: &[f32]) -> usize {
+        self.batch_inner(weights, x, ids, true, self.threads.len() + 1)
+    }
+    fn batch_inner(
+        &self,
+        weights: [Tensor; 3],
+        x: &mut [f32],
+        ids: &[f32],
+        optimized: bool,
+        lanes: usize,
+    ) -> usize {
         let mut by_expert = vec![vec![]; 256];
         for (row, v) in ids.as_chunks::<16>().0.iter().enumerate() {
             for i in 0..8 {
@@ -487,6 +522,24 @@ impl Pool {
         // Merge in top-k order regardless of which worker took each group.
         parts.sort_unstable_by_key(|p| p.0);
         x.fill(0.);
+        if lanes < 8 {
+            for (row, ranks) in parts.chunks_exact(8).enumerate() {
+                let dst = &mut x[row * 2048..][..2048];
+                for lane in 0..lanes {
+                    let mut partial = [0f32; 2048];
+                    for rank in (lane..8).step_by(lanes) {
+                        let scale = ids[row * 16 + 8 + rank];
+                        for (d, a) in partial.iter_mut().zip(ranks[rank].1.iter()) {
+                            *d += a * scale;
+                        }
+                    }
+                    for (d, a) in dst.iter_mut().zip(partial.iter()) {
+                        *d += a;
+                    }
+                }
+            }
+            return bytes;
+        }
         for (slot, v) in parts {
             let row = slot / 8;
             let scale = ids[row * 16 + 8 + slot % 8];
@@ -718,6 +771,24 @@ mod tests {
             let input = std::slice::from_ref(&b);
             project::<K, 1, 0>(&w, input, &mut out);
             let baseline = out[0].to_bits();
+            let vectors: Vec<f32> = (0..1024).map(|_| byte() as f32 - 127.).collect();
+            let blocks = quant(&vectors);
+            macro_rules! compare {
+                ($l:literal) => {{
+                    let inputs = std::array::from_fn(|i| &blocks[i..i + 1]);
+                    let mut rows = [[0.; 1]; $l];
+                    project_group::<K, 1, $l, 1>(&w, inputs, &mut rows);
+                    for (i, row) in rows.iter().enumerate() {
+                        assert_eq!(
+                            row[0].to_bits(),
+                            unsafe { dot::<K>(w.as_ptr(), &blocks[i]) }.to_bits()
+                        );
+                    }
+                }};
+            }
+            compare!(2);
+            compare!(3);
+            compare!(4);
             project::<K, 1, _MM_HINT_T0>(&w, input, &mut out);
             assert_eq!(out[0].to_bits(), baseline);
             project::<K, 1, _MM_HINT_T1>(&w, input, &mut out);

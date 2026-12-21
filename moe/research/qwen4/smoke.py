@@ -80,12 +80,17 @@ if __name__ == "__main__":
     cli.add_argument("--threads", type=int, default=8, choices=range(1, 9))
     cli.add_argument("--gpu-layers", type=int)
     cli.add_argument(
+        "--batch", type=int, default=128, help="prompt chunk size, 1 for sequential"
+    )
+    cli.add_argument(
         "--tokens",
         type=int,
         default=64,
         help="generation cap including first token (>=64)",
     )
     args = cli.parse_args()
+    if not 1 <= args.batch <= 256:
+        cli.error("--batch must be between 1 and 256")
     if args.tokens < 64:
         cli.error("the coding check requires at least 64 tokens")
     if args.log:
@@ -101,6 +106,8 @@ if __name__ == "__main__":
             str(args.tokens),
             "--repeat",
             "2",
+            "--batch",
+            str(args.batch),
             "--threads",
             str(args.threads),
         ]

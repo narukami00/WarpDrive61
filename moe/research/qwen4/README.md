@@ -1,8 +1,10 @@
 # Qwen4-35B-A3B on the P4000
 
 See the [port log](PORT.md) for current progress, selected Huihui files and tests.
-The generation path still accepts one Cyber-Tiel qwen35moe file.
-Keep those checks intact. Never point its inference kernels at Qwen4 weights.
+The [Qwen4 CLI](PORT.md#native-short-context-cli) accepts a split model
+and supports [batched prefill](PORT.md#batched-prefill). The HTTP worker
+continues to use Cyber-Tiel. The sections below record the initial planning
+and hardware assumptions before the port.
 
 ## First experiment
 

@@ -111,13 +111,14 @@ all but the final output token must fit in 2,048 positions.
   along with the causal tail. The indexer score kernel is tested separately.
   Longer contexts require pooled keys, top-k selection and sparse attention.
 - Generation is greedy, with reasoning off. Each prompt resets recurrent
-  and convolution state. Prompt computation still advances one token at a
-  time. The browser, Pi and HTTP worker remain on Cyber. MTP is disabled.
+  and convolution state. The browser, Pi and HTTP worker remain on Cyber.
+  MTP is disabled.
 
 From `moe`, after building, run the local checks with the GPU free.
 
 ~~~powershell
 $env:WARP_TEST_Q4_HEADER = $body
+$env:WARP_TEST_Q4_TABLE = $table
 cargo +stable-x86_64-pc-windows-gnu test --offline --features qwen4 -- --include-ignored --test-threads=1
 python -B research/qwen4/smoke.py --tokens 64
 ~~~
@@ -127,6 +128,101 @@ optional GPU projection benchmark reads the vocabulary weights from it. The smok
 arithmetic, prompt lengths, a 64-token coding fixture and deterministic replay
 after independent resets. Use `--reference` with a llama.cpp completion JSON containing the greedy
 coding token IDs. It compares the emitted IDs without executing model output.
+
+## Batched prefill
+
+The Qwen4 launcher accepts `--batch` in the range 1 through 256. The
+default is 128. Use 1 for sequential processing. Lower the batch size
+to save VRAM. This setting leaves the 2,048-position context limit
+unchanged. The scratch allocation scales with the batch size and the
+loader can reduce a single requested batch if memory is tight. A sweep
+requires enough memory for the largest requested batch.
+
+Each chunk runs layer by layer. Q8_0 matrices use a four-row, eight-token
+CUDA tile with the same DP4A reduction order as the single-token path.
+Four tokens routed to the same CPU expert can share one AVX2 unpack of
+the weights and scales. Each token retains its own accumulation and
+routing weights. The CPU merge preserves the original worker order for
+all supported thread counts. The recurrent scan consumes only real
+positions. Attention applies the causal boundary separately to each
+query, and the lookup convolution carries its last nine rows between
+chunks. Only the last prompt position needs a vocabulary projection.
+
+To compare schedules in a single process, run from `moe` after building.
+
+~~~powershell
+python -B research/qwen4/bench.py --batch 1,128,256 --repeat 1
+python -B research/qwen4/bench.py --batch 128 --paired-code --repeat 6
+~~~
+
+The first command checks arithmetic, Python code and a 901-token manifest
+lookup. It verifies the recurrent state, nine convolution history rows,
+live FP16 KV entries, four residual streams and all vocabulary logits
+bit for bit against the first batch size. It also compares the generated
+IDs and checks the answers. State readback is outside timed sections.
+The second command alternates two generation graphs on the Python task.
+It discards one warm-up pair and checks state both before and after
+generation. The commands overwrite `target/q4-bench.log` and
+`target/q4-paired.log`, respectively. Pass
+`--log PATH` with the original options to reanalyze a saved log.
+
+For custom prompts, pass `--batch 1,128` or `--compare-decode` to the
+launcher with `-p` or `--file`. These compare greedy IDs. Set
+`$env:WARP_Q4_VERIFY = '1'` to include the state comparisons. They require
+additional host memory. Set `$env:WARP_Q4_UNFUSED = '1'` to run the original
+generation graph alone. Clear either override with `Remove-Item` on the
+corresponding environment variable.
+
+### Prefill measurements on the Quadro P4000
+
+Each row below is one prompt in a single resident session with eight CPU
+threads and nine GPU expert layers. Batch sizes ran in ascending order,
+so later passes can benefit from warm file caches. Loading took 274 s
+and is excluded. Times include the first output projection.
+
+| Prompt | Sequential tok/s | Batch 128 tok/s | Batch 256 tok/s | Sequential → 128 elapsed |
+|---|---:|---:|---:|---:|
+| Arithmetic, 39 tokens | 16.05 | 63.33 | 57.93 | 2.430 → 0.616 s |
+| Python, 43 tokens | 19.04 | 60.94 | 61.20 | 2.259 → 0.706 s |
+| Manifest, 901 tokens | 20.30 | 65.27 | 65.70 | 44.374 → 13.804 s |
+
+The manifest produced `sunflower` in all three runs. The 901-token
+comparison covered 21,409,280 32-bit words of state and logits per
+schedule. All matched the sequential run. The Python task also matched
+the 64-token Vulkan fixture. These checks cover these prompts and
+hardware only.
+
+The loader reserved 129 MiB for batch 128 or 257 MiB for batch 256.
+The manifest used an estimated 135.11 MiB of CPU expert weights per
+token at batch 128 and 126.16 MiB at batch 256, compared with 445.50 MiB
+sequentially. The estimate counts one pass per expert group and excludes
+cache effects. The larger batch saved 0.089 s, so 128 remains the default.
+Both batch sizes fit the full 43-token prompt in one chunk.
+
+### Generation after prefill
+
+The optimized graph packs activations as it computes them and combines
+the routed sum, shared expert and residual update. It keeps the original
+weight formats and FP32 reduction order. Startup now includes a sequential
+read of the 273 MiB input embedding when the CPU preload budget allows.
+This helps avoid a random HDD read on an unfamiliar token. It does not
+preload the large lookup shard.
+
+With 128-token chunks on the 43-token coding fixture, both graphs ran
+in the same process. After the warm-up pair the test reversed the run
+order each round. The rate is 378 timed generation steps divided by total
+generation time per graph. The first output token is part of prompt timing.
+
+| Graph | Warm decode tok/s by round | Pooled tok/s |
+|---|---|---:|
+| Original | 18.95, 18.92, 18.96, 19.03, 19.09, 18.46 | 18.90 |
+| Fused, default | 18.98, 19.47, 19.45, 19.41, 19.20, 19.39 | **19.32** |
+
+All six measured pairs and the warm-up matched the reference token IDs
+and each other's state after prefill and generation. Fusion improved
+pooled generation by 2.2% in this test. The original and fused graphs
+share the batched prompt kernels. Prompt timing varies across runs.
+These measurements do not cover long-context sparse attention.
 
 ## Initial P4000 results
 
@@ -193,10 +289,10 @@ before cache reuse, or about **21.75 GiB/s at 50 tokens/s** for CPU routed
 weights alone. These are format-based estimates. No hardware traffic
 counters were used.
 
-Measure the critical path separately for CPU experts, shared GPU projections,
-lookup misses and the output projection. For prompt processing, the first
-candidate is grouping tokens by expert while preserving causal order in the
-recurrent blocks. Verify the token fixture after each scheduling change.
+Measure the remaining critical path separately for CPU experts, shared GPU
+projections, lookup misses and the output projection. For larger prompts,
+compare the grouped CPU path against streaming expert weights to the GPU.
+Verify the token fixture after each scheduling change.
 For generation, compare expert cache hit rates and CPU time saved against
 the cost of making room for cached rows on the GPU.
 

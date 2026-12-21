@@ -17,6 +17,14 @@ K q4_stream_norm(const float* x,const float* gamma,float* out){
     }
 }
 
+// A single warp owns each scale, just as in qact. Decode can pack
+// a value directly from a register before the following projection.
+D void q4_store_q8(signed char* packed,int n,int i,float v){
+    float d=mx(fabsf(v))/127.f;
+    packed[i]=d>0?__float2int_rn(v/d):0;
+    if(!W)((float*)(packed+n))[i/32]=d;
+}
+
 // After the combined 8192->260 projection, leave four injection weights
 // ready for the residual add. The final head uses only 256 projection rows.
 K q4_hc_low(const float* projected,float* low,float* inject){
@@ -25,7 +33,12 @@ K q4_hc_low(const float* projected,float* low,float* inject){
     if(inject && T<4) inject[4*Y+T]=2.f*sig(projected[base+256+T]*0.25f);
 }
 
-K q4_hc_mix(const float* normalized,const float* gate,float* mixed){
+K q4_low_packed(const float* projected,signed char* packed,float* inject){
+    q4_store_q8(packed,256,T,silu(projected[T]*0.25f));
+    if(inject && T<4)inject[T]=2.f*sig(projected[256+T]*0.25f);
+}
+
+D float q4_mix_value(const float* normalized,const float* gate){
     int i=B*256+T; // grid.x = 8
     float s=0;
     #pragma unroll
@@ -33,13 +46,37 @@ K q4_hc_mix(const float* normalized,const float* gate,float* mixed){
         int k=Y*8192+j*2048+i;
         s+=normalized[k]*sig(gate[k]);
     }
-    mixed[Y*2048+i]=s*0.25f;
+    return s*0.25f;
+}
+K q4_hc_mix(const float* normalized,const float* gate,float* mixed){
+    mixed[Y*2048+B*256+T]=q4_mix_value(normalized,gate);
+}
+K q4_mix_packed(const float* normalized,const float* gate,float* mixed,signed char* packed){
+    int i=B*256+T;
+    float v=q4_mix_value(normalized,gate);
+    mixed[i]=v;
+    q4_store_q8(packed,2048,i,v);
 }
 K q4_hc_add(float* residual,const float* out,const float* inject){
     int i=B*256+T; // grid.x = 8
     float v=out[Y*2048+i];
     #pragma unroll
     for(int j=0;j<4;j++) residual[Y*8192+j*2048+i]+=v*inject[Y*4+j];
+}
+
+// Finish a single FFN in register order: routed sum, shared expert,
+// then the four residual updates. No temporary zero fill on GPU layers.
+K q4_finish_ffn(float* streams,const float* input,const float* ex,const float* ids,
+                const float* shared,const float* score,const float* inject){
+    int i=B*256+T;
+    float v=0;
+    if(ex){
+        #pragma unroll
+        for(int h=0;h<8;h++)v+=ids[h+8]*ex[2048*h+i];
+    }else v=input[i];
+    v+=shared[i]*sig(*score);
+    #pragma unroll
+    for(int j=0;j<4;j++)streams[j*2048+i]+=v*inject[j];
 }
 
 // Both projected key and hidden query have already undergone stream RMSNorm.
@@ -111,6 +148,7 @@ K q4_index_score(const float* query,const float* pooled,float* scores,
 // One warp per BF16 projection row. PLE is only applied at layer 1.
 K q4_bf16(const u16* weights,const float* x,float* y){
     int row=B*4+T/32;
+    x+=Y*2048;y+=Y*gridDim.x*4;
     float v=0;
     for(int i=W;i<2048;i+=32)
         v+=__uint_as_float(((unsigned)weights[row*2048+i])<<16)*x[i];
@@ -129,6 +167,12 @@ K q4_expand(const float* input,float* streams,float* pos){
 }
 
 // Qwen4's recurrent output gate is sigmoid. Qwen3.5 uses SiLU here.
+K q4_gated_packed(const float* x,const float* w,const float* gate,signed char* packed){
+    int i=B*128+T;
+    float a=x[i];
+    float v=a*rsqrtf(red(a*a)/128.f+1e-6f)*w[T]*sig(gate[i]);
+    q4_store_q8(packed,4096,i,v);
+}
 K q4_gated_norm(float* x,const float* w,const float* gate){
     int i=Y*4096+B*128+T;
     float a=x[i];
@@ -174,4 +218,65 @@ K q4_fast_head(const int2* __restrict__ vals,const float* __restrict__ x,
     }
     v=sum(v);
     if(!W)out[row]=v;
+}
+
+
+// Four rows by eight tokens per eight lanes. All Qwen4 projection sizes
+// are multiples of four rows. Reuse weights across tokens and activations
+// across rows, preserving mv8's lane assignments and reduction order.
+// Duplicate the last valid input on a short tile, but never write padding.
+K q4_mm8(const int4* __restrict__ w,const int4* __restrict__ x,
+         float* out,int n,int m,int count){
+    constexpr int R=4,A=8;
+    int row0=(B*blockDim.x+T)/8*R,l=T%8,first=Y*A;
+    if(row0>=m)return;
+    const u16* d=(const u16*)(w+n*m/16);
+    float v[A][R]={};
+    for(int i=l;i<n/32;i+=8){
+        int4 a[R],b[R];float scale[R];
+        #pragma unroll
+        for(int r=0;r<R;r++){
+           int p=(row0+r)*(n/32)+i;
+           a[r]=w[p*2];b[r]=w[p*2+1];scale[r]=fp(d[p]);
+        }
+        #pragma unroll
+        for(int j=0;j<A;j++){
+            const int4* t=x+min(first+j,count-1)*(n*5/64);
+            int4 c=t[i*2],e=t[i*2+1];
+            float z=((const float2*)(t+n/16))[i].x;
+            #pragma unroll
+            for(int r=0;r<R;r++){
+                int s=dp(a[r].x,c.x,0);s=dp(a[r].y,c.y,s);s=dp(a[r].z,c.z,s);s=dp(a[r].w,c.w,s);
+                s=dp(b[r].x,e.x,s);s=dp(b[r].y,e.y,s);s=dp(b[r].z,e.z,s);s=dp(b[r].w,e.w,s);
+                v[j][r]+=s*scale[r]*z;
+            }
+        }
+    }
+    #pragma unroll
+    for(int j=0;j<A;j++){
+      #pragma unroll
+      for(int r=0;r<R;r++){
+        #pragma unroll
+        for(int i=4;i;i/=2)v[j][r]+=__shfl_xor_sync(FULL,v[j][r],i,8);
+        if(!l && first+j<count)out[(first+j)*m+row0+r]=v[j][r];
+      }
+    }
+}
+
+K q4_expand_rows(const float* input,float* streams){
+    int i=B*256+T;
+    streams[Y*8192+i]=input[Y*2048+i%2048];
+}
+
+// Qwen4 fuses both projections. Give the causal scans the same contiguous
+// QKV, gate and beta/alpha arrays consumed by the original scan kernels.
+K q4_split(const float* fused,const float* ba,float* qkv,float* gate,
+            float* beta,float* alpha){
+    int i=B*256+T;
+    if(i<8192)qkv[Y*8192+i]=fused[Y*12288+i];
+    else gate[Y*4096+i-8192]=fused[Y*12288+i];
+    if(i<32){
+        beta[Y*32+i]=ba[Y*64+i];
+        alpha[Y*32+i]=ba[Y*64+i+32];
+    }
 }

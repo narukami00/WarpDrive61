@@ -165,7 +165,8 @@ K heads(const float* pos,const float* qw,const float* kw,const float* qg,const f
  else{int i=t*1024+h*256+T;cache[i]=hf(a);cache[i+512]=hf(v[h*256+T]);}
 }
 K attention(const float* pos,const float* q,const u16* kv,float* partial){
- int first=B*64,end=min((int)*pos+1-first,64);
+ // Y flattens [token, head]. Decode only supplies the first 16 rows.
+ int first=B*64,end=min((int)*pos+Y/16+1-first,64);
  if(end<=0)return;
  __shared__ float score[64];
  float v[8];
@@ -174,7 +175,7 @@ K attention(const float* pos,const float* q,const u16* kv,float* partial){
  for(int j=T/32;j<64;j+=4){
   float a=-1e30f;
   if(j<end){
-   int k=(first+j)*1024+(Y/8)*256;
+   int k=(first+j)*1024+((Y%16)/8)*256;
    a=0;
    #pragma unroll
    for(int i=0;i<8;i++)a+=fp(kv[k+i*32+W])*v[i];
@@ -191,14 +192,14 @@ K attention(const float* pos,const float* q,const u16* kv,float* partial){
  float a=0,b=0;
  #pragma unroll 4
  for(int j=0;j<end;j++){
-  int p=(first+j)*1024+512+(Y/8)*256+T;
+  int p=(first+j)*1024+512+((Y%16)/8)*256+T;
   a+=score[j]*fp(kv[p]);b+=score[j]*fp(kv[p+128]);
  }
  float* out=partial+(Y*gridDim.x+B)*258;
  out[T]=a;out[T+128]=b;if(!T){out[256]=peak;out[257]=z;}
 }
 K merge(const float* pos,const float* partial,const float* qg,float* out,int tiles){
- int n=(int)*pos/64+1;
+ int n=((int)*pos+B/16)/64+1;
  const float* a=partial+B*tiles*258;
  float peak=-1e30f;
  for(int i=0;i<n;i++)peak=fmaxf(peak,a[i*258+256]);
@@ -246,8 +247,9 @@ D float matrow(const u8* weights,const float* x,int cols,int row){
 }
 template<int Kind> D void expert(const u8* w,const float* x,const float* ids,float* out,int cols){
  int rows=1048576/cols;
- int r=B*4+T/32,id=(int)ids[Y];
- float v=matrow<Kind>(w,x+(cols==512?Y*512:0),cols,id*rows+r);
+ // Y flattens [token, rank]. Gate and up share the token input.
+ int r=B*4+T/32,id=(int)ids[(Y/8)*16+Y%8];
+ float v=matrow<Kind>(w,x+(cols==512?Y*512:(Y/8)*2048),cols,id*rows+r);
  if(!W)out[Y*rows+r]=v;
 }
 #define EXP(KIND) K ex##KIND(const u8* w,const float* x,const float* ids,float* out,int cols){expert<KIND>(w,x,ids,out,cols);}

@@ -97,7 +97,7 @@ fn main() {
             "--file" => prompt = Some(std::fs::read_to_string(args.next().unwrap()).unwrap()),
             _ => {
                 #[cfg(feature = "qwen4")]
-                println!("warp-qwen4 --model BODY --qwen4 TABLE [-p TEXT | --file PATH] [--qwen4-prompt TEXT] [-n 128] [--threads 8] [--gpu-layers COUNT] [--repeat N] [--lazy]");
+                println!("warp-qwen4 --model BODY --qwen4 TABLE [--batch 128] [--compare-decode] [-p TEXT | --file PATH] [--qwen4-prompt TEXT] [-n 128] [--threads 8] [--gpu-layers COUNT] [--repeat N] [--lazy]");
                 println!("warp-moe [--model PATH] [--inspect-qwen4 TABLE] [--ctx 8192] [--batch N] [--profile] [--expert-cache | --compare-decode | --compare-experts | --compare-prefetch | --compare-pipeline] [--probe 30000,50000,75000] [--gpu-layers COUNT] [--threads 8] [-n 128] [-p TEXT | --file PATH] [--lazy] [--raw] [--repeat N] [--tokens]");
                 return;
             }
@@ -151,10 +151,12 @@ fn main() {
             !worker
                 && !raw
                 && threads.len() == 1
-                && batches.is_empty()
                 && probes.is_empty()
                 && !profile
-                && mode == engine::DecodeMode::None,
+                && matches!(
+                    mode,
+                    engine::DecodeMode::None | engine::DecodeMode::Attention
+                ),
             "Qwen4 supports independent greedy prompts only"
         );
         if let Some(text) = prompt {
@@ -164,6 +166,8 @@ fn main() {
             &path,
             &t,
             &q4_prompts,
+            &batches,
+            mode == engine::DecodeMode::Attention,
             n,
             threads[0],
             gpu_layers,

@@ -1,6 +1,7 @@
 //! Single-sequence greedy Qwen4. Up to 2048 tokens all complete pools fit
 //! the indexer budget, so standard causal attention is exact for this window.
 use super::*;
+mod prefill;
 use crate::{expert::Pool, gpu::Gpu};
 use std::{io::Write, time::Instant};
 
@@ -10,13 +11,24 @@ const WINDOW: usize = 2048;
 const HEAD_BLOCKS: usize = 248320 * 8;
 const HEAD_EXTRA: usize = HEAD_BLOCKS * (274 - 210);
 const STATE: usize = 30 * (4096 * 128 + 3 * 8192);
-struct Runner {
-    g: Gpu,
-    weights: Weights,
-    pool: Pool,
+struct Graphs {
+    fused: bool,
     segments: Vec<usize>,
     shared: Vec<usize>,
     head: usize,
+}
+struct Runner {
+    g: Gpu,
+    weights: Weights,
+    device: BTreeMap<String, u64>,
+    workspace: prefill::Workspace,
+    kv: u64,
+    streams: u64,
+    logits: u64,
+    pos: u64,
+    pool: Pool,
+    plan: Graphs,
+    alternate: Option<Graphs>,
     recurrent: u64,
     ple_state: u64,
     ple_input: u64,
@@ -30,7 +42,14 @@ fn resident(name: &str, cpu: usize) -> bool {
     }
     !name.contains("_exps.") || name.split('.').nth(1).unwrap().parse::<usize>().unwrap() >= cpu
 }
-fn build(mut model: Weights, threads: usize, layers: Option<usize>, warm: bool) -> Runner {
+fn build(
+    mut model: Weights,
+    threads: usize,
+    layers: Option<usize>,
+    warm: bool,
+    max_batch: usize,
+    compare: bool,
+) -> Runner {
     let mut g = Gpu::from_cubin(include_bytes!("../../target/qwen4.cubin"));
     let free = g.free();
     let device_bytes = |cpu| {
@@ -76,7 +95,7 @@ fn build(mut model: Weights, threads: usize, layers: Option<usize>, warm: bool) 
     let mut ptrs = BTreeMap::new();
     for (key, w) in order {
         let src = &model.body.bytes()[w.offset as usize..(w.offset + w.bytes) as usize];
-        ptrs.insert(key.as_str(), next);
+        ptrs.insert(key.clone(), next);
         if fast_head && key == "output.weight" {
             assert_eq!((w.kind, src.len()), (14, HEAD_BLOCKS * 210));
             for off in (0..HEAD_BLOCKS).step_by(65536) {
@@ -125,9 +144,18 @@ fn build(mut model: Weights, threads: usize, layers: Option<usize>, warm: bool) 
     // open file handle to keep the already validated offsets valid.
     model.body = Arc::new(model.body.fresh_view().expect("remap Qwen4 body"));
     if warm {
-        model
-            .body
-            .warm_experts(model.experts[..cpu].iter().flatten().collect());
+        // Include the small input embedding in the same disk-order pass.
+        // Otherwise an unseen token can trigger a random HDD read in decode.
+        let embedding = Weight {
+            start: emb.offset as usize,
+            len: emb.bytes as usize,
+            kind: emb.kind as usize,
+            shape: [2048, 248320, 1],
+            p: 0,
+        };
+        let mut warm: Vec<_> = model.experts[..cpu].iter().flatten().collect();
+        warm.push(&embedding);
+        model.body.warm_experts(warm);
     }
     let pool = Pool::new(model.body.clone(), threads);
     let recurrent = g.alloc(STATE * 4);
@@ -174,295 +202,364 @@ fn build(mut model: Weights, threads: usize, layers: Option<usize>, warm: bool) 
     let ple_k = alloc(8192);
     let ple_gated = alloc(8192);
     let ple_shift = alloc(9 * 8192);
-    let mut segments = Vec::new();
-    let mut shared = Vec::new();
-    macro_rules! launch {($name:expr,$blocks:expr,$rows:expr,$threads:expr,$($arg:expr),+)=>{g.launch($name,$blocks,$rows,$threads,&mut[$($arg),+])}}
-    macro_rules! quant {
-        ($ptr:expr,$n:expr) => {
-            launch!("qact", $n / 256, 1, 256, $ptr, packed, $n)
-        };
-    }
-    macro_rules! proj {
-        ($name:expr,$dst:expr,$n:expr,$m:expr) => {
-            launch!(
-                "mv8",
-                ($m + 15) / 16,
-                1,
-                128,
-                wt($name, 8, &[$n, $m]),
-                packed,
-                $dst,
-                $n,
-                $m
-            )
-        };
-    }
-    macro_rules! hc {
-        ($base:expr,$last:expr) => {{
-            let prefix = $base;
-            launch!(
-                "q4_stream_norm",
-                4,
-                1,
-                256,
-                streams,
-                wt(&format!("{prefix}_norm.weight"), 0, &[8192]),
-                xn
-            );
-            quant!(xn, 8192);
-            if $last {
-                proj!(&format!("{prefix}_down.weight"), low, 8192, 256);
-            } else {
-                proj!(&format!("{prefix}_down_inject.weight"), low, 8192, 260);
-            }
-            launch!(
-                "q4_hc_low",
-                1,
-                1,
-                256,
-                low,
-                act,
-                if $last { 0 } else { inject }
-            );
-            quant!(act, 256);
-            proj!(&format!("{prefix}_up.weight"), gate, 256, 8192);
-            launch!("q4_hc_mix", 8, 1, 256, xn, gate, norm);
-        }};
-    }
-    g.begin();
-    g.capture_input(input);
-    launch!("q4_expand", 32, 1, 256, input, streams, pos);
-    let mut linear = 0;
-    for i in 0..40 {
-        macro_rules! w {
-            ($s:expr,$kind:expr,$shape:expr) => {
-                wt(&format!("blk.{i}.{}", $s), $kind, $shape)
+    let mut capture = |fused: bool| {
+        let mut segments = Vec::new();
+        let mut shared = Vec::new();
+        macro_rules! launch {($name:expr,$blocks:expr,$rows:expr,$threads:expr,$($arg:expr),+)=>{g.launch($name,$blocks,$rows,$threads,&mut[$($arg),+])}}
+        macro_rules! quant {
+            ($ptr:expr,$n:expr) => {
+                launch!("qact", $n / 256, 1, 256, $ptr, packed, $n)
             };
         }
-        macro_rules! mv {
-            ($s:expr,$dst:expr,$n:expr,$m:expr) => {
-                proj!(&format!("blk.{i}.{}.weight", $s), $dst, $n, $m)
-            };
-        }
-        if i == 1 {
-            launch!(
-                "q4_bf16",
-                2048,
-                1,
-                128,
-                w!("ple_key.weight", 30, &[2048, 8192]),
-                ple_input,
-                ple_key
-            );
-            launch!(
-                "q4_bf16",
-                512,
-                1,
-                128,
-                w!("ple_value.weight", 30, &[2048, 2048]),
-                ple_input,
-                ple_val
-            );
-            launch!(
-                "q4_stream_norm",
-                4,
-                1,
-                256,
-                ple_key,
-                w!("ple_norm_key.weight", 0, &[8192]),
-                ple_k
-            );
-            launch!(
-                "q4_stream_norm",
-                4,
-                1,
-                256,
-                streams,
-                w!("ple_norm_query.weight", 0, &[8192]),
-                ple_q
-            );
-            launch!(
-                "q4_ple_gate",
-                4,
-                1,
-                256,
-                ple_k,
-                ple_q,
-                ple_val,
-                w!("ple_norm_conv.weight", 0, &[8192]),
-                ple_gated,
-                ple_state + 9 * 8192 * 4
-            );
-            launch!(
-                "q4_ple_conv",
-                32,
-                1,
-                256,
-                streams,
-                ple_gated,
-                ple_state,
-                w!("ple_conv1d.weight", 1, &[4, 8192])
-            );
-            g.copy(ple_shift, ple_state + 8192 * 4, 9 * 8192 * 4);
-            g.copy(ple_state, ple_shift, 9 * 8192 * 4);
-        }
-        hc!(format!("blk.{i}.hc_attn"), false);
-        quant!(norm, 2048);
-        if i % 4 != 3 {
-            let h = recurrent + linear * (4096 * 128 + 3 * 8192) * 4;
-            linear += 1;
-            mv!("attn_qkv_gate", qkv, 2048, 12288);
-            mv!("ssm_beta_alpha", ba, 2048, 64);
-            launch!(
-                "conv",
-                32,
-                1,
-                256,
-                qkv,
-                w!("ssm_conv1d.weight", 0, &[4, 8192]),
-                h
-            );
-            launch!("l2", 32, 1, 128, qkv);
-            launch!(
-                "delta",
-                512,
-                1,
-                DELTA_THREADS,
-                h + 3 * 8192 * 4,
-                qkv,
-                w!("ssm_a", 0, &[32]),
-                w!("ssm_dt.bias", 0, &[32]),
-                ba + 128,
-                ba,
-                temp
-            );
-            launch!(
-                "q4_gated_norm",
-                32,
-                1,
-                128,
-                temp,
-                w!("ssm_norm.weight", 0, &[128]),
-                qkv + 8192 * 4
-            );
-            quant!(temp, 4096);
-            mv!("ssm_out", out, 4096, 2048);
-        } else {
-            let cache = kv + (i / 4 * WINDOW * 2048) as u64;
-            mv!("attn_q", qkv, 2048, 8192);
-            mv!("attn_k", k, 2048, 512);
-            mv!("attn_v", v, 2048, 512);
-            launch!(
-                "heads",
-                18,
-                1,
-                256,
-                pos,
-                w!("attn_q_norm.weight", 0, &[256]),
-                w!("attn_k_norm.weight", 0, &[256]),
-                qkv,
-                k,
-                v,
-                temp,
-                cache
-            );
-            launch!("attention", 32, 16, 128, pos, temp, cache, partial);
-            launch!("merge", 16, 1, 256, pos, partial, qkv, att, 32);
-            quant!(att, 4096);
-            mv!("attn_output", out, 4096, 2048);
-        }
-        launch!("q4_hc_add", 8, 1, 256, streams, out, inject);
-        hc!(format!("blk.{i}.hc_ffn"), false);
-        launch!(
-            "mvf",
-            64,
-            1,
-            128,
-            w!("ffn_gate_inp.weight", 0, &[2048, 256]),
-            norm,
-            route
-        );
-        launch!("route", 1, 1, 256, route, ids);
-        if i < cpu {
-            g.capture_result(norm, 8256);
-            segments.push(g.end());
-            g.begin();
-        }
-        launch!(
-            "shared_gate",
-            1,
-            1,
-            256,
-            w!("ffn_gate_inp_shexp.weight", 0, &[2048]),
-            norm,
-            share
-        );
-        quant!(norm, 2048);
-        mv!("ffn_gate_shexp", eg, 2048, 512);
-        mv!("ffn_up_shexp", eu, 2048, 512);
-        launch!("gated", 2, 1, 256, eg, eu);
-        quant!(eg, 512);
-        mv!("ffn_down_shexp", out, 512, 2048);
-        if i < cpu {
-            shared.push(g.end());
-            g.begin();
-            g.capture_input(input);
-        } else {
-            g.clear(input, 2048);
-            for (j, (key, x, y)) in [("gate", norm, eg), ("up", norm, eu), ("down", eg, ex)]
-                .into_iter()
-                .enumerate()
-            {
-                if j == 2 {
-                    launch!("gated", 16, 1, 256, eg, eu);
-                }
-                let t = model.experts[i][j];
-                assert!(matches!(t.kind, 12 | 13));
+        macro_rules! proj {
+            ($name:expr,$dst:expr,$n:expr,$m:expr) => {
                 launch!(
-                    &format!("ex{}", t.kind),
-                    (t.shape[1] / 4) as u32,
-                    8,
+                    "mv8",
+                    ($m + 15) / 16,
+                    1,
                     128,
-                    ptrs[format!("blk.{i}.ffn_{key}_exps.weight").as_str()],
-                    x,
-                    ids,
-                    y,
-                    t.shape[0] as u64
-                );
-            }
-            launch!("add_experts", 8, 1, 256, input, ex, ids);
+                    wt($name, 8, &[$n, $m]),
+                    packed,
+                    $dst,
+                    $n,
+                    $m
+                )
+            };
         }
-        launch!("shared_add", 8, 1, 256, input, out, share);
-        launch!("q4_hc_add", 8, 1, 256, streams, input, inject);
-    }
-    segments.push(g.end());
-    g.begin();
-    hc!("output_hc", true);
-    let vocab = wt("output.weight", 14, &[2048, 248320]);
-    if fast_head {
-        launch!(
-            "q4_fast_head",
-            248320 / 4,
-            1,
-            128,
-            vocab,
-            norm,
-            logits,
-            HEAD_BLOCKS as u64
-        );
-    } else {
-        launch!("q4_head", 248320 / 4, 1, 128, vocab, norm, logits);
-    }
-    launch!("argmax", 1, 1, 1024, logits, result, 248320);
-    g.capture_result(result, 8);
-    let head = g.end();
+        macro_rules! hc {
+            ($base:expr,$last:expr) => {{
+                let prefix = $base;
+                launch!(
+                    "q4_stream_norm",
+                    4,
+                    1,
+                    256,
+                    streams,
+                    wt(&format!("{prefix}_norm.weight"), 0, &[8192]),
+                    xn
+                );
+                quant!(xn, 8192);
+                if $last {
+                    proj!(&format!("{prefix}_down.weight"), low, 8192, 256);
+                } else {
+                    proj!(&format!("{prefix}_down_inject.weight"), low, 8192, 260);
+                }
+                if fused {
+                    launch!(
+                        "q4_low_packed",
+                        1,
+                        1,
+                        256,
+                        low,
+                        packed,
+                        if $last { 0 } else { inject }
+                    );
+                } else {
+                    launch!(
+                        "q4_hc_low",
+                        1,
+                        1,
+                        256,
+                        low,
+                        act,
+                        if $last { 0 } else { inject }
+                    );
+                    quant!(act, 256);
+                }
+                proj!(&format!("{prefix}_up.weight"), gate, 256, 8192);
+                if fused && !$last {
+                    launch!("q4_mix_packed", 8, 1, 256, xn, gate, norm, packed);
+                } else {
+                    launch!("q4_hc_mix", 8, 1, 256, xn, gate, norm);
+                }
+            }};
+        }
+        g.begin();
+        g.capture_input(input);
+        launch!("q4_expand", 32, 1, 256, input, streams, pos);
+        let mut linear = 0;
+        for i in 0..40 {
+            macro_rules! w {
+                ($s:expr,$kind:expr,$shape:expr) => {
+                    wt(&format!("blk.{i}.{}", $s), $kind, $shape)
+                };
+            }
+            macro_rules! mv {
+                ($s:expr,$dst:expr,$n:expr,$m:expr) => {
+                    proj!(&format!("blk.{i}.{}.weight", $s), $dst, $n, $m)
+                };
+            }
+            if i == 1 {
+                launch!(
+                    "q4_bf16",
+                    2048,
+                    1,
+                    128,
+                    w!("ple_key.weight", 30, &[2048, 8192]),
+                    ple_input,
+                    ple_key
+                );
+                launch!(
+                    "q4_bf16",
+                    512,
+                    1,
+                    128,
+                    w!("ple_value.weight", 30, &[2048, 2048]),
+                    ple_input,
+                    ple_val
+                );
+                launch!(
+                    "q4_stream_norm",
+                    4,
+                    1,
+                    256,
+                    ple_key,
+                    w!("ple_norm_key.weight", 0, &[8192]),
+                    ple_k
+                );
+                launch!(
+                    "q4_stream_norm",
+                    4,
+                    1,
+                    256,
+                    streams,
+                    w!("ple_norm_query.weight", 0, &[8192]),
+                    ple_q
+                );
+                launch!(
+                    "q4_ple_gate",
+                    4,
+                    1,
+                    256,
+                    ple_k,
+                    ple_q,
+                    ple_val,
+                    w!("ple_norm_conv.weight", 0, &[8192]),
+                    ple_gated,
+                    ple_state + 9 * 8192 * 4
+                );
+                launch!(
+                    "q4_ple_conv",
+                    32,
+                    1,
+                    256,
+                    streams,
+                    ple_gated,
+                    ple_state,
+                    w!("ple_conv1d.weight", 1, &[4, 8192])
+                );
+                g.copy(ple_shift, ple_state + 8192 * 4, 9 * 8192 * 4);
+                g.copy(ple_state, ple_shift, 9 * 8192 * 4);
+            }
+            hc!(format!("blk.{i}.hc_attn"), false);
+            if !fused {
+                quant!(norm, 2048);
+            }
+            if i % 4 != 3 {
+                let h = recurrent + linear * (4096 * 128 + 3 * 8192) * 4;
+                linear += 1;
+                mv!("attn_qkv_gate", qkv, 2048, 12288);
+                mv!("ssm_beta_alpha", ba, 2048, 64);
+                launch!(
+                    "conv",
+                    32,
+                    1,
+                    256,
+                    qkv,
+                    w!("ssm_conv1d.weight", 0, &[4, 8192]),
+                    h
+                );
+                launch!("l2", 32, 1, 128, qkv);
+                launch!(
+                    "delta",
+                    512,
+                    1,
+                    DELTA_THREADS,
+                    h + 3 * 8192 * 4,
+                    qkv,
+                    w!("ssm_a", 0, &[32]),
+                    w!("ssm_dt.bias", 0, &[32]),
+                    ba + 128,
+                    ba,
+                    temp
+                );
+                if fused {
+                    launch!(
+                        "q4_gated_packed",
+                        32,
+                        1,
+                        128,
+                        temp,
+                        w!("ssm_norm.weight", 0, &[128]),
+                        qkv + 8192 * 4,
+                        packed
+                    );
+                } else {
+                    launch!(
+                        "q4_gated_norm",
+                        32,
+                        1,
+                        128,
+                        temp,
+                        w!("ssm_norm.weight", 0, &[128]),
+                        qkv + 8192 * 4
+                    );
+                    quant!(temp, 4096);
+                }
+                mv!("ssm_out", out, 4096, 2048);
+            } else {
+                let cache = kv + (i / 4 * WINDOW * 2048) as u64;
+                mv!("attn_q", qkv, 2048, 8192);
+                mv!("attn_k", k, 2048, 512);
+                mv!("attn_v", v, 2048, 512);
+                launch!(
+                    "heads",
+                    18,
+                    1,
+                    256,
+                    pos,
+                    w!("attn_q_norm.weight", 0, &[256]),
+                    w!("attn_k_norm.weight", 0, &[256]),
+                    qkv,
+                    k,
+                    v,
+                    temp,
+                    cache
+                );
+                launch!("attention", 32, 16, 128, pos, temp, cache, partial);
+                launch!("merge", 16, 1, 256, pos, partial, qkv, att, 32);
+                quant!(att, 4096);
+                mv!("attn_output", out, 4096, 2048);
+            }
+            launch!("q4_hc_add", 8, 1, 256, streams, out, inject);
+            hc!(format!("blk.{i}.hc_ffn"), false);
+            launch!(
+                "mvf",
+                64,
+                1,
+                128,
+                w!("ffn_gate_inp.weight", 0, &[2048, 256]),
+                norm,
+                route
+            );
+            launch!("route", 1, 1, 256, route, ids);
+            if i < cpu {
+                g.capture_result(norm, 8256);
+                segments.push(g.end());
+                g.begin();
+            }
+            launch!(
+                "shared_gate",
+                1,
+                1,
+                256,
+                w!("ffn_gate_inp_shexp.weight", 0, &[2048]),
+                norm,
+                share
+            );
+            if !fused {
+                quant!(norm, 2048);
+            }
+            mv!("ffn_gate_shexp", eg, 2048, 512);
+            mv!("ffn_up_shexp", eu, 2048, 512);
+            launch!("gated", 2, 1, 256, eg, eu);
+            quant!(eg, 512);
+            mv!("ffn_down_shexp", out, 512, 2048);
+            if i < cpu {
+                shared.push(g.end());
+                g.begin();
+                g.capture_input(input);
+            } else {
+                if !fused {
+                    g.clear(input, 2048);
+                }
+                for (j, (key, x, y)) in [("gate", norm, eg), ("up", norm, eu), ("down", eg, ex)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if j == 2 {
+                        launch!("gated", 16, 1, 256, eg, eu);
+                    }
+                    let t = model.experts[i][j];
+                    assert!(matches!(t.kind, 12 | 13));
+                    launch!(
+                        &format!("ex{}", t.kind),
+                        (t.shape[1] / 4) as u32,
+                        8,
+                        128,
+                        ptrs[format!("blk.{i}.ffn_{key}_exps.weight").as_str()],
+                        x,
+                        ids,
+                        y,
+                        t.shape[0] as u64
+                    );
+                }
+                if !fused {
+                    launch!("add_experts", 8, 1, 256, input, ex, ids);
+                }
+            }
+            if fused {
+                launch!(
+                    "q4_finish_ffn",
+                    8,
+                    1,
+                    256,
+                    streams,
+                    input,
+                    if i < cpu { 0 } else { ex },
+                    ids,
+                    out,
+                    share,
+                    inject
+                );
+            } else {
+                launch!("shared_add", 8, 1, 256, input, out, share);
+                launch!("q4_hc_add", 8, 1, 256, streams, input, inject);
+            }
+        }
+        segments.push(g.end());
+        g.begin();
+        hc!("output_hc", true);
+        let vocab = wt("output.weight", 14, &[2048, 248320]);
+        if fast_head {
+            launch!(
+                "q4_fast_head",
+                248320 / 4,
+                1,
+                128,
+                vocab,
+                norm,
+                logits,
+                HEAD_BLOCKS as u64
+            );
+        } else {
+            launch!("q4_head", 248320 / 4, 1, 128, vocab, norm, logits);
+        }
+        launch!("argmax", 1, 1, 1024, logits, result, 248320);
+        g.capture_result(result, 8);
+        let head = g.end();
+        Graphs {
+            segments,
+            shared,
+            head,
+            fused,
+        }
+    };
+    let plan = capture(!compare && std::env::var_os("WARP_Q4_UNFUSED").is_none());
+    let alternate = compare.then(|| capture(true));
+    let workspace = prefill::Workspace::new(&g, max_batch);
     Runner {
+        workspace,
+        device: ptrs,
+        kv,
+        streams,
+        logits,
+        pos,
         g,
         weights: model,
         pool,
-        segments,
-        shared,
-        head,
+        plan,
+        alternate,
         recurrent,
         ple_state,
         ple_input,
@@ -479,20 +576,22 @@ impl Runner {
         self.g.clear(self.ple_state, 10 * 8192);
         self.g.sync();
     }
+    fn embedding(&self, id: u32, dst: &mut [f32]) {
+        let offset = self.weights.tensors["token_embd.weight"].offset as usize + id as usize * 1152;
+        decode_iq4_nl(&self.weights.body.bytes()[offset..offset + 1152], dst);
+    }
     fn step(&mut self, id: u32, ple: &[f32], predict: bool) -> Option<u32> {
         assert!(self.at < WINDOW && id < 248320);
         let mut input = [0f32; 2052];
         let mut routed = [0f32; 2064];
         assert_eq!(ple.len(), 2048);
         self.g.floats(self.ple_input, ple);
-        let offset = self.weights.tensors["token_embd.weight"].offset as usize + id as usize * 1152;
-        let data = &self.weights.body.bytes()[offset..offset + 1152];
-        decode_iq4_nl(data, &mut input[..2048]);
+        self.embedding(id, &mut input[..2048]);
         input[2048] = self.at as f32;
-        for (i, &graph) in self.segments.iter().enumerate() {
+        for (i, &graph) in self.plan.segments.iter().enumerate() {
             self.g.run(graph, &input, &mut routed);
-            if i < self.shared.len() {
-                self.g.replay(self.shared[i]);
+            if i < self.plan.shared.len() {
+                self.g.replay(self.plan.shared[i]);
                 self.pool.eval(self.weights.experts[i], &routed, &mut input);
             }
         }
@@ -500,18 +599,24 @@ impl Runner {
         if !predict {
             return None;
         }
-        self.g.run(self.head, &input, &mut routed);
+        Some(self.predict())
+    }
+    fn predict(&self) -> u32 {
+        let mut routed = [0.; 2064];
+        self.g.run(self.plan.head, &[0.; 2052], &mut routed);
         assert!(
             routed[1].is_finite() && routed[0] >= 0. && routed[0] < 248320.,
             "bad logits"
         );
-        Some(routed[0] as u32)
+        routed[0] as u32
     }
 }
 pub fn run(
     body: &Path,
     table: &Path,
     prompts: &[String],
+    batches: &[usize],
+    compare: bool,
     n: usize,
     threads: usize,
     layers: Option<usize>,
@@ -523,6 +628,23 @@ pub fn run(
     assert!(
         !prompts.is_empty() || repeat == 1,
         "--repeat requires a prompt"
+    );
+    let batches = if batches.is_empty() {
+        &[128][..]
+    } else {
+        batches
+    };
+    assert!(
+        batches.iter().all(|b| (1..=prefill::MAX_BATCH).contains(b)),
+        "choose --batch 1 through 256"
+    );
+    assert!(
+        batches.len() == 1 || !prompts.is_empty(),
+        "batch sweeps require a prompt"
+    );
+    assert!(
+        !compare || !prompts.is_empty(),
+        "--compare-decode requires a prompt"
     );
     let start = Instant::now();
     let model = Weights::open(body, table).expect("Qwen4 weights");
@@ -538,7 +660,21 @@ pub fn run(
             ids
         })
         .collect();
-    let mut runner = build(model, threads, layers, warm);
+    let verify = std::env::var_os("WARP_Q4_VERIFY").is_some() && (batches.len() > 1 || compare);
+    let mut runner = build(
+        model,
+        threads,
+        layers,
+        warm,
+        *batches.iter().max().unwrap(),
+        compare,
+    );
+    if batches.len() > 1 {
+        assert!(
+            batches.iter().all(|&b| b <= runner.workspace.capacity),
+            "insufficient VRAM for requested sweep"
+        );
+    }
     eprintln!("Loaded in {:.2}s", start.elapsed().as_secs_f64());
     if sequences.is_empty() {
         eprintln!("Independent prompts, no retained chat history. Type /quit to exit.");
@@ -562,17 +698,50 @@ pub fn run(
                 );
                 continue;
             }
-            generate(&mut runner, &ids, n, false);
+            generate(&mut runner, &ids, n, false, batches[0], None);
         }
     } else {
-        for _ in 0..repeat {
+        for round in 0..repeat {
             for ids in &sequences {
-                generate(&mut runner, ids, n, true);
+                let mut check = Vec::new();
+                let mut expected = None;
+                let mut final_state = Vec::new();
+                for &batch in batches {
+                    for pass in 0..if compare { 2 } else { 1 } {
+                        if compare && runner.plan.fused != ((round + pass) % 2 == 1) {
+                            std::mem::swap(&mut runner.plan, runner.alternate.as_mut().unwrap());
+                        }
+                        eprintln!("decode fusion={}", runner.plan.fused);
+                        let tokens = generate(
+                            &mut runner,
+                            ids,
+                            n,
+                            true,
+                            batch,
+                            verify.then_some(&mut check),
+                        );
+                        if verify && compare {
+                            runner.verify_prompt(&mut final_state);
+                        }
+                        if let Some(ref first) = expected {
+                            assert_eq!(first, &tokens, "batch {batch} changed greedy output");
+                        } else {
+                            expected = Some(tokens);
+                        }
+                    }
+                }
             }
         }
     }
 }
-fn generate(runner: &mut Runner, ids: &[u32], n: usize, trace: bool) {
+fn generate(
+    runner: &mut Runner,
+    ids: &[u32],
+    n: usize,
+    trace: bool,
+    batch: usize,
+    check: Option<&mut Vec<u32>>,
+) -> Vec<u32> {
     runner.reset();
     let begin = Instant::now();
     // The prompt is known. Read distinct lookup rows in file order in one
@@ -583,12 +752,18 @@ fn generate(runner: &mut Runner, ids: &[u32], n: usize, trace: bool) {
         .table
         .gather(&mut runner.history, ids, &mut rows)
         .expect("prompt lookup");
-    let mut first = None;
-    for (i, (&id, ple)) in ids.iter().zip(rows.chunks_exact(2048)).enumerate() {
-        first = runner.step(id, ple, i + 1 == ids.len());
-    }
-    let mut id = first.unwrap();
+    let (mut id, bytes) = runner.prompt(ids, &rows, batch);
     let pp = begin.elapsed().as_secs_f64();
+    if let Some(reference) = check {
+        runner.verify_prompt(reference);
+    }
+    if trace {
+        eprintln!(
+            "batch={} CPU expert weight estimate={:.2} MiB/token",
+            batch.min(runner.workspace.capacity),
+            bytes as f64 / ids.len() as f64 / 1048576.
+        );
+    }
     let gen = Instant::now();
     let mut tokens = Vec::new();
     let mut pending = Vec::new();
@@ -629,6 +804,7 @@ fn generate(runner: &mut Runner, ids: &[u32], n: usize, trace: bool) {
         tokens.len() - 1,
         (tokens.len() - 1) as f64 / tg
     );
+    tokens
 }
 #[test]
 #[ignore = "requires Pascal GPU"]
@@ -856,5 +1032,87 @@ fn pascal_head_benchmark() {
     for (kind, mut times) in ["compact", "expanded"].into_iter().zip(timings) {
         times.sort_by(f64::total_cmp);
         println!("{kind}: {:.3} ms per projection", times[4]);
+    }
+}
+
+#[test]
+#[ignore = "requires Pascal GPU"]
+fn fused_decode_parity() {
+    let mut g = Gpu::from_cubin(include_bytes!("../../target/qwen4.cubin"));
+    let mut seed = 3201u32;
+    let mut upload = |n| {
+        let v: Vec<_> = (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed as i32) as f32 / 1e9
+            })
+            .collect();
+        let p = g.alloc(v.len() * 4);
+        g.floats(p, &v);
+        p
+    };
+    let x = upload(8192);
+    let w = upload(8192);
+    let inject = upload(4);
+    let ex = upload(16384);
+    let ids = upload(16);
+    let out = g.alloc(8192 * 4);
+    let plain = g.alloc(8192 * 4);
+    let fused = g.alloc(8192 * 4);
+    let scratch = g.alloc(8192 * 4);
+    let eq = |g: &Gpu, a, b, n| {
+        let mut p = vec![0.; n];
+        let mut q = vec![0.; n];
+        g.read(a, &mut p);
+        g.read(b, &mut q);
+        for (i, (a, b)) in p.iter().zip(&q).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "word {i} of {n}");
+        }
+    };
+    // Quantized rows can contain any bit pattern, including NaNs.
+    for n in [256usize, 2048, 4096] {
+        match n {
+            256 => {
+                g.launch("q4_hc_low", 1, 1, 256, &mut [x, out, inject]);
+                g.launch("q4_low_packed", 1, 1, 256, &mut [x, fused, scratch]);
+            }
+            2048 => {
+                g.launch("q4_hc_mix", 8, 1, 256, &mut [x, w, out]);
+                g.launch("q4_mix_packed", 8, 1, 256, &mut [x, w, scratch, fused]);
+            }
+            _ => {
+                g.copy(out, x, n * 4);
+                g.launch("q4_gated_norm", 32, 1, 128, &mut [out, w, ex]);
+                g.launch("q4_gated_packed", 32, 1, 128, &mut [x, w, ex, fused]);
+            }
+        }
+        g.launch(
+            "qact",
+            (n / 256) as u32,
+            1,
+            256,
+            &mut [out, plain, n as u64],
+        );
+        eq(&g, plain, fused, n * 9 / 32);
+    }
+    for gpu in [true, false] {
+        g.copy(plain, x, 8192 * 4);
+        g.copy(fused, x, 8192 * 4);
+        if gpu {
+            g.clear(out, 2048);
+            g.launch("add_experts", 8, 1, 256, &mut [out, ex, ids]);
+        } else {
+            g.copy(out, x, 2048 * 4);
+        }
+        g.launch("shared_add", 8, 1, 256, &mut [out, w, ids]);
+        g.launch("q4_hc_add", 8, 1, 256, &mut [plain, out, inject]);
+        g.launch(
+            "q4_finish_ffn",
+            8,
+            1,
+            256,
+            &mut [fused, x, if gpu { ex } else { 0 }, ids, w, ids, inject],
+        );
+        eq(&g, plain, fused, 8192);
     }
 }
