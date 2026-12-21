@@ -2,7 +2,7 @@
 
 An experimental Windows text runner for the 22,749,880,640-byte `Cyber-Tiel-Coder-35B-A3B-MTP-UD-Q4_K_XL.gguf` file. It uses Rust, AVX2 and custom CUDA kernels. No model weights or runtime binaries are distributed here. The GGUF identifies its architecture as `qwen35moe`.
 
-The experimental [Qwen4 port](research/qwen4/PORT.md#native-short-context-cli) runs Huihui Qwen4-35B-A3B UD-Q4_K_S in a separate terminal. Use `.\start-pascal-qwen4.bat` from the repository root. It supports independent text prompts in a fixed 2,048-position window. [Batched prefill](research/qwen4/PORT.md#batched-prefill) defaults to 128 tokens per chunk. Use `--batch 1` for sequential comparison. On the P4000 the 901-token manifest took 13.80 s at batch 128 and 44.37 s sequentially. [Generation on a separate coding fixture](research/qwen4/PORT.md#generation-after-prefill) reached 19.32 tok/s across six warm runs. The browser and API use Cyber-Tiel.
+For [Huihui Qwen4-35B-A3B UD-Q4_K_S](research/qwen4/PORT.md#browser-and-api), use `.\start-pascal-qwen4-server.bat` from the repository root. The same Chat, Work and OpenAI-compatible API use model ID `qwen4`. The standalone CLI is `.\start-pascal-qwen4.bat`. This backend supports [batched prefill](research/qwen4/PORT.md#batched-prefill) and [sparse attention](research/qwen4/PORT.md#long-context-probes). The rest of this page describes Cyber-Tiel.
 
 ## Quick start
 

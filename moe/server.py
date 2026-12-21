@@ -30,7 +30,9 @@ LIMIT = 4 << 20
 class HarnessHistory:
     """Reconstruct one exact continuation when a CLI omits thinking on a text turn."""
 
-    def __init__(self):
+    def __init__(self, qwen4=False):
+        self.think = chat.Q4_THINK if qwen4 else chat.THINK
+        self.assistant = chat.Q4_ASSISTANT if qwen4 else chat.ASSISTANT
         self.visible = self.native = ""
 
     def extend(self, prompt):
@@ -42,22 +44,26 @@ class HarnessHistory:
         # Prefix includes all tool definitions and messages. A final message
         # boundary prevents a partial or edited answer from matching.
         self.visible = (
-            visible.removesuffix(chat.THINK) + chat.ASSISTANT + answer + chat.END
+            visible.removesuffix(self.think) + self.assistant + answer + chat.END
         )
         self.native = native + thought + "\x01F" + answer + chat.END
 
 
 class Worker:
+    qwen4 = False
+
     def __init__(self, args):
         self.lock = threading.Lock()
         self.status = "loading"
         self.ctx = args.ctx
         self.prior = {}
-        self.history = HarnessHistory()
+        self.qwen4 = bool(getattr(args, "qwen4", None))
+        self.history = HarnessHistory(self.qwen4)
         self.last = {}
         self.seq = 0
         self.lines = queue.Queue()
-        cmd = [ROOT / "target/release/warp-moe.exe", "--worker", *runtime.flags(args)]
+        exe = "warp-qwen4.exe" if self.qwen4 else "warp-moe.exe"
+        cmd = [ROOT / "target/release" / exe, "--worker", *runtime.flags(args)]
         self.proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
         )
@@ -95,7 +101,7 @@ class Worker:
         self.proc.stdin.flush()
 
     def count(self, body):
-        prompt = chat.prompt(body, chat.tools_for(body), self.prior)
+        prompt = chat.prompt(body, chat.tools_for(body), self.prior, qwen4=self.qwen4)
         return self.count_bytes(prompt.encode())
 
     def count_bytes(self, data):
@@ -107,7 +113,7 @@ class Worker:
         return int(args[0])
 
     def run(self, body, tools, emit, tick):
-        visible = chat.prompt(body, tools, self.prior)
+        visible = chat.prompt(body, tools, self.prior, qwen4=self.qwen4)
         harness = body.get("_harness") and chat.thinking(body)
         native = self.history.extend(visible) if harness else visible
         data = native.encode()
@@ -135,7 +141,7 @@ class Worker:
             native = visible
             data = native.encode()
         if native == visible:
-            self.history = HarnessHistory()
+            self.history = HarnessHistory(self.qwen4)
         self.seq += 1
         self.status = "generating"
         self.send(f"{self.seq} {n} {len(data)} {budget}\n".encode() + data)
@@ -339,6 +345,7 @@ class Handler(BaseHTTPRequestHandler):
         }
         if self.path == "/":
             html = (ROOT / "ui" / "index.html").read_text(encoding="utf8")
+            html = html.replace("__MODEL_ID__", MODEL)
             panel = (ROOT / "ui" / "work.html").read_text(encoding="utf8")
             css = (ROOT / "ui" / "work.css").read_text(encoding="utf8")
             js = (
@@ -446,7 +453,7 @@ class Handler(BaseHTTPRequestHandler):
             ):
                 raise ValueError("Only one text response supported")
             tools = chat.tools_for(body)
-            chat.prompt(body, tools)
+            chat.prompt(body, tools, qwen4=MODEL == "qwen4")
             stream = body.get("stream", False)
             if not stream or route or is_responses:
                 body["warp_progress"] = False
@@ -595,9 +602,20 @@ if __name__ == "__main__":
     parser.add_argument("--ctx", type=int)
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--model")
+    parser.add_argument(
+        "--qwen4", metavar="TABLE", help="Qwen4 PLE shard, paired with --model BODY"
+    )
     parser.add_argument("--expert-cache", action="store_true")
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
+    if args.qwen4:
+        if not args.model or not all(
+            Path(p).is_file() for p in (args.model, args.qwen4)
+        ):
+            parser.error("Qwen4 needs both --model BODY and --qwen4 TABLE")
+        if args.expert_cache:
+            parser.error("--expert-cache is for Cyber-Tiel only")
+        MODEL = "qwen4"
     if args.ctx is not None and not 1024 <= args.ctx <= 131072:
         parser.error("Choose --ctx between 1024 and 131072")
     ThreadingHTTPServer.allow_reuse_address = False
@@ -616,6 +634,7 @@ if __name__ == "__main__":
             webbrowser.open(f"http://127.0.0.1:{args.port}/")
         raise SystemExit(0)
     with httpd as server:
+        server.model_id = MODEL
         server.control = secrets.token_hex(32)
         server.work = Workbench(server)
         server.runtime = runtime.Runtime(server, args, Worker)

@@ -1,9 +1,10 @@
 # Qwen4-35B-A3B on the P4000
 
 See the [port log](PORT.md) for current progress, selected Huihui files and tests.
-The [Qwen4 CLI](PORT.md#native-short-context-cli) accepts a split model
-and supports [batched prefill](PORT.md#batched-prefill). The HTTP worker
-continues to use Cyber-Tiel. The sections below record the initial planning
+The [Qwen4 CLI](PORT.md#native-cli) and [browser server](PORT.md#browser-and-api)
+accept the split model and support [batched prefill](PORT.md#batched-prefill)
+and [native sparse attention](PORT.md#long-context-probes).
+The sections below record the initial planning
 and hardware assumptions before the port.
 
 ## First experiment

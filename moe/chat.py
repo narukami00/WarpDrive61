@@ -81,11 +81,20 @@ def thinking(body):
     return flag
 
 
-def prompt(body, tools, prior=None):
+Q4_THINK = START + "assistant\n\x01T"
+Q4_ASSISTANT = Q4_THINK + "\x01F"
+
+
+def prompt(body, tools, prior=None, *, qwen4=False):
     messages = body["messages"]
     if not isinstance(messages, list) or not messages:
         raise ValueError("messages must be a nonempty list")
+    assistant, think = (Q4_ASSISTANT, Q4_THINK) if qwen4 else (ASSISTANT, THINK)
     parts = []
+    preamble = ""
+    if qwen4:
+        effort = "high" if thinking(body) else "off"
+        preamble = f"Reasoning effort is set to {effort}."
     if tools:
         instructions = (
             "# Tools\n\nYou have access to the following functions:\n\n<tools>\n"
@@ -100,7 +109,9 @@ def prompt(body, tools, prior=None):
         )
         if body.get("tool_choice") not in ("auto", None):
             instructions += " You must call a listed function now."
-        parts.append(START + "system\n" + clean(instructions) + END)
+        preamble += ("\n\n" if preamble else "") + clean(instructions)
+    if preamble:
+        parts.append(START + "system\n" + preamble + END)
     for m in messages:
         role = m["role"]
         text = content(m.get("content"))
@@ -117,14 +128,17 @@ def prompt(body, tools, prior=None):
                 if raw and text and not raw.startswith(text + "\x01C"):
                     saved_thought, raw = "", None
                 text = raw or (text + "\n".join(map(format_call, calls)))
-            prefix = ASSISTANT
+            prefix = assistant
             if m.get("reasoning_content") or saved_thought:
                 prefix = (
-                    THINK + clean(m.get("reasoning_content") or saved_thought) + "\x01F"
+                    think + clean(m.get("reasoning_content") or saved_thought) + "\x01F"
                 )
             parts.append(prefix + text + END)
         elif role == "tool":
-            parts.append(START + "user\n\x01R\n" + text + "\n\x01Z" + END)
+            if qwen4:
+                parts.append(START + "tool\n" + text + "\n" + END)
+            else:
+                parts.append(START + "user\n\x01R\n" + text + "\n\x01Z" + END)
         else:
             raise ValueError("Unsupported message role")
     resume = body.get("continue_final_message", False)
@@ -136,7 +150,7 @@ def prompt(body, tools, prior=None):
                 "Continue requires a final assistant answer, no tools and thinking off"
             )
         return "".join(parts).removesuffix(END)
-    return "".join(parts) + (THINK if thinking(body) else ASSISTANT)
+    return "".join(parts) + (think if thinking(body) else assistant)
 
 
 def parse_calls(raw, tools):

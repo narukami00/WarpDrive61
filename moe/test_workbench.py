@@ -1,5 +1,6 @@
 """No GPU required. Unit tests for Work mode and worker lifecycle."""
 
+import json
 import tempfile
 import threading
 import time
@@ -10,7 +11,7 @@ from unittest.mock import patch
 
 import runtime
 from projects import safe
-from workbench import Workbench, options
+from workbench import Workbench, command, options
 
 
 class ProjectChecks(unittest.TestCase):
@@ -24,6 +25,26 @@ class ProjectChecks(unittest.TestCase):
         self.source.write_bytes(b"x = 1\r\n")
         self.w = Workbench(SimpleNamespace(), self.home / "private")
         self.p = self.w.add(self.root)
+
+    def test_qwen4_pi_model(self):
+        opt = {
+            "mode": "plan",
+            "tokens": 1024,
+            "budget": "off",
+            "allowed": [],
+            "requirements": [],
+        }
+        with patch("workbench.pi_install", return_value=("node", "pi", None)):
+            argv, env = command(self.p, opt, "Inspect", 8787, 102400, 3, model="qwen4")
+        provider = json.loads(
+            (Path(env["PI_CODING_AGENT_DIR"]) / "models.json").read_text(
+                encoding="utf8"
+            )
+        )["providers"]["warp"]
+        self.assertEqual(provider["models"][0]["id"], "qwen4")
+        self.assertEqual(argv[argv.index("--model") + 1], "qwen4")
+        self.assertEqual(provider["models"][0]["contextWindow"], 102400)
+        self.assertEqual(provider["baseUrl"], "http://127.0.0.1:8787/reason/off/v1")
 
     def test_js_static_check_does_not_run_draft(self):
         path = self.p.draft / "app.js"
@@ -221,6 +242,29 @@ class LifecycleChecks(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 runtime.validate({**runtime.DEFAULT, **extra})
+
+    def test_qwen4_settings(self):
+        with (
+            tempfile.TemporaryDirectory() as home,
+            patch.object(runtime, "STORE", Path(home) / "engine.json"),
+        ):
+            cyber = dict(runtime.DEFAULT, batch=5120, expert_cache=True)
+            runtime.STORE.write_text(json.dumps(cyber))
+            args = SimpleNamespace(ctx=None, qwen4="ple.gguf", expert_cache=False)
+            self.assertEqual(runtime.initial(args), runtime.DEFAULT)
+            q4 = dict(runtime.DEFAULT, batch=256, ctx=102400)
+            runtime.config_file(True).write_text(json.dumps(q4))
+            self.assertEqual(runtime.initial(args), q4)
+            opts = SimpleNamespace(**q4, model="body.gguf", qwen4=args.qwen4)
+            self.assertEqual(
+                runtime.flags(opts)[-4:], ["--model", opts.model, "--qwen4", args.qwen4]
+            )
+            self.assertEqual(
+                runtime.initial(SimpleNamespace(ctx=None, expert_cache=False)), cyber
+            )
+            for invalid in [dict(q4, batch=257), dict(q4, expert_cache=True)]:
+                with self.assertRaises(ValueError):
+                    runtime.validate(invalid, True)
 
     def test_persist_and_fallback(self):
         def wait():

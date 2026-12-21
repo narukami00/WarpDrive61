@@ -105,7 +105,7 @@ def options(p, b):
     }
 
 
-def command(project, opt, prompt, port, ctx, steps):
+def command(project, opt, prompt, port, ctx, steps, model="cyber-tiel"):
     installed = pi_install()
     if not installed:
         raise ValueError(
@@ -119,6 +119,8 @@ def command(project, opt, prompt, port, ctx, steps):
     provider["baseUrl"] = f"http://127.0.0.1:{port}/reason/{opt['budget']}/v1"
     if os.getenv("WARP_API_KEY"):
         provider["apiKey"] = "WARP_API_KEY"
+    if model == "qwen4":
+        provider["models"][0].update(id=model, name="Qwen4 · WarpDrive61")
     provider["models"][0].update(
         contextWindow=ctx, maxTokens=min(opt["tokens"], ctx // 2)
     )
@@ -169,7 +171,7 @@ def command(project, opt, prompt, port, ctx, steps):
         "--provider",
         "warp",
         "--model",
-        "cyber-tiel",
+        model,
         "--mode",
         "json",
         "--no-extensions",
@@ -377,7 +379,10 @@ class Workbench:
         limit = remaining - reserve
         if reserve:
             t["events"].append(f"{limit} calls available · {reserve} held for recovery")
-        args, env = command(p, opt, prompt, self.server.server_port, ctx, limit)
+        args, env = command(
+            p, opt, prompt, self.server.server_port, ctx, limit,
+            model=getattr(self.server, "model_id", "cyber-tiel"),
+        )
         with self.lock:
             if self.cancel.is_set():
                 return "Stopped"

@@ -77,7 +77,47 @@ The single-user-turn encoder matched the published [Qwen token example](https://
 with a literal thinking marker. Multi-turn formatting, Unicode parity and tool
 messages still need wider fixture coverage.
 
-## Native short-context CLI
+## Browser and API
+
+Run from the repository root. Build once after updating this branch.
+The launcher uses the two shard locations above.
+
+```powershell
+.\moe\build.bat qwen4
+.\start-pascal-qwen4-server.bat
+```
+
+Open http://127.0.0.1:8787/ and wait for Local · Ready. Choose Chat for a
+conversation or Work for Pi. The model ID is `qwen4` on the loopback
+OpenAI-compatible endpoint `http://127.0.0.1:8787/v1`. Stop the other
+model server first. Each worker needs most of the P4000.
+
+The initial browser context is 32,768. In Engine, choose a context and
+Save & reload. This clears cached tokens. Use Auto for expert placement
+and 0 for the default batch of 128. Larger windows reserve VRAM up front
+and can push more expert layers onto the CPU. Cyber-Tiel's expert cache
+is unavailable here. The worker reads its own `target/workbench/engine-qwen4.json`.
+Saved chats are separate in this browser. Work folders are shared.
+
+The server uses the effort preamble and contiguous thinking tokens from
+the local GGUF. Reason off selects `off`. Reason on selects `high` and
+the worker enforces the requested token budget. Generation is greedy.
+The last exact prompt and reply can be reused for the next turn. Editing
+earlier text, changing the preamble or cancelling a generation can require
+a new prefill. Chat compaction is distinct from sparse attention.
+
+For an optional live check, run `python research/qwen4/server_smoke.py --browser`
+from `moe` with the Qwen4 server ready. This requires Chrome and Playwright,
+uses an isolated browser session and replaces the worker's cached prefix.
+
+The live smoke test retrieved a color from a 2,637-token prompt. Its
+follow-up reused all 2,639 cached tokens and processed 22 new tokens in
+0.53 s. A separate read-only Pi run read the requested marker file and
+returned the right value, reusing 1,034 of 1,077 input tokens on the
+tool-result turn. Browser streaming and a 32-token reasoning budget
+were also exercised. These checks cover text chat and one read tool.
+
+## Native CLI
 
 From the repository root, build once and keep the terminal open to avoid
 repeated HDD loads. The launcher uses the split paths above. It builds on
@@ -93,7 +133,8 @@ For a multiline prompt, pass `--file prompt.txt`. For one benchmark run,
 use `-p "What is 17 + 25? Reply with just the number." -n 16`.
 Without the launcher, use `moe/target/release/warp-qwen4.exe --model BODY --qwen4 TABLE`.
 The default cap is 128 generated tokens. Input including control tokens plus
-all but the final output token must fit in 2,048 positions.
+all but the final output token must fit in the selected context. The CLI
+default is 8,192. Set `--ctx` up to 131,072 subject to available memory.
 
 - Eight CPU threads by default. Set `--threads` to 1 through 8. The loader
   chooses the GPU expert count from free VRAM. Lower it with `--gpu-layers`
@@ -107,12 +148,9 @@ all but the final output token must fit in 2,048 positions.
   the Q6_K vocabulary projection. CPU workers evaluate routed experts
   while the GPU handles shared experts. The first eight IQ4_XS layers
   stay on the CPU.
-- At most 512 complete four-token pools fit in this window. All are visible
-  along with the causal tail. The indexer score kernel is tested separately.
-  Longer contexts require pooled keys, top-k selection and sparse attention.
-- Generation is greedy, with reasoning off. Each prompt resets recurrent
-  and convolution state. The browser, Pi and HTTP worker remain on Cyber.
-  MTP is disabled.
+- The CLI uses greedy decoding with reasoning off. Each independent
+  prompt resets history, recurrent state, convolution and raw indexer tail.
+  Neither backend uses MTP in these Qwen4 measurements.
 
 From `moe`, after building, run the local checks with the GPU free.
 
@@ -129,12 +167,65 @@ arithmetic, prompt lengths, a 64-token coding fixture and deterministic replay
 after independent resets. Use `--reference` with a llama.cpp completion JSON containing the greedy
 coding token IDs. It compares the emitted IDs without executing model output.
 
+## Long context probes
+
+~~~powershell
+.\start-pascal-qwen4.bat --ctx 102400 --batch 128 --probe 30000,50000,100000 -n 97
+~~~
+
+The ten attention layers retain every FP16 key and value. At 100,000
+positions that uses 1,953 MiB, plus 122 MiB for FP32 pooled keys.
+Every four raw indexer keys are averaged before normalization and
+partial rotary embedding. Each query scores all completed groups,
+retains the 512 highest scores and includes the incomplete group.
+The first exclusion occurs at position 2,052 counting from one.
+The GPU uses radix selection with lower group numbers winning ties.
+It gathers in chronological order and reuses score storage across layers.
+No sliding window or additional weight or KV quantization is applied.
+
+The probe reads a deterministic synthetic maintenance archive with a
+recovery phrase near the start. At each exact token count it asks for that
+phrase and a Python function. A checkpoint saves the recurrent state,
+convolution history, lookup history and unfinished groups. Complete pools
+and KV entries are append-only, so rewinding the visible length is enough.
+The next measurement continues the archive without any prior test reply.
+
+Prompt time includes SSD lookup and the first prediction, excludes model
+load, corpus tokenization, validation and checkpoints, and counts the
+shared prefix once per reported depth. Decode measures up to 96 subsequent
+greedy steps. Validation replays the question sequentially from each
+checkpoint and compares all logits. This checks batch consistency, not
+equivalence to another runtime or general retrieval accuracy.
+
+### P4000 measurements
+
+A single 102,400-position allocation used five GPU expert layers, 35 CPU
+expert layers, eight CPU threads, batch 128 and the original compact
+output head. The two GGUF files were on separate drives. Startup took
+40.29 s on this run. Builds and browser tests overlapped some prompt
+chunks. Each reply used 96 timed decode steps after the first prediction.
+
+| Prompt tokens | Prompt time | Prompt tok/s | Decode tok/s | Phrase | Differing logits |
+|---:|---:|---:|---:|---|---:|
+| 30,000 | 510.10 s | 58.81 | 14.85 | Correct | 0 |
+| 50,000 | 854.80 s | 58.49 | 15.68 | Correct | 0 |
+| 100,000 | 1,739.80 s | 57.48 | 15.71 | Correct | 0 |
+
+All three responses started with the expected phrase and supplied a
+frequency-counting function. The cap cut off the explanations. The
+50-token question was replayed after each branch, with 248,320 finite
+logits matching bit for bit each time. These are single observations
+at each depth, not independent cold loads. The shorter coding baseline
+used a different expert split. Reproduce the original head for this
+table by setting `WARP_Q4_COMPACT_HEAD=1`. The new layout below was
+measured separately and no estimated speedup is included here.
+
 ## Batched prefill
 
 The Qwen4 launcher accepts `--batch` in the range 1 through 256. The
 default is 128. Use 1 for sequential processing. Lower the batch size
-to save VRAM. This setting leaves the 2,048-position context limit
-unchanged. The scratch allocation scales with the batch size and the
+to save VRAM. This setting is independent of the context limit.
+The scratch allocation scales with the batch size and the
 loader can reduce a single requested batch if memory is tight. A sweep
 requires enough memory for the largest requested batch.
 
@@ -256,12 +347,13 @@ The 64-token timing cap deliberately cuts off the longer function.
 
 ### Q6_K vocabulary layout
 
-The loader chooses expert placement first. If another 121.25 MiB fits
-within the device budget, it unpacks each six-bit weight into a signed
-byte and groups the original signed scales by warp lane. The half scales
-and FP32 reduction order stay unchanged. The GGUF on disk stays intact.
-Set `$env:WARP_Q4_COMPACT_HEAD = '1'` before launching to force the smaller
-layout. Clear the override with `Remove-Item Env:WARP_Q4_COMPACT_HEAD`.
+The default now groups eight signed six-bit values per warp lane,
+split into a 32-bit plane and a 16-bit plane. The original scales and
+FP32 reduction order stay unchanged. This preserves the 210 bytes per
+block in Q6_K and avoids 121.25 MiB of extra VRAM for the expanded byte
+layout. The GGUF on disk stays intact. Set `$env:WARP_Q4_COMPACT_HEAD = '1'`
+to force the original layout. Clear the override with
+`Remove-Item Env:WARP_Q4_COMPACT_HEAD`.
 
 For an isolated comparison with the GPU free, run this from `moe` after
 setting `$env:WARP_TEST_Q4_HEADER` as above.
@@ -271,10 +363,19 @@ cargo +stable-x86_64-pc-windows-gnu test --offline --features qwen4 pascal_head_
 ~~~
 
 The test compares all 248,320 logits bit for bit on ten deterministic
-vectors. It alternates kernel order, discards the first pair and reports
+vectors. It rotates kernel order, discards the first round and reports
 the median of nine batches of ten launches per kernel. Upload and packing
-are excluded. On this P4000 the compact kernel took 7.242 ms and the
-expanded kernel took 3.906 ms. All 2,483,200 comparisons matched.
+are excluded. On this P4000 the original compact kernel took 7.235 ms,
+the expanded kernel 3.898 ms and the new six-bit kernel 3.856 ms.
+Both candidates matched all 2,483,200 reference values.
+
+With the six-bit layout and an 8,192-position allocation, the CLI selected
+nine GPU expert layers. The four short coding runs in `smoke.py --tokens 64`
+had median prompt throughput of 55.87 tok/s and median decode of 18.17
+tok/s. All 64 generated coding IDs matched the saved reference. This test
+does not demonstrate an end-to-end speedup over the old expanded head.
+The 32,768-position browser worker selected eight GPU layers and took
+265.34 s to load from the split drives during the live test.
 The separate argmax kernel took about 0.02 ms, so fusing
 it would save little on this card.
 

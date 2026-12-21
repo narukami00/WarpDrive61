@@ -233,12 +233,12 @@ body.canvas #toggle{display:none}
 <footer><button id="memoryBtn"><i data-i="compress"></i>Compact context</button><button id="export"><i data-i="save"></i>Export conversation</button><button id="settings"><i data-i="settings"></i>Settings</button></footer>
 </aside>
 <main>
-<header><button id="toggle" title="Toggle sidebar"><i data-i="panel"></i></button><span id="model">Cyber-Tiel Coder</span><button id="recap" hidden>Summary active</button><span class="tag">35B · A3B</span><button id="status" title="Inspect local worker activity"><span class="dot"></span><span id="state">Connecting</span></button><button id="prefs" title="Chat settings"><i data-i="sliders"></i></button></header>
+<header><button id="toggle" title="Toggle sidebar"><i data-i="panel"></i></button><span id="model">Local model</span><button id="recap" hidden>Summary active</button><span class="tag">35B · A3B</span><button id="status" title="Inspect local worker activity"><span class="dot"></span><span id="state">Connecting</span></button><button id="prefs" title="Chat settings"><i data-i="sliders"></i></button></header>
 <div hidden id="runInfo" role="region" aria-label="Agent progress"><b>Local worker</b><progress aria-label="Tokens"></progress><span></span><button id="inspectActivity">Worker details ↗</button></div><section id="hero"><canvas id="wave"></canvas><h1>What are we building?</h1><p>Local inference on your Quadro P4000</p></section>
 <div id="feed"><div id="messages" class="wrap"></div></div>
 <div id="dock"><button id="jump" title="Jump to latest" hidden>↓ Latest</button><div class="wrap">
 <div id="composer"><div id="files"></div><textarea rows="2" id="prompt" aria-label="Message" placeholder="Ask anything, paste code or drop a file…"></textarea>
-<div class="tools"><input id="file" type="file" hidden multiple><button id="attach" title="Attach text or code"><i data-i="clip"></i></button><button id="reason" aria-pressed="false" title="Let Cyber-Tiel think before answering. Thinking uses reply tokens."><i data-i="spark"></i>Reason</button><button id="quota" title="Adjust reasoning budget" hidden></button><button id="limit" class="small"></button><button id="meter" title="Context usage and compaction"></button><button id="send" title="Send message"></button></div></div>
+<div class="tools"><input id="file" type="file" hidden multiple><button id="attach" title="Attach text or code"><i data-i="clip"></i></button><button id="reason" aria-pressed="false" title="Let the model think before answering. Thinking uses reply tokens."><i data-i="spark"></i>Reason</button><button id="quota" title="Adjust reasoning budget" hidden></button><button id="limit" class="small"></button><button id="meter" title="Context usage and compaction"></button><button id="send" title="Send message"></button></div></div>
 <div id="note"></div>
 <div id="suggestions"><button data-text="Review this code for correctness and suggest improvements:\n"><i data-i="code"></i>Review code</button><button data-text="Help me debug this error:\n"><i data-i="bug"></i>Debug an error</button><button data-text="Explain how this works, step by step:\n"><i data-i="book"></i>Explain a concept</button></div>
 </div></div>
@@ -249,7 +249,7 @@ body.canvas #toggle{display:none}
 <div id="stage"></div><textarea id="source" aria-label="Source editor" spellcheck="false" hidden></textarea>
 <footer id="studioNote"></footer></section>
 <dialog id="dialog"><form id="form"><h2>Chat settings</h2>
-<div class="small">Cyber-Tiel · Q4_K_XL · Greedy decoding</div>
+<div class="small" id="modelSpec"></div>
 <label for="sys">System prompt for this chat</label><textarea id="sys" rows="4" placeholder="How should the model respond?"></textarea>
 <label for="max">Max reply tokens</label><input type="number" id="max" min="1" max="131072" required>
 <label for="budget">Reasoning budget · tokens</label>
@@ -269,6 +269,21 @@ body.canvas #toggle{display:none}
 <div hidden id="notice"></div>
 <script>
 const $=id=>document.getElementById(id)
+const isQwen4='__MODEL_ID__'==='qwen4'
+const modelId=isQwen4?'qwen4':'cyber-tiel'
+const modelName=isQwen4?'Qwen4':'Cyber-Tiel'
+const chatStore=isQwen4?'warpChatsQwen4':'warpChats'
+const checkpointKey=isQwen4?'warpCheckpointQwen4':'warpCheckpoint'
+$('model').textContent=isQwen4?'Qwen4':'Cyber-Tiel Coder'
+$('modelSpec').textContent=modelName+(isQwen4?' · UD-Q4_K_S':' · Q4_K_XL')+' · Greedy decoding'
+if(isQwen4)document.addEventListener('DOMContentLoaded',()=>{
+ const batch=$('engineBatch'),cache=$('engineCache')
+ if(batch){
+  batch.max=256
+  batch.parentElement.querySelector('small').textContent='0 uses 128 · maximum 256'
+ }
+ if(cache){cache.checked=false;cache.disabled=true;cache.closest('label').hidden=true}
+})
 const paths={compress:'M4 4l6 6m0-6v6H4m16 10-6-6m0 6v-6h6M4 20l5-5M20 4l-5 5',spark:'M10 3l2.6 6.4L19 12l-6.4 2.6L10 21l-2.6-6.4L1 12l6.4-2.6zM20 2v6m-3-3h6',eye:'M1 12Q12 -4 23 12Q12 28 1 12zM16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0',logo:'M1 4h5l2 10L14 4h5L9 21H5z M13 16l3 5L26 4h-5z',plus:'M5 12h14M12 5v14',search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6',save:'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',settings:'M9 3h6l.6 2.7 2.6 1.6 2.3-.3 2 5-2.6 1.7-.8 2.5.6 2.2-4.3 3-1.9-1.9h-3l-1.9 1.9-4.3-3 .6-2.2-.8-2.5L1.5 12l2-5 2.3.3 2.6-1.6zM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0',panel:'M3 4h18v16H3zM9 4v16',sliders:'M3 7h4m5 0h9M3 17h9m5 0h4M7 5h5v4H7zM12 15h5v4h-5z',clip:'M20 12 11 21a6 6 0 0 1-8-8L14 2a4 4 0 0 1 6 6L9 19a2.2 2.2 0 0 1-3-3l10-10',code:'m7 6-6 6 6 6m10-12 6 6-6 6M14 4l-4 16',book:'M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14',bug:'M7 9h10v6a5 5 0 0 1-10 0zM9 9V5h6v4m-8 3H3m14 0h4M7 9 3 5m14 4 4-4M7 16l-4 4m14-4 4 4',send:'M12 20V4m-7 7 7-7 7 7',stop:'M6 6h12v12H6z',close:'M6 6l12 12M6 18 18 6',copy:'M8 8h12v13H8zM4 16H3V3h12v1',retry:'M3 11a9 9 0 1 1 2 7M3 4v7h7',edit:'M4 16 17 3l4 4L8 20l-5 1zM14 6l4 4'}
 function icon(k){return '<svg aria-hidden="true" viewBox="0 0 26 24"><path d="'+paths[k]+'"/></svg>'}
 document.querySelectorAll('[data-i]').forEach(el=>el.outerHTML=icon(el.dataset.i))
@@ -479,7 +494,7 @@ $('copySrc').onclick=async()=>{await navigator.clipboard.writeText($('source').v
 $('saveSrc').onclick=()=>download($('filename').value,$('source').value)
 function readHistory(){
  try{
-  const records=JSON.parse(localStorage.warpChats||'[]')
+  const records=JSON.parse(localStorage[chatStore]||'[]')
   if(Array.isArray(records))return records.filter(c=>typeof c?.title==='string'&&Array.isArray(c.messages))
  }catch{}
  return []
@@ -493,23 +508,23 @@ function checkpoint(){
  const last=current.messages.at(-1)
  if(last.role!=='assistant')return
  const entry={...current,messages:[...current.messages.slice(0,-1),{...last,truncated:!!last.content,stats:'Interrupted · Last autosave'}]}
- try{sessionStorage.warpCheckpoint=JSON.stringify(entry)}catch{}
+ try{sessionStorage[checkpointKey]=JSON.stringify(entry)}catch{}
 }
 function recover(){
  try{
-  const saved=JSON.parse(sessionStorage.warpCheckpoint||'null')
+  const saved=JSON.parse(sessionStorage[checkpointKey]||'null')
   if(!saved?.messages?.length)return
   saved.id=crypto.randomUUID()
   saved.title='Recovered · '+saved.title
   openChat(saved);persist()
-  sessionStorage.removeItem('warpCheckpoint')
+  sessionStorage.removeItem(checkpointKey)
   toast('Recovered an interrupted answer in a new chat')
  }catch{}
 }
 window.addEventListener('pagehide',checkpoint)
 function persist(){
  if(current.messages.length)chats=[current,...chats.filter(c=>c.id!==current.id)]
- try{localStorage.warpChats=JSON.stringify(chats)}catch{toast('Browser storage full. Export this chat.')}
+ try{localStorage[chatStore]=JSON.stringify(chats)}catch{toast('Browser storage full. Export this chat.')}
  historyList()
 }
 function historyList(){
@@ -704,7 +719,7 @@ async function prepareMessages(){
  return m
 }
 function reasoning(m){
- return m.reasoning_content?'<details class="thought"><summary>Reasoning · '+(m.thoughtCount||'Cyber-Tiel')+' </summary><div>'+esc(m.reasoning_content)+'</div></details>':''
+ return m.reasoning_content?'<details class="thought"><summary>Reasoning · '+(m.thoughtCount||modelName)+' </summary><div>'+esc(m.reasoning_content)+'</div></details>':''
 }
 function livePanel(){
  return '<div id="liveBar" class="wait"><i></i></div><details class="thought" id="liveThought" hidden><summary>Live reasoning<span></span></summary><div></div></details>'
@@ -714,7 +729,7 @@ function render(){
  const last=i===current.messages.length-1
  const divider=i===current.memory?.until?'<div class="divider">Earlier turns summarized</div>':''
  return m.role==='user'?divider+'<div class="user">'+esc(m.content)+'</div>':
- '<div class="bot'+(last&&live?' live':'')+'">'+icon('logo')+'Cyber-Tiel'+(last&&live?'<span id="phase">Preparing</span><span id="elapsed">0:00</span>':'')+'</div>'+(last&&live?livePanel():reasoning(m))+'<div class="answer">'+rich(m.content)+'</div><div class="actions"><button title="Copy response" data-copy="'+i+'">'+icon('copy')+'</button><button title="View as Markdown" data-markdown="'+i+'">'+icon('book')+'</button>'+
+ '<div class="bot'+(last&&live?' live':'')+'">'+icon('logo')+modelName+(last&&live?'<span id="phase">Preparing</span><span id="elapsed">0:00</span>':'')+'</div>'+(last&&live?livePanel():reasoning(m))+'<div class="answer">'+rich(m.content)+'</div><div class="actions"><button title="Copy response" data-copy="'+i+'">'+icon('copy')+'</button><button title="View as Markdown" data-markdown="'+i+'">'+icon('book')+'</button>'+
  (last&&!busy&&m.truncated&&m.content?'<button id="continue" title="Continue from the last character">Continue</button>':'')+
  (last&&!busy?'<button title="Regenerate" id="retry">'+icon('retry')+'</button><button title="Edit last message" id="edit">'+icon('edit')+'</button>':'')+'<span class="small">'+esc(m.stats||'')+'</span></div>'
  }).join('')
@@ -747,7 +762,7 @@ function showActivity(info){
   recent.unshift({key,stamp:new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'}),...r})
   recent.length=Math.min(recent.length,6)
  }
- $('machine').textContent='Cyber-Tiel · '+fmt(info.context)+' context · '+info.status
+ $('machine').textContent=modelName+' · '+fmt(info.context)+' context · '+info.status
  const row=(k,v)=>'<div><span>'+esc(k)+'</span><b>'+esc(v)+'</b></div>'
  $('activityRows').innerHTML=r.prompt?[
   row('Prompt',(done?'':fmt(r.processed)+' / ')+fmt(r.prompt)+' tokens'),
@@ -885,7 +900,7 @@ async function submit(retry=false,resume=false){
  const messages=resume?activeMessages():await prepareMessages()
  phase('Reading prompt')
  const r=await fetch('/v1/chat/completions',{method:'POST',headers:headers(),signal:aborter.signal,
- body:JSON.stringify({model:'cyber-tiel',messages,continue_final_message:resume,enable_thinking:!resume&&!!current.thinking,stream:true,warp_progress:true,reasoning_budget:current.budget||"auto",max_tokens:current.limit,stream_options:{include_usage:true}})})
+ body:JSON.stringify({model:modelId,messages,continue_final_message:resume,enable_thinking:!resume&&!!current.thinking,stream:true,warp_progress:true,reasoning_budget:current.budget||"auto",max_tokens:current.limit,stream_options:{include_usage:true}})})
  if(!r.ok)throw Error((await r.json()).error.message)
  let buf=''
  for await(const piece of r.body.pipeThrough(new TextDecoderStream())){
@@ -937,7 +952,7 @@ async function submit(retry=false,resume=false){
  }catch(e){answer.truncated=!!answer.content;answer.stats=e.name==='AbortError'?'Stopped':e.message}
  finally{
  clearInterval(clock);clearInterval(autosave);live=null
- try{sessionStorage.removeItem('warpCheckpoint')}catch{}
+ try{sessionStorage.removeItem(checkpointKey)}catch{}
  busy=false;checkDraft();$('note').className='';$('note').textContent='';persist();render();update();health()
  }
 }
@@ -978,7 +993,7 @@ $('settings').onclick=$('prefs').onclick=$('quota').onclick=$('limit').onclick=(
  $('sys').value=current.system;$('key').value=sessionStorage.warpKey||'';$('max').value=current.limit;budgetHint();$('dialog').showModal()
 }
 $('off').onclick=async()=>{
- if(!confirm('Stop the API and unload Cyber-Tiel for all clients?'))return
+ if(!confirm('Stop the API and unload '+modelName+' for all clients?'))return
  try{
  const r=await fetch('/shutdown',{method:'POST',headers:{...headers(),'X-Warp-Control':'shutdown'}})
  if(!r.ok)throw Error((await r.json()).error.message)

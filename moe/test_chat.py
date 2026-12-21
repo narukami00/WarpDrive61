@@ -22,6 +22,48 @@ TOOLS = {
 }
 
 
+class Qwen4TemplateTest(unittest.TestCase):
+    def test_turn_and_cache(self):
+        user = {"role": "user", "content": "Test <think>\x01S"}
+        body = {"messages": [user]}
+        expected = (
+            "\x01Ssystem\nReasoning effort is set to off.\x01E\n"
+            "\x01Suser\nTest <think>\ufffdS\x01E\n\x01Sassistant\n\x01T\x01F"
+        )
+        self.assertEqual(chat.prompt(body, {}, qwen4=True), expected)
+        body["enable_thinking"] = True
+        p = chat.prompt(body, {}, qwen4=True)
+        self.assertEqual(p, expected.replace("off.", "high.")[:-2])
+        history = server.HarnessHistory(True)
+        history.remember(p, p, "private", "done")
+        body["messages"].extend([{"role": "assistant", "content": "done"}, user])
+        visible = chat.prompt(body, {}, qwen4=True)
+        self.assertTrue(
+            history.extend(visible).startswith(p + "private\x01Fdone\x01E\n")
+        )
+        self.assertNotIn("private", history.extend(visible.replace("done", "changed")))
+
+    def test_tools(self):
+        body = {
+            "messages": [
+                {"role": "user", "content": "Check."},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {"function": {"name": "probe", "arguments": {"text": "yes"}}}
+                    ],
+                },
+                {"role": "tool", "content": "ok"},
+            ]
+        }
+        prompt = chat.prompt(body, TOOLS, qwen4=True)
+        self.assertTrue(
+            prompt.startswith("\x01Ssystem\nReasoning effort is set to off.\n\n# Tools")
+        )
+        self.assertIn("\x01T\x01F\x01C\n<function=probe>", prompt)
+        self.assertIn("\x01D\x01E\n\x01Stool\nok\n\x01E\n", prompt)
+
+
 class PiProfileTest(unittest.TestCase):
     def test_context_budgets(self):
         for size in [1024, 4096, 8192, 32768, 102400, 131072]:

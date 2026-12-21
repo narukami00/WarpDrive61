@@ -18,7 +18,11 @@ DEFAULT = {
 STORE = Path(__file__).resolve().parent / "target/workbench/engine.json"
 
 
-def validate(settings):
+def config_file(qwen4):
+    return STORE.with_name("engine-qwen4.json") if qwen4 else STORE
+
+
+def validate(settings, qwen4=False):
     if not isinstance(settings, dict) or settings.keys() != DEFAULT.keys():
         raise ValueError("Expected all six engine settings")
     for k, low, high in (
@@ -31,6 +35,10 @@ def validate(settings):
             raise ValueError(f"{k} must be {low} to {high}")
     if any(type(settings[k]) is not bool for k in ("expert_cache", "lazy")):
         raise ValueError("Invalid switch")
+    if qwen4:
+        if settings["batch"] > 256 or settings["expert_cache"]:
+            raise ValueError("Qwen4 requires batch 0–256 and expert cache off")
+        return dict(settings)
     batch = settings["batch"] or (5120 if settings["ctx"] > 8192 else 128)
     if settings["expert_cache"] and (settings["threads"] != 8 or batch < 192):
         raise ValueError(
@@ -41,7 +49,8 @@ def validate(settings):
 
 def initial(args):
     try:
-        values = validate(json.loads(STORE.read_text(encoding="utf8")))
+        q4 = getattr(args, "qwen4", None)
+        values = validate(json.loads(config_file(q4).read_text(encoding="utf8")), q4)
     except (OSError, ValueError):
         values = DEFAULT.copy()
     if args.ctx is not None:
@@ -53,7 +62,7 @@ def initial(args):
         and (values["batch"] or (128 if values["ctx"] <= 8192 else 5120)) < 192
     ):
         values["batch"] = 512
-    return validate(values)
+    return validate(values, q4)
 
 
 def flags(args):
@@ -68,6 +77,8 @@ def flags(args):
         result.append("--expert-cache")
     if args.model:
         result.extend(["--model", args.model])
+    if getattr(args, "qwen4", None):
+        result.extend(["--qwen4", args.qwen4])
     return result
 
 
@@ -76,6 +87,8 @@ class Runtime:
         self.server = server
         self.factory = factory
         self.model = args.model
+        self.qwen4 = getattr(args, "qwen4", None)
+        self.store = config_file(self.qwen4)
         self.current = initial(args)
         self.transition = False
         self.error = ""
@@ -90,7 +103,9 @@ class Runtime:
                 return
             self.current = settings
             self.server.worker = self.factory(
-                SimpleNamespace(**settings, model=self.model, log=self.log)
+                SimpleNamespace(
+                    **settings, model=self.model, qwen4=self.qwen4, log=self.log
+                )
             )
 
     def describe(self):
@@ -110,7 +125,7 @@ class Runtime:
 
     def change(self, settings):
         if settings is not None:
-            settings = validate(settings)
+            settings = validate(settings, self.qwen4)
         old = self.server.worker
         if self.transition or old.status == "loading" or not old.lock.acquire(False):
             raise ValueError("Worker busy. Wait for the active request or model load.")
@@ -153,10 +168,10 @@ class Runtime:
                         return
                     if worker.status == "ready":
                         if candidate is settings:
-                            STORE.parent.mkdir(parents=True, exist_ok=True)
-                            tmp = STORE.with_suffix(".tmp")
+                            self.store.parent.mkdir(parents=True, exist_ok=True)
+                            tmp = self.store.with_suffix(".tmp")
                             tmp.write_text(json.dumps(settings), encoding="utf8")
-                            tmp.replace(STORE)
+                            tmp.replace(self.store)
                         else:
                             self.error += " Restored previous settings."
                         return

@@ -6,7 +6,7 @@ Local inference, chat and coding on an **8 GiB NVIDIA Quadro P4000**. This `moe`
 
 ![WarpDrive61 local chat with the reasoning toggle and context meter](moe/docs/screenshots/chat.png)
 
-**Qwen4 preview** · [Run Huihui Qwen4-35B-A3B in the terminal](moe/research/qwen4/PORT.md#native-short-context-cli). The split UD-Q4_K_S build supports independent greedy prompts up to 2,048 positions. The server instructions below apply to Cyber-Tiel.
+**Qwen4** · Start [Huihui Qwen4-35B-A3B UD-Q4_K_S](moe/research/qwen4/PORT.md#browser-and-api) with `.\start-pascal-qwen4-server.bat` for Chat, Work and the local API. This build uses native sparse attention. The browser starts at 32,768 tokens and remembers its own engine settings. See the [context benchmark](moe/research/qwen4/PORT.md#long-context-probes) before choosing a larger window. The Cyber-Tiel launcher remains separate.
 
 ## Quick start
 
