@@ -8,7 +8,7 @@ Double-click `start-pascal-server.bat` at the repository root. It opens [the loc
 
 - Enter sends, Shift+Enter inserts a line, Escape stops generation and Ctrl+U starts a conversation. Stopping during prefill can take until the current batch finishes.
 - Attach or drop UTF-8 text or code. File contents go into the prompt. The browser has no autonomous access to the filesystem or terminal.
-- Set a per-chat system prompt and reply budget in Settings. The default maximum is 4,096 new tokens. Context usage updates after each reply.
+- Set a per-chat system prompt and reply budget in Settings. The default maximum is 4,096 new tokens. Pause briefly while typing to see the token count including attachments and how many reply tokens fit. When an answer stops at the limit, select **Continue** to append from the last character without starting another reasoning pass. It needs free context space.
 - Search by title, double-click a title to rename, edit the last question in a new branch, regenerate, copy code or export Markdown. Chat history including attachments lives in browser local storage. Avoid secrets. A different browser or port has its own history.
 
 ### Reasoning and canvas
@@ -47,11 +47,15 @@ Pi is the default. Its profile enables read, edit and write and skips extension,
 
 All four launcher profiles use automatic reasoning by default. Set `--reasoning-budget 384` to reduce time spent thinking on each request, or `--reasoning-budget off` for direct responses. These limits apply per generation. A multi-step agent can still fill its history, so use the harness's own session compaction when needed.
 
-For a new single-page prototype, try Pi or OMP with `--html` in an existing project folder. This disables tools, checks for a complete HTML document and writes a new `index.html` without overwriting an existing file. Inspect generated code before running it. The check cannot verify behavior or safety.
+For a new single-page prototype, try Pi or OMP with `--html` in an existing project folder. This disables tools, checks for a complete HTML document and writes a new `index.html` without overwriting an existing file. If the document cuts off, the launcher requests one direct continuation of up to 2,048 tokens from the local server. Inspect generated code before running it. The check cannot verify behavior or safety.
 
 ```powershell
 .\start-pascal-code.bat "D:\projects\demo" --omp --html --reasoning-budget 384 --prompt "Make an interactive piano with eight keys"
 ```
+
+### Browser game comparison
+
+In the [Afterglow benchmark](afterglow/README.md), Codex passed all 26 browser checks in 8m 41s. OpenCode passed 25 in 3m 16s. In a separate single-file run Pi with `--html` passed all 26 in 2m 57s. For a single offline HTML prototype, start with Pi and `--html`. Use a tool-enabled profile for existing projects.
 
 ### Real coding check
 
@@ -83,9 +87,9 @@ $body = @{
 - POST `/v1/chat/completions` supports plain JSON and SSE, `stream_options.include_usage`, text messages, `stop`, `max_tokens` or `max_completion_tokens`, and function tools. The request body limit is 4 MiB.
 - Pass tool definitions and return the assistant message with its tool calls followed by tool results using role `tool` and matching `tool_call_id`. The server converts model XML to structured calls and leaves execution to the client. Validate arguments and permissions before running a tool. Required or named tool choice uses prompting and validation, without constrained decoding.
 - Send the full history each turn. A single worker serializes requests. It reuses only an exact continuation of the latest rendered history. Switching conversations, changing system instructions or cancelling can require a fresh prefill. The usage field `prompt_tokens_details.cached_tokens` reports reuse.
-- Optional `enable_thinking: true` on Chat Completions opens the native thinking section. Read `reasoning_content` separately from `content` in messages or streaming deltas. Preserve it for prefix reuse. Set `reasoning_budget` to `"auto"` or a positive integer up to 131072. Usage includes `completion_tokens_details.reasoning_tokens`, `reasoning_budget` and `reasoning_capped`. Add `warp_progress: true` to streaming chat requests for `delta.warp_progress` prompt counters. POST `/v1/token-count` with chat `messages` and `enable_thinking` counts a text-only chat prompt without advancing model state.
+- Optional `enable_thinking: true` on Chat Completions opens the native thinking section. Read `reasoning_content` separately from `content` in messages or streaming deltas. Preserve it for prefix reuse. Set `reasoning_budget` to `"auto"` or a positive integer up to 131072. Usage includes `completion_tokens_details.reasoning_tokens`, `reasoning_budget` and `reasoning_capped`. Add `warp_progress: true` to streaming chat requests for `delta.warp_progress` prompt counters. POST `/v1/token-count` with chat `messages` and `enable_thinking` counts a chat prompt without advancing model state. You can also include tool definitions. With `continue_final_message: true`, end the message array with a partial assistant answer and disable thinking and tools. The response contains only the new suffix.
 - Coding profiles use `/reason/auto/v1`, `/reason/off/v1` or `/reason/384/v1` as their base URL. The server handles reasoning internally for those routes and sends the client the answer and tool calls.
 - POST `/v1/responses` implements a stateless text subset for local coding clients. Send full input history including function calls and outputs. It returns text or calls as JSON or streamed events. There is no stored response retrieval, hosted tool execution or `previous_response_id` chaining.
 - Greedy decoding only. Sampling options are ignored. No input images, structured JSON mode, embeddings or multiple choices. Chat rendering supports common inline Markdown and fenced code. The UI is for text chat, while CLI harnesses handle agent loops.
 
-Run `python -m unittest test_chat` in `moe` for the message and tool-format tests.
+Run `python -m unittest test_chat` in `moe` for the message and tool-format tests. With Playwright for Python and Chrome installed, `python test_ui.py` checks the browser without loading the GPU.
