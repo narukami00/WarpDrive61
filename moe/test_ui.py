@@ -142,6 +142,34 @@ def main():
         )
         page.click("#restoreHistory")
         assert page.is_hidden("#recap") and page.locator(".user").count() == 3
+        page.evaluate("""()=>{
+         sessionStorage.warpKey='only-in-this-tab'
+         current.title='Example'
+         persist()
+         live={}; busy=true;checkpoint()
+         live=null;busy=false
+        }""")
+        page.reload()
+        page.wait_for_selector("#history .active", state="attached")
+        assert page.evaluate("current.title.startsWith('Recovered')")
+        assert page.is_visible("#continue")
+        page.set_viewport_size({"width": 1200, "height": 800})
+        page.fill("#search", "Project Orbit")
+        assert page.locator(".historyItem").count() == 2
+        page.fill("#search", "")
+        page.set_viewport_size({"width": 1200, "height": 800})
+        page.click("#prefs")
+        with page.expect_download() as saved:
+            page.click("#backup")
+        raw = saved.value.path().read_text(encoding="utf8")
+        assert "only-in-this-tab" not in raw
+        page.on("dialog", lambda d: d.accept())
+        page.set_input_files(
+            "#archiveFile",
+            {"name": "chat.json", "mimeType": "application/json", "buffer": raw.encode()},
+        )
+        page.wait_for_function("document.querySelectorAll('.historyItem').length===3")
+        assert page.locator(".user").count() == 3
         assert not errors, errors
         browser.close()
         print("Browser checks passed")

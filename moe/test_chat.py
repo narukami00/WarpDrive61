@@ -22,6 +22,54 @@ TOOLS = {
 }
 
 
+class PiProfileTest(unittest.TestCase):
+    def test_context_budgets(self):
+        for size in [1024, 4096, 8192, 32768, 102400, 131072]:
+            compaction = coding.pi_settings(size)["compaction"]
+            self.assertLess(
+                compaction["keepRecentTokens"] + compaction["reserveTokens"], size
+            )
+            self.assertGreaterEqual(compaction["reserveTokens"], min(4096, size // 3))
+
+    def test_event_output(self):
+        def event(stop):
+            return json.dumps(
+                {
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "stopReason": stop,
+                        "content": [{"type": "text", "text": "hi\u2028x"}],
+                    },
+                },
+                ensure_ascii=False,
+            ).encode()
+
+        self.assertEqual(
+            coding.pi_answer(b'{"type":"turn_start"}\n' + event("length") + b"\r\n"),
+            ("hi\u2028x", "length"),
+        )
+        with self.assertRaises(ValueError):
+            coding.pi_answer(event("aborted"))
+
+    def test_svg(self):
+        tag = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">'
+        good = tag + '<path fill="url(#warm)" d="M0 0"/></svg>'
+        self.assertEqual(coding.svg_document("```svg\n" + good + "\n```"), good)
+        for invalid in (
+            "<script/>",
+            '<use href="https://example.org"/>',
+            '<path onclick="x"/>',
+            "<foreignObject/>",
+            "<image/>",
+            '<path fill="url(//example.org)"/>',
+            "<style/>",
+            "<rect>",
+        ):
+            with self.assertRaises(ValueError):
+                coding.svg_document(tag + invalid + "</svg>")
+
+
 class EnvelopeTest(unittest.TestCase):
     def test_arguments(self):
         args = {"text": "  001\n beta\n", "n": 7, "items": ["a", 2]}
@@ -117,6 +165,36 @@ class ReasoningAndResponses(unittest.TestCase):
             )
         )
         self.assertNotIn("plan", chat.prompt(body, TOOLS))
+
+    def test_cli_text_prefix(self):
+        body = {
+            "enable_thinking": True,
+            "messages": [{"role": "user", "content": "Start"}],
+        }
+        history = server.HarnessHistory()
+        prompt = chat.prompt(body, {})
+        history.remember(prompt, prompt, "one", "\n\nready")
+        body["messages"] += [
+            {"role": "assistant", "content": "\n\nready"},
+            {"role": "user", "content": "what next?"},
+        ]
+        visible = chat.prompt(body, {})
+        self.assertTrue(
+            history.extend(visible).startswith(prompt + "one\x01F\n\nready" + chat.END)
+        )
+        for edited in (
+            visible.replace("Start", "New"),
+            visible.replace("ready", "ready!"),
+        ):
+            self.assertEqual(history.extend(edited), edited)
+        history.remember(visible, history.extend(visible), "two", "done")
+        body["messages"] += [
+            {"role": "assistant", "content": "done"},
+            {"role": "user", "content": "next"},
+        ]
+        expanded = history.extend(chat.prompt(body, {}))
+        self.assertIn("one\x01F", expanded)
+        self.assertIn("two\x01F", expanded)
 
     def test_response_call_keeps_exact_prefix_after_whitespace(self):
         spec = {"type": "function", **TOOLS["probe"]}

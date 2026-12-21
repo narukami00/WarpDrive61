@@ -23,12 +23,33 @@ KEY = os.getenv("WARP_API_KEY", "")
 LIMIT = 4 << 20
 
 
+class HarnessHistory:
+    """Reconstruct one exact continuation when a CLI omits thinking on a text turn."""
+
+    def __init__(self):
+        self.visible = self.native = ""
+
+    def extend(self, prompt):
+        if self.visible and prompt.startswith(self.visible):
+            return self.native + prompt[len(self.visible) :]
+        return prompt
+
+    def remember(self, visible, native, thought, answer):
+        # Prefix includes all tool definitions and messages. A final message
+        # boundary prevents a partial or edited answer from matching.
+        self.visible = (
+            visible.removesuffix(chat.THINK) + chat.ASSISTANT + answer + chat.END
+        )
+        self.native = native + thought + "\x01F" + answer + chat.END
+
+
 class Worker:
     def __init__(self, args):
         self.lock = threading.Lock()
         self.status = "loading"
         self.ctx = args.ctx
         self.prior = {}
+        self.history = HarnessHistory()
         self.last = {}
         self.seq = 0
         self.lines = queue.Queue()
@@ -55,7 +76,10 @@ class Worker:
         self.proc.stdin.flush()
 
     def count(self, body):
-        data = chat.prompt(body, chat.tools_for(body), self.prior).encode()
+        prompt = chat.prompt(body, chat.tools_for(body), self.prior)
+        return self.count_bytes(prompt.encode())
+
+    def count_bytes(self, data):
         self.seq += 1
         self.send(f"{self.seq} 0 {len(data)} 0\n".encode() + data)
         event, *args = self.lines.get()
@@ -64,7 +88,10 @@ class Worker:
         return int(args[0])
 
     def run(self, body, tools, emit, tick):
-        data = chat.prompt(body, tools, self.prior).encode()
+        visible = chat.prompt(body, tools, self.prior)
+        harness = body.get("_harness") and chat.thinking(body)
+        native = self.history.extend(visible) if harness else visible
+        data = native.encode()
         n = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
         if n < 1 or n > 131072:
             raise ValueError("Invalid token limit")
@@ -83,6 +110,13 @@ class Worker:
             raise ValueError("Use auto or a positive reasoning budget")
         if thinking and n < 4:
             raise ValueError("Reasoning needs at least four reply tokens")
+        # Only retain hidden turns when the entire requested reply fits.
+        # The worker can count the new suffix without advancing model state.
+        if native != visible and self.count_bytes(data) + n > self.ctx:
+            native = visible
+            data = native.encode()
+        if native == visible:
+            self.history = HarnessHistory()
         self.seq += 1
         self.status = "generating"
         self.send(f"{self.seq} {n} {len(data)} {budget}\n".encode() + data)
@@ -207,6 +241,8 @@ class Worker:
                 "total_tokens": total + steps,
                 "prompt_tokens_details": {"cached_tokens": cached},
             }
+            if harness and reason == "stop" and not stopped and raw and thought_tokens:
+                self.history.remember(visible, native, thought, raw)
             self.last["calls"] = [c["function"]["name"] for c in calls]
             print(chat.compact(self.last), flush=True)
             return reason, usage

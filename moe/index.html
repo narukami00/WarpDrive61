@@ -197,17 +197,31 @@ body.canvas #toggle{display:none}
 #stage:has(iframe){overflow:hidden}
 #memoryStatus{line-height:1.55}
 @media(max-width:680px){#runInfo{flex-wrap:wrap;margin:0 10px;padding:10px}#runInfo span{font-size:11px;width:100%}#notice{font-size:12px;width:max-content}#meter{padding:3px;gap:1px}#model{font-size:13px}#state{font-size:11px}#quota{max-width:48px;white-space:normal}#liveThought summary span{font-size:11px}#meter:disabled{opacity:.9}}
+#archive{border-top:1px solid var(--line);padding:12px 0;margin-top:14px}
+#archive button{background:var(--line);padding:7px 11px;margin:0 7px 3px 0;font-size:13px}
+#archive p{font-size:12px;color:var(--muted);line-height:1.4;margin:5px 0 10px}
+#status{padding:7px 3px}
+#activity{width:min(510px,95vw);max-height:88vh;overflow:auto}
+#activityRows{margin:14px 0 18px}
+#activityRows div,#requests div{display:flex;gap:10px;justify-content:space-between;align-items:baseline;padding:8px 0;border-bottom:1px solid var(--line);font-size:13px;color:#b4c0cc}
+#activityRows b,#requests b{font:13px var(--mono);color:var(--accent);text-align:right}
+#requests div{font-size:12px}
+#requests b{font-size:12px}
+#machine{color:var(--accent)}
+@media(max-width:500px){#activity{padding:16px}#requests div{flex-wrap:wrap}}
+#dialog footer{position:sticky;bottom:-24px;background:var(--panel);border-top:1px solid var(--line);padding:12px 0;margin-top:4px}
+@media(max-width:520px){#dialog{padding:16px}#dialog footer{bottom:-16px;gap:5px}#dialog footer button{padding:8px;font-size:13px}}
 </style></head>
 <body>
 <aside>
 <div class="brand"><i data-i="logo"></i><span>WarpDrive<span>61</span></span></div>
 <button id="newChat"><i data-i="plus"></i>New chat<kbd>Ctrl U</kbd></button>
-<div class="search"><i data-i="search"></i><input id="search" placeholder="Search chats" aria-label="Search chats"></div>
+<div class="search"><i data-i="search"></i><input id="search" placeholder="Search titles and messages" aria-label="Search chats"></div>
 <div class="upper">Recent chats</div><div id="history"></div>
 <footer><button id="memoryBtn"><i data-i="compress"></i>Compact context</button><button id="export"><i data-i="save"></i>Export conversation</button><button id="settings"><i data-i="settings"></i>Settings</button></footer>
 </aside>
 <main>
-<header><button id="toggle" title="Toggle sidebar"><i data-i="panel"></i></button><span id="model">Cyber-Tiel Coder</span><button id="recap" hidden>Summary active</button><span class="tag">35B · A3B</span><div id="status"><span class="dot"></span><span id="state">Connecting</span></div><button id="prefs" title="Chat settings"><i data-i="sliders"></i></button></header>
+<header><button id="toggle" title="Toggle sidebar"><i data-i="panel"></i></button><span id="model">Cyber-Tiel Coder</span><button id="recap" hidden>Summary active</button><span class="tag">35B · A3B</span><button id="status" title="Inspect local worker activity"><span class="dot"></span><span id="state">Connecting</span></button><button id="prefs" title="Chat settings"><i data-i="sliders"></i></button></header>
 <div hidden id="runInfo"><b>Local worker</b><progress></progress><span></span></div><section id="hero"><canvas id="wave"></canvas><h1>What are we building?</h1><p>Local inference on your Quadro P4000</p></section>
 <div id="feed"><div id="messages" class="wrap"></div></div>
 <div id="dock"><button id="jump" title="Jump to latest" hidden>↓ Latest</button><div class="wrap">
@@ -231,9 +245,15 @@ body.canvas #toggle{display:none}
 <p id="budgetHint"></p>
 <div id="optionsLine"><input type="checkbox" id="autoCompact"><label for="autoCompact">Auto-compact long chats near 80%</label></div>
 <label for="key">API key (optional, this tab only)</label><input type="password" id="key" autocomplete="off">
-<p class="small">Chats and attached text stay in this browser. File edits and terminal access require a separate coding harness.</p>
+<div id="archive"><b>Conversation backup</b><p>JSON includes the system prompt, attached text, reasoning and summary. Keep it private. The API key is excluded.</p><button type="button" id="backup">Save JSON</button><button type="button" id="restoreBackup">Import as new chat</button><input hidden type="file" id="archiveFile" accept=".json"></div>
 <footer><button type="button" id="off" style="margin-right:auto;color:#f49f9f">Stop server</button><button type="button" id="dismiss">Cancel</button><button class="primary">Save settings</button></footer></form></dialog>
 <dialog id="memory"><h2>Conversation context</h2><p id="memoryStatus"></p><label id="memoryLabel" for="memoryText">Working summary · Edit to correct details</label><textarea id="memoryText" rows="8" hidden></textarea><button id="saveMemory" hidden>Save summary</button><footer><button id="restoreHistory">Restore full history</button><button id="closeMemory">Close</button><button class="primary" id="compact">Compact now</button></footer></dialog>
+<dialog id="activity"><h2>Worker activity</h2>
+<div class="small" id="machine"></div>
+<div id="activityRows"></div>
+<p class="small">Recent requests observed by this tab, including Pi and other local clients. Short requests can fall between updates. No prompt text is shown.</p>
+<div id="requests"></div>
+<footer><button id="closeActivity" class="primary">Close</button></footer></dialog>
 <div hidden id="notice"></div>
 <script>
 const $=id=>document.getElementById(id)
@@ -445,10 +465,36 @@ $('view').onclick=()=>display(true)
 $('editSrc').onclick=()=>display(false)
 $('copySrc').onclick=async()=>{await navigator.clipboard.writeText($('source').value);toast('Copied')}
 $('saveSrc').onclick=()=>download($('filename').value,$('source').value)
-let chats=JSON.parse(localStorage.warpChats||'[]'), current, busy=false, aborter, attachments=[], status='loading', ctx=32768, timer
+function readHistory(){
+ try{
+  const records=JSON.parse(localStorage.warpChats||'[]')
+  if(Array.isArray(records))return records.filter(c=>typeof c?.title==='string'&&Array.isArray(c.messages))
+ }catch{}
+ return []
+}
+let chats=readHistory(), current, busy=false, aborter, attachments=[], status='loading', ctx=32768, timer
 const mobile=()=>innerWidth<=760
 document.body.classList.toggle('hide',mobile())
 function toast(t){$('notice').textContent=t;$('notice').hidden=false;clearTimeout(timer);timer=setTimeout(()=>$('notice').hidden=true,2600)}
+function checkpoint(){
+ if(!busy||!live||!current.messages.length)return
+ const last=current.messages.at(-1)
+ if(last.role!=='assistant')return
+ const entry={...current,messages:[...current.messages.slice(0,-1),{...last,truncated:!!last.content,stats:'Interrupted · Last autosave'}]}
+ try{sessionStorage.warpCheckpoint=JSON.stringify(entry)}catch{}
+}
+function recover(){
+ try{
+  const saved=JSON.parse(sessionStorage.warpCheckpoint||'null')
+  if(!saved?.messages?.length)return
+  saved.id=crypto.randomUUID()
+  saved.title='Recovered · '+saved.title
+  openChat(saved);persist()
+  sessionStorage.removeItem('warpCheckpoint')
+  toast('Recovered an interrupted answer in a new chat')
+ }catch{}
+}
+window.addEventListener('pagehide',checkpoint)
 function persist(){
  if(current.messages.length)chats=[current,...chats.filter(c=>c.id!==current.id)]
  try{localStorage.warpChats=JSON.stringify(chats)}catch{toast('Browser storage full. Export this chat.')}
@@ -456,7 +502,8 @@ function persist(){
 }
 function historyList(){
  const list=$('history');list.replaceChildren()
- for(let c of chats.filter(c=>c.title.toLowerCase().includes($('search').value.toLowerCase()))){
+ const query=$('search').value.trim().toLowerCase()
+ for(let c of chats.filter(c=>c.title.toLowerCase().includes(query)||c.messages.some(m=>m.content?.toLowerCase().includes(query)))){
   const row=document.createElement('div');row.className='historyItem'+(current.id===c.id?' active':'')
   const title=document.createElement('button');title.textContent=c.title;title.title=c.title;title.onclick=()=>openChat(c)
   title.ondblclick=()=>{const name=window.prompt('Rename chat',c.title);if(name?.trim()){c.title=name.trim();persist()}}
@@ -679,7 +726,32 @@ function update(){
  $('send').disabled=busy?false:$('send').disabled
 }
 function headers(){return {'Content-Type':'application/json',Authorization:'Bearer '+(sessionStorage.warpKey||'local')}}
+const recent=[]
+function showActivity(info){
+ const r=info.last||{}
+ const done=r.completion!==undefined
+ const key=[r.prompt,r.completion,r.decode_s,r.prefill_s].join('-')
+ if(done&&recent[0]?.key!==key){
+  recent.unshift({key,stamp:new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'}),...r})
+  recent.length=Math.min(recent.length,6)
+ }
+ $('machine').textContent='Cyber-Tiel · '+fmt(info.context)+' context · '+info.status
+ const row=(k,v)=>'<div><span>'+esc(k)+'</span><b>'+esc(v)+'</b></div>'
+ $('activityRows').innerHTML=r.prompt?[
+  row('Prompt',(done?'':fmt(r.processed)+' / ')+fmt(r.prompt)+' tokens'),
+  row('Reused prefix',fmt(r.cached)+' · '+Math.round(100*r.cached/r.prompt)+'%'),
+  row('Thinking',r.budget?fmt(r.reasoning)+' / '+fmt(r.budget)+(r.reasoning_capped?' · capped':''):'Off'),
+  row('Output incl. thinking',fmt(r.generated)+' / '+fmt(r.available)),
+  row('Context after output',fmt(r.prompt+r.generated)+' · '+Math.round(100*(r.prompt+r.generated)/info.context)+'%'),
+  done?row('Prefill / generation',r.prefill_s.toFixed(2)+'s / '+r.decode_s.toFixed(2)+'s'):'',
+  done?row('Decode speed',fmt(r.tok_s)+' tok/s'):''
+ ].join(''):'Waiting for the first request'
+ $('requests').innerHTML=recent.map(x=>row(x.stamp+' · '+fmt(x.prompt)+' in · '+fmt(x.generated)+' out',fmt(x.tok_s)+' tok/s')).join('')
+}
+$('status').onclick=()=>{$('activity').showModal();health()}
+$('closeActivity').onclick=()=>$('activity').close()
 function workerStatus(info){
+ showActivity(info)
  const el=$('runInfo'),r=info.last
  el.hidden=!!busy||info.status!=='generating'||!r?.prompt
  if(el.hidden)return
@@ -756,6 +828,7 @@ async function submit(retry=false,resume=false){
  }
  live={start:performance.now(),tokens:0,output:0}
  const clock=setInterval(elapsed,500)
+ const autosave=setInterval(checkpoint,5000)
  busy=true;aborter=new AbortController()
  const answer=resume?current.messages.at(-1):{role:'assistant',content:''}
  if(!resume)current.messages.push(answer)
@@ -818,7 +891,8 @@ async function submit(retry=false,resume=false){
  if(usage&&first)answer.stats=(answer.stats||'')+usage.completion_tokens+' tokens · '+(usage.completion_tokens/Math.max(.01,(performance.now()-first)/1000)||0).toFixed(1)+' tok/s · '+usage.prompt_tokens_details.cached_tokens.toLocaleString()+' cached'
  }catch(e){answer.truncated=!!answer.content;answer.stats=e.name==='AbortError'?'Stopped':e.message}
  finally{
- clearInterval(clock);live=null
+ clearInterval(clock);clearInterval(autosave);live=null
+ try{sessionStorage.removeItem('warpCheckpoint')}catch{}
  busy=false;checkDraft();$('note').className='';$('note').textContent='';persist();render();update();health()
  }
 }
@@ -847,7 +921,7 @@ $('search').oninput=historyList
 $('send').onclick=()=>submit()
 $('prompt').oninput=()=>{resize();checkDraft();update()}
 $('prompt').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();if(!busy)submit()}}
-document.onkeydown=e=>{if(e.ctrlKey&&e.key==='u'){e.preventDefault();openChat()}if(e.key==='Escape'){if(manual)aborter.abort();else if(artifact)closeStudio();else if(busy)aborter.abort()}}
+document.onkeydown=e=>{if(e.ctrlKey&&e.key==='u'){e.preventDefault();openChat()}if(e.key==='Escape'){if($('activity').open)return;if(manual)aborter.abort();else if(artifact)closeStudio();else if(busy)aborter.abort()}}
 $('file').onchange=e=>{attach([...e.target.files]);e.target.value=''}
 $('attach').onclick=()=>$('file').click()
 document.ondragover=e=>e.preventDefault()
@@ -871,6 +945,43 @@ $('form').onsubmit=e=>{
  e.preventDefault();current.budget=Number($('budget').value)||null;current.autoCompact=$('autoCompact').checked;current.system=$('sys').value;current.limit=Number($('max').value);localStorage.warpLimit=current.limit;sessionStorage.warpKey=$('key').value
  $('dialog').close();checkDraft();persist();update();health()
 }
+$('backup').onclick=()=>{
+ if(!current.messages.length)return toast('Start a conversation first')
+ download('warp-chat.json',JSON.stringify({format:'warp-chat-v1',chat:current},null,2))
+}
+$('restoreBackup').onclick=()=>$('archiveFile').click()
+function importChat(raw){
+ const {format,chat:c}=JSON.parse(raw)
+ const valid=n=>Number.isInteger(n)&&n>0&&n<=131072
+ if(format!=='warp-chat-v1'||!Array.isArray(c.messages)||!c.messages.length||c.messages.length%2||
+   typeof c.title!=='string'||typeof c.system!=='string'||!valid(c.limit))throw Error()
+ const messages=c.messages.map((m,i)=>{
+   if(m.role!==(i%2?'assistant':'user')||typeof m.content!=='string')throw Error()
+   const obj={role:m.role,content:m.content}
+   if(i%2){
+    if(typeof m.reasoning_content==='string')obj.reasoning_content=m.reasoning_content
+    if(typeof m.stats==='string')obj.stats=m.stats
+    if(m.truncated===true)obj.truncated=true
+   }
+   return obj
+ })
+ const result={id:crypto.randomUUID(),title:c.title.slice(0,120),system:c.system,thinking:!!c.thinking,
+  budget:valid(c.budget)?c.budget:null,autoCompact:c.autoCompact!==false,limit:c.limit,messages}
+ const m=c.memory
+ if(m&&Number.isInteger(m.until)&&m.until>0&&m.until<=messages.length-2&&m.until%2===0&&typeof m.text==='string')
+  result.memory={until:m.until,text:m.text}
+ return result
+}
+$('archiveFile').onchange=async e=>{
+ const file=e.target.files[0];e.target.value=''
+ if(!file||busy)return
+ if(file.size>4000000)return toast('Backup exceeds 4 MB')
+ try{
+  const restored=importChat(await file.text())
+  if(busy||!confirm('Import this conversation including its system prompt and summary? Only import backups you trust.'))return
+  $('dialog').close();openChat(restored);persist()
+ }catch{alert('Invalid WarpDrive61 chat backup. Your history is unchanged.')}
+}
 $('export').onclick=()=>{
  if(!current.messages.length)return toast('Start a conversation first')
  const a=document.createElement('a')
@@ -879,5 +990,5 @@ $('export').onclick=()=>{
 matchMedia('(max-width:760px)').onchange=e=>document.body.classList.toggle('hide',e.matches)
 window.onresize=()=>wave()
 document.querySelector('main').addEventListener('click',e=>{if(mobile()&&!e.target.closest('#toggle'))document.body.classList.add('hide')})
-openChat();health();setInterval(health,2000)
+openChat();recover();health();setInterval(health,2000)
 </script></body></html>

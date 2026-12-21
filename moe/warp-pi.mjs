@@ -1,0 +1,126 @@
+// Loaded explicitly by the WarpDrive61 launcher. No npm dependencies.
+import fs from "node:fs";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+
+const readOnly = new Set(["read", "grep", "find", "ls"]);
+const changes = new Set(["write", "edit"]);
+const stop = reason => ({ block: true, reason, terminate: true });
+
+// This limits the built-in file tools. It is not a filesystem sandbox.
+export function projectPath(cwd, input, writing) {
+    const root = fs.realpathSync(cwd);
+    if (typeof input !== "string" || input.startsWith("~") || input.startsWith("@"))
+        throw Error("Use an ordinary path relative to the project.");
+    const file = path.resolve(root, input);
+    const rel = path.relative(root, file);
+    if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel))
+        throw Error("Outside project.");
+    let current = root;
+    for (const part of rel.split(path.sep).filter(Boolean)) {
+        if (/[:]|[. ]$/.test(part) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)
+            || /^(\.git|\.env(?:\..*)?|\.ssh|\.pi|\.codex|\.npmrc|\.aws)$/i.test(part))
+            throw Error("Protected project path.");
+        current = path.join(current, part);
+        const stat = fs.lstatSync(current, {throwIfNoEntry: false});
+        if (stat?.isSymbolicLink() || (writing && stat?.isFile() && stat.nlink > 1))
+            throw Error("Linked path. Choose a regular project file.");
+    }
+    if (writing && !rel) throw Error("Expected a file path.");
+    return {file, rel, root};
+}
+
+export default function warp(pi) {
+    const max = Number(process.env.WARP_PI_STEPS || 32);
+    const plan = process.env.WARP_PI_PLAN === "1";
+    const allowed = JSON.parse(process.env.WARP_PI_ALLOWED || "[]");
+    let count = 0, repeated = 0, last, archive, corrected;
+    const saved = new Set();
+    pi.on("before_agent_start", () => {
+        count = repeated = 0;
+        last = archive = undefined;
+        corrected = false;
+        saved.clear();
+    });
+    pi.on("turn_end", (event, ctx) => {
+        const usage = event.message?.usage;
+        if (!usage) return;
+        const cached = usage.cacheRead || 0;
+        const prompt = (usage.input || 0) + cached + (usage.cacheWrite || 0);
+        const summary = `${count}/${max} calls · ${prompt} input · ${cached} cached · ${usage.output} out`;
+        if (ctx.hasUI) ctx.ui.setStatus("warp", summary);
+        else process.stderr.write("[Warp] " + summary + "\n");
+    });
+    // A malformed call may arrive as plain assistant text with a normal stop.
+    // Never execute that text. Allow one fresh model decision through Pi.
+    pi.on("turn_end", event => {
+        if (corrected || event.outcome !== "completed" || event.toolResults.length ||
+            event.message.role !== "assistant" || event.message.stopReason !== "stop") return;
+        const text = event.message.content.filter(c => c.type === "text").map(c => c.text).join("");
+        if (!/<function=(read|ls|grep|find|write|edit)>[\s\S]*<\/function>\s*<\/tool_call>\s*$/.test(text)) return;
+        corrected = true;
+        process.stderr.write("[Warp] No tool ran. Requesting one corrected response.\n");
+        return {
+            entries: [...event.entries,
+                {type:"context_edit", targetId:event.messageEntryId, replacement:null},
+                {type:"custom_message",customType:"warp-retry",display:false,
+                 content:"Your previous text was not a valid tool call. No action occurred. Continue the task. To use a tool, begin with <tool_call> then <function=NAME> and the parameter blocks. Close both tags. No introductory text."}],
+            continue:true,
+        };
+    });
+    pi.on("session_compact", (_, ctx) => {
+        if (!ctx.hasUI) process.stderr.write("[Warp] Earlier turns compacted.\n");
+    });
+    pi.on("tool_call", (event, ctx) => {
+        const {toolName: name, input} = event;
+        const writing = changes.has(name);
+        if (!readOnly.has(name) && !(writing && !plan)) return stop("Tool disabled for this profile.");
+        const signature = name + JSON.stringify(input);
+        repeated = signature === last ? repeated + 1 : 1;
+        last = signature;
+        if (++count > max || repeated >= 3) {
+            const reason = count > max ? "Tool budget reached." : "Repeated identical tool call.";
+            process.stderr.write("[Warp] " + reason + "\n");
+            return stop(reason);
+        }
+        try {
+            const {file, rel, root} = projectPath(ctx.cwd, input.path ?? ".", writing);
+            if (writing && allowed.length && !allowed.includes(rel))
+                return stop("File outside the --allow-edit list. No change made.");
+            // Pi sometimes tries to "delete" scratch files by erasing them.
+            // A zero-byte overwrite is almost never intended by this profile.
+            if (name === "write" && !input.content?.trim() && fs.existsSync(file) && fs.statSync(file).size)
+                return stop("Refusing to replace a nonempty file with blank text.");
+            if (input.path !== undefined) input.path = file;
+            if (name === "read") input.limit = Math.min(input.limit ?? 180, 180);
+            if (name === "grep" || name === "find" || name === "ls") input.limit = Math.min(input.limit ?? 60, 60);
+            if (writing && !saved.has(file)) {
+                if (fs.existsSync(file)) {
+                    const stat = fs.statSync(file);
+                    if (!stat.isFile() || stat.size > 8*1024*1024)
+                        return stop("Cannot back up this path. Choose a regular file up to 8 MiB.");
+                    if (!archive) {
+                        archive = path.join(process.env.PI_CODING_AGENT_DIR, "backups", Date.now()+"-"+randomUUID().slice(0,8));
+                        fs.mkdirSync(archive, {recursive:true});
+                        fs.writeFileSync(path.join(archive,"project.txt"),root);
+                        process.stderr.write("[Warp] Before edits: " + archive + "\n");
+                    }
+                    const dest = path.join(archive, "files", rel);
+                    fs.mkdirSync(path.dirname(dest), {recursive:true});
+                    fs.copyFileSync(file, dest, fs.constants.COPYFILE_EXCL);
+                }
+                saved.add(file);
+            }
+            if (ctx.hasUI) ctx.ui.setStatus("warp", (plan ? "Plan" : "Build")+" · "+count+"/"+max+" calls");
+        } catch (error) {
+            return stop(error.message);
+        }
+    });
+    pi.on("tool_result", event => {
+        if (!readOnly.has(event.toolName) || event.isError) return;
+        const text = event.content.filter(p => p.type === "text").map(p => p.text).join("\n");
+        if (text.length > 9000 || event.content.some(p => p.type !== "text")) {
+            return {content:[{type:"text",text:text.slice(0,9000)+"\n[Warp: clipped or non-text result. Narrow the search or use read with offset and limit.]"}]};
+        }
+    });
+}
