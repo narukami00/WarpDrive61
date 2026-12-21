@@ -164,9 +164,16 @@ K heads(const float* pos,const float* qw,const float* kw,const float* qg,const f
  if(B<16)q[h*256+T]=a;
  else{int i=t*1024+h*256+T;cache[i]=hf(a);cache[i+512]=hf(v[h*256+T]);}
 }
-K attention(const float* pos,const float* q,const u16* kv,float* partial){
+D int attn_row(const int* selected,int token,int i,int visible,bool indexed){
+ if(!indexed)return i;
+ int pool=i<2048?selected[token*512+i/4]:visible/4;
+ return pool*4+i%4;
+}
+template<bool Sparse> D void attn_impl(const int* selected,const float* pos,const float* q,const u16* kv,float* partial){
  // Y flattens [token, head]. Decode only supplies the first 16 rows.
- int first=B*64,end=min((int)*pos+Y/16+1-first,64);
+ int visible=(int)*pos+Y/16+1;
+ bool indexed=Sparse && visible/4>512;
+ int first=B*64,end=min((indexed?2048+visible%4:visible)-first,64);
  if(end<=0)return;
  __shared__ float score[64];
  float v[8];
@@ -175,7 +182,7 @@ K attention(const float* pos,const float* q,const u16* kv,float* partial){
  for(int j=T/32;j<64;j+=4){
   float a=-1e30f;
   if(j<end){
-   int k=(first+j)*1024+((Y%16)/8)*256;
+   int k=attn_row(selected,Y/16,first+j,visible,indexed)*1024+((Y%16)/8)*256;
    a=0;
    #pragma unroll
    for(int i=0;i<8;i++)a+=fp(kv[k+i*32+W])*v[i];
@@ -192,14 +199,15 @@ K attention(const float* pos,const float* q,const u16* kv,float* partial){
  float a=0,b=0;
  #pragma unroll 4
  for(int j=0;j<end;j++){
-  int p=(first+j)*1024+512+((Y%16)/8)*256+T;
+  int p=attn_row(selected,Y/16,first+j,visible,indexed)*1024+512+((Y%16)/8)*256+T;
   a+=score[j]*fp(kv[p]);b+=score[j]*fp(kv[p+128]);
  }
  float* out=partial+(Y*gridDim.x+B)*258;
  out[T]=a;out[T+128]=b;if(!T){out[256]=peak;out[257]=z;}
 }
-K merge(const float* pos,const float* partial,const float* qg,float* out,int tiles){
- int n=((int)*pos+B/16)/64+1;
+template<bool Sparse> D void merge_impl(const float* pos,const float* partial,const float* qg,float* out,int tiles){
+ int visible=(int)*pos+B/16+1;
+ int n=((Sparse && visible/4>512?2048+visible%4:visible)+63)/64;
  const float* a=partial+B*tiles*258;
  float peak=-1e30f;
  for(int i=0;i<n;i++)peak=fmaxf(peak,a[i*258+256]);
@@ -209,6 +217,12 @@ K merge(const float* pos,const float* partial,const float* qg,float* out,int til
   z+=s*a[i*258+257];v+=s*a[i*258+T];
  }
  out[B*256+T]=v/z*sig(qg[B*512+256+T]);
+}
+K attention(const float* pos,const float* q,const u16* kv,float* partial){
+ attn_impl<false>(nullptr,pos,q,kv,partial);
+}
+K merge(const float* pos,const float* partial,const float* qg,float* out,int tiles){
+ merge_impl<false>(pos,partial,qg,out,tiles);
 }
 // Routed expert rows stay in their native GGUF layout. Each warp consumes
 // one output row. Adjacent lanes follow the packed 32-value groups.

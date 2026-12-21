@@ -122,7 +122,7 @@ K q4_ple_conv(float* hidden,const float* gated,const float* padded,const u16* we
 // normalized and rotated. One warp per pool. Do not read future KV cells.
 // Launch grid.x=ceil(tile/8). Select up to 512 full blocks across tiles,
 // then include the unfinished causal tail independently.
-K q4_index_score(const float* query,const float* pooled,float* scores,
+D void q4_scores(const float* query,const float* pooled,float* scores,
                  int first_token,int first_pool,int tile){
     int col=B*8+T/32;
     if(col>=tile)return;
@@ -145,6 +145,20 @@ K q4_index_score(const float* query,const float* pooled,float* scores,
     if(!W)scores[Y*tile+col]=score*rsqrtf(128.f);
 }
 
+K q4_index_score(const float* q,const float* k,float* scores,int off,int pool,int tile){
+    q4_scores(q,k,scores,off,pool,tile);
+}
+K qsa_score(const float* pos,const float* q,const float* k,float* scores,int stride){
+    int n=((int)*pos+Y+1)/4;
+    if(n<=512 || B*8+T/32>=n)return;
+    q4_scores(q,k,scores,(int)*pos,0,stride);
+}
+K qsa_attention(const float* pos,const float* q,const u16* kv,float* partial,const int* ids){
+    attn_impl<true>(ids,pos,q,kv,partial);
+}
+K qsa_merge(const float* pos,const float* partial,const float* qg,float* out,int tiles){
+    merge_impl<true>(pos,partial,qg,out,tiles);
+}
 // One warp per BF16 projection row. PLE is only applied at layer 1.
 K q4_bf16(const u16* weights,const float* x,float* y){
     int row=B*4+T/32;
@@ -196,6 +210,51 @@ K q4_pack_head(const u8* src, u8* dst, int blocks, int offset, int count){
     }
     if(W<16)dst[blocks*256+16*r+(W%2)*8+W/2]=p[192+W];
     if(W<2)dst[blocks*272+2*r+W]=p[208+W];
+}
+
+// Transpose Q6_K into two coalesced planes (32 + 16 bits per lane).
+// The sign bit is flipped once at load time, so extracting each signed
+// six-bit field needs no per-token zero point adjustment. No padding.
+K q4_pack_six(const u8* src,u8* dst,int blocks,int offset,int count){
+    int b=B*8+T/32;
+    if(b>=count)return;
+    const u8* p=src+b*210;
+    int r=b+offset;
+    unsigned long long fields=0;
+    #pragma unroll
+    for(int j=0;j<8;j++){
+        int m=j/4,k=j%4;
+        int lo=(p[m*64+(k%2)*32+W]>>(4*(k/2)))&15;
+        int hi=(p[128+m*32+W]>>(2*k))&3;
+        fields|=(unsigned long long)((lo+16*hi)^32)<<(6*j);
+    }
+    ((unsigned*)dst)[r*32+W]=(unsigned)fields;
+    ((u16*)(dst+blocks*128))[r*32+W]=(u16)(fields>>32);
+    if(W<16)dst[blocks*192+16*r+(W%2)*8+W/2]=p[192+W];
+    if(W<2)dst[blocks*208+2*r+W]=p[208+W];
+}
+K q4_six_head(const unsigned* __restrict__ vals,const float* __restrict__ x,
+              float* out,int blocks){
+    int row=B*4+T/32;
+    float v=0;
+    #pragma unroll 1
+    for(int b=0;b<8;b++){
+        int r=row*8+b;
+        unsigned a=vals[r*32+W];
+        unsigned hi=((const u16*)(vals+blocks*32))[r*32+W];
+        unsigned tail=(hi<<2)|(a>>30);
+        int2 sc=((const int2*)(vals+blocks*48))[2*r+W/16];
+        float d=fp(((const u16*)(vals+blocks*52))[r]);
+        #pragma unroll
+        for(int j=0;j<8;j++){
+            unsigned bits=j<5?a:tail;
+            int q=(int)(bits<<(26-6*(j%5)))>>26;
+            int s=(signed char)((j<4?sc.x:sc.y)>>((j%4)*8));
+            v+=x[b*256+j*32+W]*((d*s)*q);
+        }
+    }
+    v=sum(v);
+    if(!W)out[row]=v;
 }
 
 // Same accumulation order as q4_head. Inputs and dot products stay FP32.
@@ -278,5 +337,133 @@ K q4_split(const float* fused,const float* ba,float* qkv,float* gate,
     if(i<32){
         beta[Y*32+i]=ba[Y*64+i];
         alpha[Y*32+i]=ba[Y*64+i+32];
+    }
+}
+
+// Native Qwen4 sparse attention, one contiguous sequence. Keep an
+// unrotated tail across chunks. A completed pool uses its first position.
+D float qsa_norm(float x,const float* gamma,int position){
+    x*=rsqrtf(red(x*x)/128.f+1e-6f)*gamma[T];
+    __shared__ float pair[64];
+    if(T<64)pair[T]=x;
+    __syncthreads();
+    if(T<64){
+        float s,c;__sincosf(position*__powf(1e7f,-(T%32)/32.f),&s,&c);
+        x=x*c+(T<32?-s:s)*pair[T^32];
+    }
+    return x;
+}
+K qsa_query(const float* pos,float* q,const float* gamma){
+    int p=(Y*4+B)*128+T;
+    q[p]=qsa_norm(q[p],gamma,(int)*pos+Y);
+}
+K qsa_pool(const float* pos,const float* raw,const float* tail,const float* gamma,float* pooled){
+    int off=(int)*pos, last=off+Y;
+    if(last%4!=3)return;
+    float v=0;
+    #pragma unroll
+    for(int j=0;j<4;j++){
+        int t=Y-3+j;
+        v+=(t<0?tail[(3+t)*128+T]:raw[t*128+T]);
+    }
+    pooled[(last/4)*128+T]=qsa_norm(v*0.25f,gamma,last-3);
+}
+K qsa_tail(const float* pos,const float* raw,float* tail,int count){
+    int n=((int)*pos+count)%4;
+    float v[3];
+    #pragma unroll
+    for(int j=0;j<3;j++){
+        int t=count-3+j;
+        v[j]=j<3-n?0.f:(t<0?tail[(3+t)*128+T]:raw[t*128+T]);
+    }
+    #pragma unroll
+    for(int j=0;j<3;j++)tail[j*128+T]=v[j];
+}
+
+// Scores are nonnegative floats. Find the exact 512th highest bit
+// pattern by radix selection, then compact in chronological order.
+// Resolve ties by lower pool number. One 512-thread block per query.
+K qsa_choose(const float* pos,const unsigned* scores,int stride,int* selected){
+    int n=((int)*pos+B+1)/4;
+    if(n<=512)return;
+    scores+=B*stride;selected+=B*512;
+    __shared__ int hist[256],rank,above[1024],equal[1024];
+    __shared__ unsigned prefix;
+    if(!T){rank=512;prefix=0;}
+    __syncthreads();
+    unsigned mask=0;
+    #pragma unroll 1
+    for(int shift=24;shift>=0;shift-=8){
+        if(T<256)hist[T]=0;
+        __syncthreads();
+        unsigned key=prefix;
+        for(int i=T;i<n;i+=512){
+            unsigned a=scores[i];
+            if((a&mask)==key)atomicAdd(&hist[(a>>shift)&255],1);
+        }
+        __syncthreads();
+        if(!T){
+            int r=rank;
+            for(int j=255;j>=0;j--){
+                if(r<=hist[j]){prefix|=(unsigned)j<<shift;break;}
+                r-=hist[j];
+            }
+            rank=r;
+        }
+        mask|=255u<<shift;
+        __syncthreads();
+    }
+    unsigned threshold=prefix;
+    int words=(n+31)/32;
+    // Each thread reads one or two stripes of 32. Vectorize the scan
+    // across the block with warp ballots and prefix sums of warp counts.
+    __shared__ int groups[32],ties[32];
+    for(int i=T;i<words;i+=512){
+        unsigned a=0,e=0;
+        for(int j=0;j<32 && i*32+j<n;j++){
+            unsigned x=scores[i*32+j];
+            if(x>threshold)a|=1u<<j;
+            if(x==threshold)e|=1u<<j;
+        }
+        above[i]=a;equal[i]=e;
+    }
+    __syncthreads();
+    int g[2],e[2];
+    #pragma unroll
+    for(int k=0;k<2;k++){
+        int i=T+512*k;
+        int a=i<words?__popc(above[i]):0,b=i<words?__popc(equal[i]):0;
+        int x=a,y=b;
+        #pragma unroll
+        for(int j=1;j<32;j*=2){
+            int u=__shfl_up_sync(FULL,x,j),v=__shfl_up_sync(FULL,y,j);
+            if(W>=j){x+=u;y+=v;}
+        }
+        if(W==31){groups[i/32]=x;ties[i/32]=y;}
+        g[k]=x-a;e[k]=y-b;
+    }
+    __syncthreads();
+    if(T<32){
+        int x=groups[T],y=ties[T];
+        #pragma unroll
+        for(int j=1;j<32;j*=2){
+            int u=__shfl_up_sync(FULL,x,j),v=__shfl_up_sync(FULL,y,j);
+            if(W>=j){x+=u;y+=v;}
+        }
+        groups[T]=x;ties[T]=y;
+    }
+    __syncthreads();
+    #pragma unroll
+    for(int k=0;k<2;k++){
+        int i=T+512*k;
+        if(i<words){
+            int prev=i/32-1;
+            int a=g[k]+(prev>=0?groups[prev]:0);
+            int b=e[k]+(prev>=0?ties[prev]:0);
+            int slot=a+min(b,rank);
+            unsigned hits=above[i],t=equal[i];
+            for(int r=rank-b;r>0 && t;r--){hits|=t&-t;t&=t-1;}
+            while(hits){selected[slot++]=i*32+__ffs(hits)-1;hits&=hits-1;}
+        }
     }
 }

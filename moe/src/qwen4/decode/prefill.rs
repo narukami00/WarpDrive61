@@ -10,7 +10,7 @@ pub(super) struct Workspace {
 }
 impl Workspace {
     pub(super) fn new(g: &Gpu, requested: usize) -> Self {
-        // One MiB per row covers the 32-tile attention scratch plus all
+        // One MiB per row covers the 33-tile attention scratch plus all
         // activations. Reserve another MiB for history and alignment.
         let available = (g.free() >> 20).saturating_sub(97);
         let capacity = requested.min(available);
@@ -34,31 +34,30 @@ impl Workspace {
 }
 
 impl Runner {
-    pub(super) fn prompt(&mut self, ids: &[u32], rows: &[f32], batch: usize) -> (u32, usize) {
+    pub(super) fn prompt(&mut self, ids: &[u32], rows: &[f32], batch: usize) -> usize {
         assert_eq!(rows.len(), ids.len() * 2048);
         let batch = batch.min(self.workspace.capacity);
         let mut bytes = 0;
         if batch == 1 {
-            let mut result = None;
-            for (i, (&id, ple)) in ids.iter().zip(rows.chunks_exact(2048)).enumerate() {
-                result = self.step(id, ple, i + 1 == ids.len());
+            for (&id, ple) in ids.iter().zip(rows.chunks_exact(2048)) {
+                self.step(id, ple, false);
             }
             let bytes = self.weights.experts[..self.plan.shared.len()]
                 .iter()
                 .flatten()
                 .map(|w| w.len / 256 * 8)
                 .sum::<usize>();
-            return (result.unwrap(), bytes * ids.len());
+            return bytes * ids.len();
         }
         for (tokens, ple) in ids.chunks(batch).zip(rows.chunks(batch * 2048)) {
             bytes += self.prefill(tokens, ple);
         }
-        (self.predict(), bytes)
+        bytes
     }
 
     fn prefill(&mut self, tokens: &[u32], ple: &[f32]) -> usize {
         let n = tokens.len();
-        assert!(n > 0 && n <= self.workspace.capacity && self.at + n <= WINDOW);
+        assert!(n > 0 && n <= self.workspace.capacity && self.at + n <= self.ctx);
         let b = n as u32;
         let mut next = self.workspace.base;
         let mut alloc = |width: usize| {
@@ -91,7 +90,7 @@ impl Runner {
         let eg = alloc(4096);
         let eu = alloc(4096);
         let sum = alloc(2048);
-        let partial = alloc(32 * 16 * 258);
+        let partial = alloc(33 * 16 * 258);
         let ple_input = alloc(2048);
         let padded = alloc(8192);
         // Reserve nine additional rows at the end of the padded allocation.
@@ -257,7 +256,7 @@ impl Runner {
                 quant!(temp, 4096);
                 mv!("ssm_out", out, 4096, 2048);
             } else {
-                let cache = self.kv + (i / 4 * WINDOW * 2048) as u64;
+                let cache = self.kv + (i / 4 * self.ctx * 2048) as u64;
                 mv!("attn_q", qkv, 2048, 8192);
                 mv!("attn_k", k, 2048, 512);
                 mv!("attn_v", v, 2048, 512);
@@ -275,27 +274,19 @@ impl Runner {
                     temp,
                     cache
                 );
-                let tiles = (self.at + n).div_ceil(64);
-                launch!(
-                    "attention",
-                    tiles as u32,
-                    b * 16,
-                    128,
+                sparse::attend(
+                    g,
+                    self.sparse.as_ref(),
+                    i / 4,
+                    b,
+                    self.at + n,
                     self.pos,
+                    norm,
                     temp,
                     cache,
-                    partial
-                );
-                launch!(
-                    "merge",
-                    16 * b,
-                    1,
-                    256,
-                    self.pos,
                     partial,
                     qkv,
                     att,
-                    tiles as u64
                 );
                 quant!(att, 4096);
                 mv!("attn_output", out, 4096, 2048);
@@ -394,7 +385,17 @@ impl Runner {
         check("recurrent", self.recurrent, STATE);
         check("ple", self.ple_state, 9 * 8192);
         for i in 0..10 {
-            check("kv", self.kv + (i * WINDOW * 2048) as u64, self.at * 512);
+            check("kv", self.kv + (i * self.ctx * 2048) as u64, self.at * 512);
+        }
+        if let Some(s) = &self.sparse {
+            check("raw tail", s.tail, 10 * 384);
+            for i in 0..10 {
+                check(
+                    "pooled keys",
+                    s.pooled + (i * s.groups * 128 * 4) as u64,
+                    self.at / 4 * 128,
+                );
+            }
         }
         check("streams", self.streams, 8192);
         check("logits", self.logits, 248320);

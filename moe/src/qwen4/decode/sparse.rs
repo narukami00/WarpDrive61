@@ -1,0 +1,312 @@
+use super::*;
+
+// One pooled key cache per attention layer. Only the unfinished group
+// needs raw keys. Projections, scores and selections are shared scratch.
+pub(super) struct Sparse {
+    pub(super) pooled: u64,
+    pub(super) tail: u64,
+    raw: u64,
+    query: u64,
+    scores: u64,
+    selected: u64,
+    pub(super) groups: usize,
+    weights: [[u64; 4]; 10],
+}
+impl Sparse {
+    pub(super) fn bytes(ctx: usize, b: usize) -> usize {
+        if ctx <= 2048 {
+            return 0;
+        }
+        (10 * 384 + 10 * ctx.div_ceil(4) * 128 + b * (1152 + ctx.div_ceil(4))) * 4
+    }
+    pub(super) fn new(
+        g: &Gpu,
+        ctx: usize,
+        b: usize,
+        wt: impl Fn(&str, u32, &[u64]) -> u64,
+    ) -> Self {
+        let groups = ctx.div_ceil(4);
+        let weights = std::array::from_fn(|i| {
+            let get = |name: &str, kind, dims: &[u64]| {
+                wt(
+                    &format!("blk.{}.indexer.{name}.weight", 4 * i + 3),
+                    kind,
+                    dims,
+                )
+            };
+            [
+                get("q_proj", 30, &[2048, 512]),
+                get("k_proj", 30, &[2048, 128]),
+                get("q_norm", 0, &[128]),
+                get("k_norm", 0, &[128]),
+            ]
+        });
+        Self {
+            groups,
+            weights,
+            pooled: g.alloc(10 * groups * 128 * 4),
+            tail: g.alloc(10 * 384 * 4),
+            raw: g.alloc(b * 128 * 4),
+            query: g.alloc(b * 512 * 4),
+            selected: g.alloc(b * 512 * 4),
+            scores: g.alloc(b * groups * 4),
+        }
+    }
+}
+
+// During graph capture end is an upper bound. Kernels use the device
+// position to mask future groups for each query independently.
+pub(super) fn attend(
+    g: &mut Gpu,
+    sparse: Option<&Sparse>,
+    layer: usize,
+    b: u32,
+    end: usize,
+    pos: u64,
+    norm: u64,
+    temp: u64,
+    cache: u64,
+    partial: u64,
+    qkv: u64,
+    att: u64,
+) {
+    let tiles = end.div_ceil(64).min(33) as u32;
+    if let Some(s) = sparse {
+        let [qw, kw, qn, kn] = s.weights[layer];
+        let pooled = s.pooled + (layer * s.groups * 128 * 4) as u64;
+        let tail = s.tail + (layer * 384 * 4) as u64;
+        g.launch("q4_bf16", 32, b, 128, &mut [kw, norm, s.raw]);
+        g.launch("qsa_pool", 1, b, 128, &mut [pos, s.raw, tail, kn, pooled]);
+        g.launch("qsa_tail", 1, 1, 128, &mut [pos, s.raw, tail, b as u64]);
+        if end >= 2052 {
+            let stride = end.div_ceil(4) as u32;
+            g.launch("q4_bf16", 128, b, 128, &mut [qw, norm, s.query]);
+            g.launch("qsa_query", 4, b, 128, &mut [pos, s.query, qn]);
+            g.launch(
+                "qsa_score",
+                stride.div_ceil(8),
+                b,
+                256,
+                &mut [pos, s.query, pooled, s.scores, stride as u64],
+            );
+            g.launch(
+                "qsa_choose",
+                b,
+                1,
+                512,
+                &mut [pos, s.scores, stride as u64, s.selected],
+            );
+            g.launch(
+                "qsa_attention",
+                tiles,
+                b * 16,
+                128,
+                &mut [pos, temp, cache, partial, s.selected],
+            );
+            g.launch(
+                "qsa_merge",
+                16 * b,
+                1,
+                256,
+                &mut [pos, partial, qkv, att, tiles as u64],
+            );
+            return;
+        }
+    }
+    g.launch(
+        "attention",
+        tiles,
+        b * 16,
+        128,
+        &mut [pos, temp, cache, partial],
+    );
+    g.launch(
+        "merge",
+        16 * b,
+        1,
+        256,
+        &mut [pos, partial, qkv, att, tiles as u64],
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::qwen4::reference::selected_tokens;
+
+    fn gpu() -> Gpu {
+        Gpu::from_cubin(include_bytes!("../../../target/qwen4.cubin"))
+    }
+    fn upload(g: &Gpu, x: &[f32]) -> u64 {
+        let p = g.alloc(x.len() * 4);
+        g.floats(p, x);
+        p
+    }
+
+    #[test]
+    #[ignore = "requires Pascal GPU"]
+    fn sparse_pool_boundaries() {
+        let mut g = gpu();
+        // Cross all four possible boundaries. Poison unused slots, so that
+        // stale entries on reset or a branch cannot silently pass the test.
+        let raw: Vec<_> = (0..31 * 128)
+            .map(|i| ((i * 17 % 23) as f32 - 11.) / 8.)
+            .collect();
+        let input = upload(&g, &raw);
+        let gamma = upload(&g, &[1.; 128]);
+        let tail = upload(&g, &[f32::NAN; 384]);
+        let pool = upload(&g, &[f32::NAN; 8 * 128]);
+        let pos = g.alloc(4);
+        let mut at = 0;
+        for count in [1, 2, 1, 5, 1, 1, 2, 4, 14] {
+            g.floats(pos, &[at as f32]);
+            let src = input + at as u64 * 512;
+            g.launch(
+                "qsa_pool",
+                1,
+                count,
+                128,
+                &mut [pos, src, tail, gamma, pool],
+            );
+            g.launch("qsa_tail", 1, 1, 128, &mut [pos, src, tail, count as u64]);
+            at += count as usize;
+            let mut t = [0.; 384];
+            g.read(tail, &mut t);
+            let keep = at % 4 * 128;
+            assert_eq!(t[384 - keep..], raw[at * 128 - keep..at * 128]);
+            assert!(t[..384 - keep].iter().all(|x| *x == 0.));
+            let mut keys = [0.; 1024];
+            g.read(pool, &mut keys);
+            assert!(keys[at / 4 * 128..].iter().all(|x| x.is_nan()));
+            for j in 0..at / 4 {
+                let v: [f32; 128] = std::array::from_fn(|d| {
+                    (0..4).map(|r| raw[(j * 4 + r) * 128 + d]).sum::<f32>() * 0.25
+                });
+                let rms = (v.iter().map(|x| x * x).sum::<f32>() / 128. + 1e-6).sqrt();
+                for d in 0..128 {
+                    let mut expected = v[d];
+                    if d < 64 {
+                        let a = (j * 4) as f32 * 1e7f32.powf(-((d % 32) as f32) / 32.);
+                        expected =
+                            v[d] * a.cos() + v[d ^ 32] * a.sin() * if d < 32 { -1. } else { 1. };
+                    }
+                    assert!((keys[j * 128 + d] - expected / rms).abs() < 2e-5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Pascal GPU"]
+    fn sparse_selection_and_attention() {
+        let mut g = gpu();
+        const MAX: usize = 131072;
+        const B: usize = 8;
+        let pos = g.alloc(4);
+        let queries: Vec<[[f32; 128]; 4]> = (0..B)
+            .map(|i| {
+                std::array::from_fn(|h| {
+                    let mut v = [0.; 128];
+                    if i > 0 {
+                        v[h] = (i * h + 1) as f32;
+                    }
+                    v
+                })
+            })
+            .collect();
+        let pooled: Vec<[f32; 128]> = (0..MAX / 4)
+            .map(|i| {
+                let mut v = [0.; 128];
+                for h in 0..4 {
+                    v[h] = ((i * (h + 7) * 41 + 3) % 1021) as f32 - 500.;
+                }
+                v
+            })
+            .collect();
+        let query = upload(&g, queries.as_flattened().as_flattened());
+        let keys = upload(&g, pooled.as_flattened());
+        let scores = g.alloc(B * MAX);
+        let ids = g.alloc(B * 512 * 4);
+        let q = upload(&g, &vec![0.; 4096 * B]);
+        let qg = upload(&g, &vec![0.; 8192 * B]);
+        let scratch = g.alloc(B * 33 * 16 * 258 * 4);
+        let out = g.alloc(4096 * B * 4);
+        let kv = g.alloc(MAX * 2048);
+        // With zero queries the result is the exact mean of the selected
+        // values times sigmoid(0). Store binary values in FP16 and use
+        // different patterns for both KV heads and the four group members.
+        let mut cache = vec![0.; MAX * 512];
+        for (i, row) in cache.chunks_exact_mut(512).enumerate() {
+            for h in 0..2 {
+                let on = (i * 37 + i / 11 + h * 13) % 23 < 9;
+                if on {
+                    row[256 + h * 128..384 + h * 128].fill(f32::from_bits(0x3c003c00));
+                }
+            }
+        }
+        g.floats(kv, &cache);
+        for end in [2055, 2061, 30000, 50000, 100000, MAX] {
+            let stride = end / 4;
+            g.floats(pos, &[(end - B) as f32]);
+            g.launch(
+                "qsa_score",
+                stride.div_ceil(8) as u32,
+                B as u32,
+                256,
+                &mut [pos, query, keys, scores, stride as u64],
+            );
+            g.launch(
+                "qsa_choose",
+                B as u32,
+                1,
+                512,
+                &mut [pos, scores, stride as u64, ids],
+            );
+            g.launch(
+                "qsa_attention",
+                33,
+                (16 * B) as u32,
+                128,
+                &mut [pos, q, kv, scratch, ids],
+            );
+            g.launch(
+                "qsa_merge",
+                (16 * B) as u32,
+                1,
+                256,
+                &mut [pos, scratch, qg, out, 33],
+            );
+            let mut got = vec![0.; B * 512];
+            g.read(ids, &mut got);
+            let mut values = vec![0.; B * 4096];
+            g.read(out, &mut values);
+            for i in 0..B {
+                let visible = end - B + i + 1;
+                let rows = selected_tokens(&queries[i], &pooled, visible);
+                if visible >= 2052 {
+                    for j in 0..512 {
+                        assert_eq!(
+                            got[i * 512 + j].to_bits() as usize,
+                            rows[j * 4] / 4,
+                            "visible {visible}, rank {j}"
+                        );
+                    }
+                }
+                for h in 0..2 {
+                    let sum = rows
+                        .iter()
+                        .filter(|&&t| cache[t * 512 + 256 + h * 128] != 0.)
+                        .count();
+                    let expected = sum as f32 * 0.5 / rows.len() as f32;
+                    let offset = i * 4096 + h * 2048;
+                    assert!(
+                        values[offset..offset + 2048]
+                            .iter()
+                            .all(|v| (v - expected).abs() < 1e-6),
+                        "visible {visible}, kv {h}"
+                    );
+                }
+            }
+        }
+    }
+}

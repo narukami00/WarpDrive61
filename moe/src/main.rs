@@ -97,7 +97,7 @@ fn main() {
             "--file" => prompt = Some(std::fs::read_to_string(args.next().unwrap()).unwrap()),
             _ => {
                 #[cfg(feature = "qwen4")]
-                println!("warp-qwen4 --model BODY --qwen4 TABLE [--batch 128] [--compare-decode] [-p TEXT | --file PATH] [--qwen4-prompt TEXT] [-n 128] [--threads 8] [--gpu-layers COUNT] [--repeat N] [--lazy]");
+                println!("warp-qwen4 --model BODY --qwen4 TABLE [--worker] [--ctx 8192] [--probe 30000,50000,100000] [--batch 128] [--compare-decode] [-p TEXT | --file PATH] [--qwen4-prompt TEXT] [-n 128] [--threads 8] [--gpu-layers COUNT] [--repeat N] [--lazy]");
                 println!("warp-moe [--model PATH] [--inspect-qwen4 TABLE] [--ctx 8192] [--batch N] [--profile] [--expert-cache | --compare-decode | --compare-experts | --compare-prefetch | --compare-pipeline] [--probe 30000,50000,75000] [--gpu-layers COUNT] [--threads 8] [-n 128] [-p TEXT | --file PATH] [--lazy] [--raw] [--repeat N] [--tokens]");
                 return;
             }
@@ -113,10 +113,6 @@ fn main() {
             assert!(
                 !inspect && table.is_none(),
                 "choose inspection or generation"
-            );
-            assert!(
-                ctx.unwrap_or(2048) == 2048,
-                "Qwen4 currently has a fixed 2048-position window"
             );
         }
     }
@@ -148,16 +144,13 @@ fn main() {
     #[cfg(feature = "qwen4")]
     if let Some(t) = q4 {
         assert!(
-            !worker
-                && !raw
-                && threads.len() == 1
-                && probes.is_empty()
+            !raw && threads.len() == 1
                 && !profile
                 && matches!(
                     mode,
                     engine::DecodeMode::None | engine::DecodeMode::Attention
                 ),
-            "Qwen4 supports independent greedy prompts only"
+            "unsupported Qwen4 option combination"
         );
         if let Some(text) = prompt {
             q4_prompts.insert(0, text);
@@ -165,6 +158,9 @@ fn main() {
         qwen4::decode::run(
             &path,
             &t,
+            ctx,
+            &probes,
+            worker,
             &q4_prompts,
             &batches,
             mode == engine::DecodeMode::Attention,

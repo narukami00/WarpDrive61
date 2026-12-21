@@ -101,6 +101,8 @@ impl ChatTokens {
         for (id, s) in [
             (248045, "<|im_start|>"),
             (248046, "<|im_end|>"),
+            (248058, "<tool_call>"),
+            (248059, "</tool_call>"),
             (248068, "<think>"),
             (248069, "</think>"),
         ] {
@@ -509,7 +511,7 @@ pub fn inspect(body: &Path, table: &Path) -> Result<()> {
         rows.shape, rows.kind, rows.bytes
     );
     println!("PLE layers {:?}", b.fields.get("qwen4exp.ple.layers"));
-    println!("Directory inspection only. Use the Qwen4 build for short-context generation.");
+    println!("Directory inspection only. Use the Qwen4 build for generation.");
     Ok(())
 }
 #[cfg(test)]

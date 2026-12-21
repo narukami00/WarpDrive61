@@ -1,15 +1,15 @@
-//! Single-sequence greedy Qwen4. Up to 2048 tokens all complete pools fit
-//! the indexer budget, so standard causal attention is exact for this window.
-use super::*;
+//! Single-sequence Qwen4 with causal four-token sparse attention.
 mod prefill;
+mod probe;
+mod sparse;
+use super::*;
 use crate::{expert::Pool, gpu::Gpu};
+use sparse::Sparse;
 use std::{io::Write, time::Instant};
 
 // One warp for each of eight state rows per block.
 const DELTA_THREADS: u32 = 8 * 32;
-const WINDOW: usize = 2048;
 const HEAD_BLOCKS: usize = 248320 * 8;
-const HEAD_EXTRA: usize = HEAD_BLOCKS * (274 - 210);
 const STATE: usize = 30 * (4096 * 128 + 3 * 8192);
 struct Graphs {
     fused: bool,
@@ -22,6 +22,8 @@ struct Runner {
     weights: Weights,
     device: BTreeMap<String, u64>,
     workspace: prefill::Workspace,
+    ctx: usize,
+    sparse: Option<Sparse>,
     kv: u64,
     streams: u64,
     logits: u64,
@@ -37,13 +39,14 @@ struct Runner {
 }
 
 fn resident(name: &str, cpu: usize) -> bool {
-    if name == "token_embd.weight" || name.starts_with("blk.40.") || name.contains(".indexer.") {
+    if name == "token_embd.weight" || name.starts_with("blk.40.") {
         return false;
     }
     !name.contains("_exps.") || name.split('.').nth(1).unwrap().parse::<usize>().unwrap() >= cpu
 }
 fn build(
     mut model: Weights,
+    ctx: usize,
     threads: usize,
     layers: Option<usize>,
     warm: bool,
@@ -60,24 +63,28 @@ fn build(
             .map(|(_, v)| (v.bytes as usize).next_multiple_of(256))
             .sum::<usize>()
     };
+    let reserve = ((270 + max_batch) << 20) + ctx * 20480 + Sparse::bytes(ctx, max_batch);
     let cpu = match layers {
         Some(n) => {
             assert!(n <= 32);
             40 - n
         }
         None => (8..=40)
-            .find(|&n| device_bytes(n) + (540 << 20) < free)
+            .find(|&n| device_bytes(n) + reserve < free)
             .expect("insufficient VRAM"),
     };
-    // Choose placement first. Never drop a GPU expert layer for the head.
-    let fast_head = device_bytes(cpu) + HEAD_EXTRA + (540 << 20) < free
-        && std::env::var_os("WARP_Q4_COMPACT_HEAD").is_none();
-    let size = device_bytes(cpu) + if fast_head { HEAD_EXTRA } else { 0 };
+    // A lane-major six-bit layout costs exactly the same as raw Q6_K.
+    let fast_head = std::env::var_os("WARP_Q4_COMPACT_HEAD").is_none();
+    let size = device_bytes(cpu);
     eprintln!(
         "Q6_K head layout: {}",
-        if fast_head { "expanded" } else { "compact" }
+        if fast_head {
+            "six-bit lane-major"
+        } else {
+            "compact"
+        }
     );
-    assert!(size + (300 << 20) < free, "reduce --gpu-layers");
+    assert!(size + reserve < free, "reduce --gpu-layers");
     eprintln!(
         "Qwen4: {cpu} CPU and {} GPU expert layers; {} MiB device weights, {} MiB available",
         40 - cpu,
@@ -102,7 +109,7 @@ fn build(
                 let count = (HEAD_BLOCKS - off).min(65536);
                 g.upload(stage, &src[off * 210..(off + count) * 210]);
                 g.launch(
-                    "q4_pack_head",
+                    "q4_pack_six",
                     count.div_ceil(8) as u32,
                     1,
                     256,
@@ -110,7 +117,6 @@ fn build(
                 );
                 g.sync();
             }
-            next += HEAD_EXTRA as u64;
         } else if w.kind == 8 {
             let blocks = src.len() / 34;
             for off in (0..blocks).step_by(524288) {
@@ -159,7 +165,8 @@ fn build(
     }
     let pool = Pool::new(model.body.clone(), threads);
     let recurrent = g.alloc(STATE * 4);
-    let kv = g.alloc(WINDOW * 20480);
+    let kv = g.alloc(ctx * 20480);
+    let sparse = (ctx > 2048).then(|| Sparse::new(&g, ctx, max_batch, wt));
     let ple_state = g.alloc(10 * 8192 * 4);
     let arena = g.alloc(8 << 20);
     let mut next = arena;
@@ -194,7 +201,7 @@ fn build(
     let ex = alloc(16384);
     let logits = alloc(248320);
     let result = alloc(2);
-    let partial = alloc(32 * 16 * 258);
+    let partial = alloc(33 * 16 * 258);
     let ple_input = alloc(2048);
     let ple_key = alloc(8192);
     let ple_val = alloc(2048);
@@ -408,7 +415,7 @@ fn build(
                 }
                 mv!("ssm_out", out, 4096, 2048);
             } else {
-                let cache = kv + (i / 4 * WINDOW * 2048) as u64;
+                let cache = kv + (i / 4 * ctx * 2048) as u64;
                 mv!("attn_q", qkv, 2048, 8192);
                 mv!("attn_k", k, 2048, 512);
                 mv!("attn_v", v, 2048, 512);
@@ -426,8 +433,20 @@ fn build(
                     temp,
                     cache
                 );
-                launch!("attention", 32, 16, 128, pos, temp, cache, partial);
-                launch!("merge", 16, 1, 256, pos, partial, qkv, att, 32);
+                sparse::attend(
+                    &mut g,
+                    sparse.as_ref(),
+                    i / 4,
+                    1,
+                    ctx,
+                    pos,
+                    norm,
+                    temp,
+                    cache,
+                    partial,
+                    qkv,
+                    att,
+                );
                 quant!(att, 4096);
                 mv!("attn_output", out, 4096, 2048);
             }
@@ -523,7 +542,7 @@ fn build(
         let vocab = wt("output.weight", 14, &[2048, 248320]);
         if fast_head {
             launch!(
-                "q4_fast_head",
+                "q4_six_head",
                 248320 / 4,
                 1,
                 128,
@@ -551,6 +570,8 @@ fn build(
     Runner {
         workspace,
         device: ptrs,
+        sparse,
+        ctx,
         kv,
         streams,
         logits,
@@ -571,6 +592,9 @@ fn build(
 impl Runner {
     fn reset(&mut self) {
         self.at = 0;
+        if let Some(s) = &self.sparse {
+            self.g.clear(s.tail, 10 * 384);
+        }
         self.history = History::default();
         self.g.clear(self.recurrent, STATE);
         self.g.clear(self.ple_state, 10 * 8192);
@@ -581,7 +605,7 @@ impl Runner {
         decode_iq4_nl(&self.weights.body.bytes()[offset..offset + 1152], dst);
     }
     fn step(&mut self, id: u32, ple: &[f32], predict: bool) -> Option<u32> {
-        assert!(self.at < WINDOW && id < 248320);
+        assert!(self.at < self.ctx && id < 248320);
         let mut input = [0f32; 2052];
         let mut routed = [0f32; 2064];
         assert_eq!(ple.len(), 2048);
@@ -601,6 +625,42 @@ impl Runner {
         }
         Some(self.predict())
     }
+    fn ingest_prompt(&mut self, ids: &[u32], batch: usize) -> usize {
+        assert!(!ids.is_empty());
+        let mut bytes = 0;
+        for chunk in ids.chunks(2048) {
+            let mut rows = vec![0.; chunk.len() * 2048];
+            self.weights
+                .table
+                .gather(&mut self.history, chunk, &mut rows)
+                .expect("prompt lookup");
+            bytes += self.prompt(chunk, &rows, batch);
+            self.trim_table(chunk.len());
+        }
+        bytes
+    }
+    fn extend(&mut self, ids: &[u32], batch: usize) -> (u32, usize) {
+        let bytes = self.ingest_prompt(ids, batch);
+        (self.predict(), bytes)
+    }
+    fn trim_table(&mut self, n: usize) {
+        // Release random-access SSD pages periodically without unmapping
+        // any of the CPU expert weights on the slower drive.
+        if self.at / 2048 != (self.at - n) / 2048 {
+            let table = &mut self.weights.table.stream;
+            *table = io::Cursor::new(table.get_ref().fresh_view().expect("remap lookup"));
+        }
+    }
+    fn advance(&mut self, id: u32) -> u32 {
+        let mut row = [0.; 2048];
+        self.weights
+            .table
+            .gather(&mut self.history, &[id], &mut row)
+            .expect("token lookup");
+        let next = self.step(id, &row, true).unwrap();
+        self.trim_table(1);
+        next
+    }
     fn predict(&self) -> u32 {
         let mut routed = [0.; 2064];
         self.g.run(self.plan.head, &[0.; 2052], &mut routed);
@@ -611,9 +671,41 @@ impl Runner {
         routed[0] as u32
     }
 }
+impl crate::worker::Backend for Runner {
+    fn ctx(&self) -> usize {
+        self.ctx
+    }
+    fn batch(&self) -> usize {
+        self.workspace.capacity
+    }
+    fn vocab(&self) -> &crate::token::Tokenizer {
+        &self.weights.vocab.0
+    }
+    fn reset_state(&mut self) {
+        self.reset()
+    }
+    fn ingest(&mut self, ids: &[u32], pos: usize, last: bool) -> u32 {
+        assert_eq!(pos, self.at);
+        self.ingest_prompt(ids, self.workspace.capacity);
+        // No vocabulary projection is needed for intermediate HTTP chunks.
+        if last {
+            self.predict()
+        } else {
+            0
+        }
+    }
+    fn next_token(&mut self, id: u32, pos: usize) -> u32 {
+        assert_eq!(pos, self.at);
+        self.advance(id)
+    }
+}
+
 pub fn run(
     body: &Path,
     table: &Path,
+    ctx: usize,
+    probes: &[usize],
+    worker: bool,
     prompts: &[String],
     batches: &[usize],
     compare: bool,
@@ -624,7 +716,18 @@ pub fn run(
     warm: bool,
 ) {
     assert!((1..=8).contains(&threads), "choose 1 to 8 CPU threads");
-    assert!((1..=WINDOW).contains(&n), "output must fit 2048 positions");
+    assert!(
+        (1..=131072).contains(&ctx) && (1..=ctx).contains(&n),
+        "choose --ctx 1..131072 and output within context"
+    );
+    assert!(
+        probes.is_empty()
+            || (prompts.is_empty()
+                && probes.windows(2).all(|p| p[0] < p[1])
+                && probes[0] >= 256
+                && probes.last().unwrap() <= &(ctx - n)),
+        "probes must be increasing and fit with reply in --ctx"
+    );
     assert!(
         !prompts.is_empty() || repeat == 1,
         "--repeat requires a prompt"
@@ -646,6 +749,10 @@ pub fn run(
         !compare || !prompts.is_empty(),
         "--compare-decode requires a prompt"
     );
+    assert!(
+        !worker || (probes.is_empty() && prompts.is_empty()),
+        "--worker cannot be combined with prompts or probes"
+    );
     let start = Instant::now();
     let model = Weights::open(body, table).expect("Qwen4 weights");
     let sequences: Vec<_> = prompts
@@ -653,8 +760,8 @@ pub fn run(
         .map(|prompt| {
             let ids = model.vocab.single_turn(prompt, Effort::Off);
             assert!(
-                n <= WINDOW && ids.len() <= WINDOW + 1 - n,
-                "prompt + generation exceeds short-context Qwen4 path"
+                n <= ctx && ids.len() <= ctx + 1 - n,
+                "prompt + generation exceeds --ctx"
             );
             eprintln!("Qwen4 greedy · {} prompt tokens", ids.len());
             ids
@@ -663,6 +770,7 @@ pub fn run(
     let verify = std::env::var_os("WARP_Q4_VERIFY").is_some() && (batches.len() > 1 || compare);
     let mut runner = build(
         model,
+        ctx,
         threads,
         layers,
         warm,
@@ -676,6 +784,13 @@ pub fn run(
         );
     }
     eprintln!("Loaded in {:.2}s", start.elapsed().as_secs_f64());
+    if worker {
+        return crate::worker::serve(runner);
+    }
+    if !probes.is_empty() {
+        probe::run(&mut runner, probes, batches[0], n);
+        return;
+    }
     if sequences.is_empty() {
         eprintln!("Independent prompts, no retained chat history. Type /quit to exit.");
         loop {
@@ -691,9 +806,9 @@ pub fn run(
                 .weights
                 .vocab
                 .single_turn(line.trim_end(), Effort::Off);
-            if n > WINDOW || ids.len() > WINDOW + 1 - n {
+            if n > ctx || ids.len() > ctx + 1 - n {
                 eprintln!(
-                    "{} prompt tokens plus reply exceed the 2048-position window",
+                    "{} prompt tokens plus reply exceed the {ctx}-position window",
                     ids.len()
                 );
                 continue;
@@ -744,15 +859,7 @@ fn generate(
 ) -> Vec<u32> {
     runner.reset();
     let begin = Instant::now();
-    // The prompt is known. Read distinct lookup rows in file order in one
-    // pass, keeping the causal history for the first generated token.
-    let mut rows = vec![0.; ids.len() * 2048];
-    runner
-        .weights
-        .table
-        .gather(&mut runner.history, ids, &mut rows)
-        .expect("prompt lookup");
-    let (mut id, bytes) = runner.prompt(ids, &rows, batch);
+    let (mut id, bytes) = runner.extend(ids, batch);
     let pp = begin.elapsed().as_secs_f64();
     if let Some(reference) = check {
         runner.verify_prompt(reference);
@@ -784,13 +891,7 @@ fn generate(
         if tokens.len() == n {
             break;
         }
-        let ple = &mut rows[..2048];
-        runner
-            .weights
-            .table
-            .gather(&mut runner.history, &[id], ple)
-            .expect("token lookup");
-        id = runner.step(id, ple, true).unwrap();
+        id = runner.advance(id);
     }
     let tg = gen.elapsed().as_secs_f64();
     writeln!(output, "{}", String::from_utf8_lossy(&pending)).unwrap();
@@ -974,6 +1075,7 @@ fn pascal_head_benchmark() {
     let mut g = Gpu::from_cubin(include_bytes!("../../target/qwen4.cubin"));
     let raw = g.alloc(HEAD_BLOCKS * 210);
     let expanded = g.alloc(HEAD_BLOCKS * 274);
+    let six = g.alloc(HEAD_BLOCKS * 210);
     let input = g.alloc(2048 * 4);
     let output = g.alloc(248320 * 4);
     for off in (0..HEAD_BLOCKS).step_by(65536) {
@@ -988,8 +1090,15 @@ fn pascal_head_benchmark() {
             256,
             &mut [p, expanded, HEAD_BLOCKS as u64, off as u64, n as u64],
         );
+        g.launch(
+            "q4_pack_six",
+            n.div_ceil(8) as u32,
+            1,
+            256,
+            &mut [p, six, HEAD_BLOCKS as u64, off as u64, n as u64],
+        );
     }
-    let mut timings = [Vec::new(), Vec::new()];
+    let mut timings = [Vec::new(), Vec::new(), Vec::new()];
     let mut seed = 7283u32;
     for rep in 0..10 {
         let x: Vec<_> = (0..2048)
@@ -999,19 +1108,28 @@ fn pascal_head_benchmark() {
             })
             .collect();
         g.floats(input, &x);
-        let mut results = [vec![0.; 248320], vec![0.; 248320]];
-        for i in [rep % 2, 1 - rep % 2] {
+        let mut results = [vec![0.; 248320], vec![0.; 248320], vec![0.; 248320]];
+        for i in [rep % 3, (rep + 1) % 3, (rep + 2) % 3] {
             let start = Instant::now();
             for _ in 0..10 {
                 if i == 0 {
                     g.launch("q4_head", 248320 / 4, 1, 128, &mut [raw, input, output]);
                 } else {
                     g.launch(
-                        "q4_fast_head",
+                        if i == 1 {
+                            "q4_fast_head"
+                        } else {
+                            "q4_six_head"
+                        },
                         248320 / 4,
                         1,
                         128,
-                        &mut [expanded, input, output, HEAD_BLOCKS as u64],
+                        &mut [
+                            if i == 1 { expanded } else { six },
+                            input,
+                            output,
+                            HEAD_BLOCKS as u64,
+                        ],
                     );
                 }
             }
@@ -1022,14 +1140,16 @@ fn pascal_head_benchmark() {
             }
             g.read(output, &mut results[i]);
         }
-        for (row, (a, b)) in results[0].iter().zip(&results[1]).enumerate() {
-            assert!(
-                a.is_finite() && a.to_bits() == b.to_bits(),
-                "row {row}: {a} != {b}"
-            );
+        for candidate in &results[1..] {
+            for (row, (a, b)) in results[0].iter().zip(candidate).enumerate() {
+                assert!(
+                    a.is_finite() && a.to_bits() == b.to_bits(),
+                    "row {row}: {a} != {b}"
+                );
+            }
         }
     }
-    for (kind, mut times) in ["compact", "expanded"].into_iter().zip(timings) {
+    for (kind, mut times) in ["compact", "expanded", "six"].into_iter().zip(timings) {
         times.sort_by(f64::total_cmp);
         println!("{kind}: {:.3} ms per projection", times[4]);
     }
