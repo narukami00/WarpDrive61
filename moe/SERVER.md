@@ -7,7 +7,7 @@ Build the current Rust executable with `.\moe\build.bat` after updating the chec
 Double-click `start-pascal-server.bat` at the repository root. It opens [the local chat](http://127.0.0.1:8787/) and keeps the model resident. Wait for the ready indicator. A cold load took roughly 65 seconds here. Reopening the launcher connects to the existing server. Closing the browser leaves it running. Use **Settings → Stop server** or Ctrl+C in its console to unload.
 
 - Enter sends, Shift+Enter inserts a line, Escape stops generation and Ctrl+U starts a conversation. Stopping during prefill can take until the current batch finishes.
-- Attach or drop UTF-8 text or code. File contents go into the prompt. The browser has no autonomous access to the filesystem or terminal.
+- Attach or drop UTF-8 text or code. File contents go into the prompt. Chat has no file tools. Switch to Work for local projects.
 - Set a per-chat system prompt and reply budget in Settings. The default maximum is 4,096 new tokens. Pause briefly while typing to see the token count including attachments and how many reply tokens fit. When an answer stops at the limit, select **Continue** to append from the last character without starting another reasoning pass. It needs free context space.
 - Search by title or message text, double-click a title to rename, edit the last question in a new branch, regenerate, copy code or export Markdown. Chat history including attachments lives in browser local storage. Avoid secrets. A different browser or port has its own history.
 
@@ -25,7 +25,13 @@ Double-click `start-pascal-server.bat` at the repository root. It opens [the loc
 - SVG has checkerboard and dark backgrounds plus PNG export. Markdown handles headings, lists, tables, quotes, emphasis and fenced code. JSON gets formatted. CSV and TSV display as tables.
 - HTML opens with scripts disabled. **Run scripts** starts an isolated frame after confirmation. Only run code you trust. External assets, forms and access to the parent page are restricted. Self-contained HTML works best.
 
-The server defaults to 32,768 positions. For larger projects stop the old instance and run the following from the repo root.
+## Engine controls
+
+Use **Engine** in the header of either mode. The first launch uses 32,768 tokens. Choose a preset or enter a value from 1,024 through 131,072. **Save & reload** replaces just the Rust worker and clears its prefix cache. Browser history, pending reviews and Pi sessions remain. The HTTP server keeps running. **Unload** frees the GPU until you choose **Load model** or start the server again.
+
+- The log shows the running flags, CPU/GPU expert split, memory estimates and warmup progress. GPU layers default to automatic. The P4000 profile exposes 0–10 manual layers, 1–8 CPU threads and prefill batches up to 8,192 tokens. Batch 0 selects the native default. Expert cache needs eight threads and a batch of at least 192. Skipping warmup can slow the first request.
+- Finish active requests before changing the worker. On a failed settings change the controller attempts to reload the previous working configuration. If a saved profile fails at startup, choose **Defaults → Load model**. The last successful reload writes `moe/target/workbench/engine.json`. Defaults, model location and port are local to this installation.
+- The web panel controls this engine's supported Cyber-Tiel model. You can still override context at launch, for example from the repo root.
 
 ```powershell
 .\start-pascal-server.bat --ctx 102400
@@ -33,7 +39,25 @@ The server defaults to 32,768 positions. For larger projects stop the old instan
 
 Also accepts `--model PATH` for the supported GGUF, `--no-browser`, `--expert-cache` and `--port N`. The coding launcher expects port 8787. Higher context limits leave less VRAM for resident experts.
 
-## Work on a project
+## Work with Pi in the browser
+
+The same server launcher provides both modes. Work requires Node, the Windows Pi npm install on PATH and a desktop Python installation with Tk for the native folder picker. The profile was tested with Pi 1.8.0. The server must run in your interactive Windows session.
+
+1. Choose **Work → Open folder** and pick a trusted project in the Windows dialog. **Start empty** creates a durable folder under `moe/target/workbench/playgrounds`. The full path appears under the project name. Hover to see a clipped path. Copy important projects elsewhere before cleaning build outputs.
+2. **Plan** is the default. Ask Pi to inspect the project. Use **Files** to browse text, mention a relative path, or preview supported documents in the existing canvas. Mentioning a file inserts its name. Pi can read the file as needed.
+3. Select **Build** and open **Controls**. Limit edits to exact relative filenames, optionally require literal text in up to eight files, and adjust thinking, reply tokens, tool calls and wall time. Build works in a separate review copy. New sessions start from disk. Pending edits carry over to the next turn in that session.
+4. Inspect activity and the diff. **Apply changes** writes the full reviewed batch after confirmation. It refuses a failed check, a changed draft or a changed source file. A conflict leaves your disk version alone. Copy any draft work you need before discarding it. **Discard** refreshes the review copy and resets that Pi conversation.
+5. The **•••** menu includes session naming, a fresh session, refresh, task export, undo and removal. Undo reverses the last apply if its files still match and there are no pending edits. It removes files created by that apply and resets the conversation. Removing a session deletes its private copies and undo history, leaving the selected project in place.
+
+**Checks and recovery.** The profile reports parser errors to Pi. The server checks changed Python, JSON, TOML (Python 3.11+), MJS and CJS files and any required text. Other files are marked unchecked. A failed check or malformed tool request can trigger one bounded follow-up within the remaining tool and time limits. This does not prove the program works. Pi has no shell and the server does not run project tests or execute edited scripts. Review any generated code before running it.
+
+**Local data and scope.** The server accepts control requests from the loopback page with a per-process token and checks the configured API key. Choose only trusted folders. This is a local desktop tool, not a multi-user sandbox. Supported UTF-8 source and document files are copied up to 512 KiB each, 3,000 files or 64 MiB total. Hidden paths, links, common dependency, build and credential paths are skipped. The filter cannot detect every secret. The allowlist is in [projects.py](projects.py). Deleting and renaming originals are outside this profile.
+
+Active tasks survive a browser refresh. Stop ends the Pi process, and the model can take a moment to finish its current batch. A server restart marks unfinished tasks interrupted and rescans their drafts. Private copies, Pi history, the latest 50 displayed tasks and rollback files are under `moe/target/workbench/sessions`. Browser controls are saved per session in local storage. A fresh server process requires refreshing any old tabs. Keep the server local and avoid sharing chat or task exports.
+
+**Regression tests.** From `moe`, run `python -m unittest test_chat test_workbench` and `node --test test_pi.mjs`. With Playwright, Chrome and Pi installed, run `python test_ui.py` and `python test_work_ui.py`. The Work test uses real Pi with scripted responses, a temporary folder in place of the native picker, and no GPU.
+
+## Work from the terminal
 
 Double-click `start-pascal-code.bat` and select a trusted folder, or pass a folder from PowerShell. The launcher starts the server if needed and waits for readiness. It targets the Windows npm installations of Pi (@earendil-works/pi-coding-agent) and OpenCode (@opencode/cli). Both need Node and their corresponding command shims on PATH. Oh My Pi and Codex use omp.exe and codex.exe on PATH.
 

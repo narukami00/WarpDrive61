@@ -4,7 +4,9 @@ A Rust and CUDA inference engine for the NVIDIA Quadro P4000. The target is a Wi
 
 ## Chat and coding
 
-After building, double-click `start-pascal-server.bat` for [local web chat](http://127.0.0.1:8787/) or `start-pascal-code.bat` to pick a project for Pi. Choose `--opencode`, `--omp` or `--codex` for an alternative harness. Web chat streams local reasoning with a context-aware budget, offers reversible conversation summaries and includes a canvas for previewing and exporting files. Use `--reasoning-budget 384` for shorter planning or `--html --prompt "Make a piano"` with Pi or OMP for a single page. The compact profiles can edit files directly. See [setup, API examples and benchmark results](moe/SERVER.md).
+Double-click `start-pascal-server.bat` for [Chat and Work](http://127.0.0.1:8787/). Choose **Work → Open folder** to use Pi on a review copy of a trusted project. Start with **Plan**, switch to **Build**, then inspect the diff and apply or discard it. **Engine** changes context size, CPU threads, GPU layers and batch size without closing the browser. See the [browser guide](moe/SERVER.md#work-with-pi-in-the-browser) for checks, undo and file limits.
+
+Web chat streams local reasoning with a context-aware budget, offers reversible conversation summaries and includes a canvas for previewing and exporting files. For direct terminal edits, use `start-pascal-code.bat` with Pi or choose `--opencode`, `--omp` or `--codex`. See [setup, API examples and benchmark results](moe/SERVER.md).
 
 For longer Pi projects, use `--session NAME` to resume work, `--plan` for read-only review and `--allow-edit FILE` for each file Pi may change. You can watch prompt reuse and decode speed by clicking the model status in web chat. The [Pi field trials](moe/pilot/README.md) cover an arcade game, an SVG poster, a two-file repair and a decision across 740 records.
 

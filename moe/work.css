@@ -1,0 +1,111 @@
+#modes,.workTools,.inspectBar,#projectBar,.engineTitle,.presets,.machineCard{display:flex;align-items:center;gap:6px}
+#modes{background:#0a0e12;border:1px solid var(--line);border-radius:12px;padding:3px;gap:2px;margin-right:10px}
+#modes button,#engineOpen{font-size:13px;padding:7px 12px;gap:6px;font-weight:550;white-space:nowrap}
+#modes button[aria-pressed=true]{background:#233337;color:var(--accent);box-shadow:0 2px 6px #0002}
+#modes svg,#engineOpen svg{width:16px;height:16px}
+#engineOpen{border:1px solid var(--line);font:12px var(--mono)}
+body:not(.working) #projects,body:not(.working) #workApp,
+.working aside>:not(.brand,#projects),.working #feed,.working #dock,.working #hero,.working #prefs,.working #recap{display:none!important}
+#projects,#workMain,#workSession,#inspector{display:flex;flex-direction:column;flex:1;min-height:0;min-width:0}
+#projects .pick{background:#1c2228;border:1px solid #303944;justify-content:start;color:#f4f7fa;font-weight:550;padding:8px 12px}
+#projects .pick span{font-size:18px;color:var(--accent)}
+#playground{font-size:13px;justify-content:start;margin:4px 0 24px;padding-left:15px}
+#sessionList{overflow:auto;margin-top:12px;flex:1}
+#sessionList button{display:block;text-align:left;width:100%;padding:11px 13px}
+#sessionList button>*{display:block;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+#sessionList b{font-weight:550;color:#e3e9ef}
+#sessionList .chosen{background:#1c272b}
+#sessionList .chosen b,#piVersion{color:var(--accent)}
+#sideNote{padding:16px 9px 7px;border-top:1px solid var(--line)}
+#sideNote small,#sessionList small,#projectBar small,dialog label small,#reviewActions small,#fileCount{display:block;margin-top:5px}
+#workApp small,#projects small,#piOptions small,#engineDialog small{font-size:12px;color:var(--muted);line-height:1.5}
+#workApp{display:flex;flex:1;min-height:0;border-top:1px solid #242a32;position:relative}
+#landing{margin:auto;text-align:center;max-width:520px;padding:24px 22px 10vh}
+#landing .blueprint{width:260px;max-width:90%;height:auto;background:radial-gradient(ellipse,#2a81751f,transparent 70%)}
+#landing h1{font-size:clamp(30px,4vw,42px);letter-spacing:-1.7px;margin:10px 0 9px}
+#landing p{margin:0 auto 24px;color:#adb5c1;max-width:360px;font-size:16px;line-height:1.55}
+#landing button{padding:12px 20px;font-weight:600;border:1px solid #354049}
+#landing .primary,#workSend,#engineForm .primary,#applyChanges{border:0;background:var(--accent);color:#0e2e27}
+#landing small{display:block;margin:18px auto 0;max-width:340px}
+#projectBar{padding:13px 22px;border-bottom:1px solid #222931}
+#projectBar>div{flex:1;min-width:0}
+#projectBar b,#projectRoot,#fileName{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#projectBar small{font:11px var(--mono)}
+#projectBar button,#workKind,#taskSettings,#workTurns button,#reviewNotice button,#inspector button{font-size:13px;padding:8px 11px;border:1px solid #303844}
+#workFeed{flex:1;min-height:0;overflow:auto;padding:14px clamp(16px,4%,44px)}
+#workTurns,#workDock{width:100%;margin:0 auto;max-width:840px}
+#workTurns article{padding:0 0 20px}
+#workTurns .result{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65;font-size:15px;margin:13px 0}
+#workTurns details{margin:13px 0;border-left:2px solid #385851;padding:3px 0 3px 14px}
+#workTurns summary,#engineForm summary{cursor:pointer;color:#a8b6c8;font-size:13px}
+#workTurns pre,#fileText,#engineLog{font:12px/1.65 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;margin:9px 0;color:#b8c6d8}
+#workTurns pre{max-height:180px}
+#workTurns .byline{font-weight:600;color:var(--accent);display:flex;gap:12px;align-items:center}
+#workTurns .byline small{font-weight:400}
+#workTurns .byline.live:before{content:'';width:8px;height:8px;border-radius:50%;background:var(--accent);box-shadow:0 0 12px #66fbd5;animation:pulseDot 1.3s infinite}
+@keyframes pulseDot{50%{opacity:.35}}
+.welcomeWork{margin:clamp(24px,9vh,100px) auto 30px;max-width:500px}
+.welcomeWork h2{letter-spacing:-.8px;font-size:26px}
+.welcomeWork p,#sessionActions p,#piOptions p,#engineDialog p{color:#abb5c1;line-height:1.55;overflow-wrap:anywhere}
+.welcomeWork button{display:flex;text-align:left;width:100%;margin:8px 0;padding:12px!important;justify-content:space-between}
+.welcomeWork button:after{content:'↗';color:var(--accent)}
+#workDock{padding:8px clamp(14px,4%,32px) 13px}
+#workComposer{border-radius:18px;border:1px solid #364049;padding:14px;background:#191e25;box-shadow:0 8px 25px #0002}
+#workComposer:focus-within{border-color:#507b70}
+#workPrompt{resize:vertical;width:100%;min-height:48px;max-height:28vh;line-height:1.55;outline:0;font-size:15px}
+.workTools{margin-top:8px}
+#workKind{background:#222b33;border-radius:9px;color:var(--accent);cursor:pointer}
+#workSend{margin-left:auto;min-width:78px}
+#workSend.stop{background:#ffd2bc;color:#472414}
+#workHint{font-size:12px;color:var(--muted);margin:10px 4px 0;line-height:1.5}
+#reviewNotice{margin-bottom:8px}
+#reviewNotice button{width:100%;background:#19332f;color:var(--accent);border-color:#275046}
+#inspector{flex:0 0 clamp(325px,36%,660px);border-left:1px solid var(--line);background:#12171d;padding:14px;overflow:auto}
+#inspector .inspectBar{flex-wrap:wrap}
+#inspector button{border-color:transparent;padding:7px 9px}
+#inspector button.selected{color:var(--accent);background:#233333}
+#closeInspector{margin-left:auto}
+#fileQuery{margin-top:14px;background:#0d1116;border:1px solid var(--line);border-radius:9px;padding:10px;width:100%}
+#fileItems{overflow:auto;min-height:65px;flex:1;margin:9px 0}
+#fileItems:has(+ #filePreview:not([hidden])){flex:0 1 145px}
+#fileItems button{display:block;text-align:left;width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:12px var(--mono)}
+#fileName{flex:1;min-width:80px;font:12px var(--mono)}
+#filePreview{flex:2;min-height:150px;display:flex;flex-direction:column;border-top:1px solid var(--line);padding-top:9px}
+#fileText{flex:1;background:#0b1015;padding:11px;border-radius:9px;tab-size:4}
+#fileText span{display:block}
+#fileText .plus{color:#93ead0;background:#16473866}
+#fileText .minus{color:#ffb09e;background:#662c2a55}
+#reviewActions{border-top:1px solid var(--line);padding:11px 0}
+#reviewActions div{display:flex;gap:6px;justify-content:end;margin-top:12px}
+#sessionActions>button{display:flex;width:100%;justify-content:start;padding:12px}
+#forgetProject,#engineError,.workError{color:#ffb696;overflow-wrap:anywhere}
+#engineDialog,#piOptions{width:min(520px,94vw);max-height:93dvh;overflow:auto}
+.engineTitle{justify-content:space-between}
+.engineTitle h2{margin:0}
+.machineCard{margin:12px 0 15px;background:#10171c;padding:14px;border:1px solid var(--line);border-radius:11px;justify-content:space-between;flex-wrap:wrap;overflow-wrap:anywhere}
+#engineStatus{color:var(--accent);font:12px var(--mono)}
+#engineForm .presets input{min-width:90px}
+.presets button{border:1px solid #35404d;font:13px var(--mono)}
+.presets button.selected{background:#1b3430;color:var(--accent)}
+.fields{display:grid;grid-template-columns:1fr 1fr;gap:0 14px;margin:8px 0}
+.fields>*{min-width:0}
+.fields input,.fields select{margin-top:6px}
+label.switch{display:flex;align-items:center;gap:9px}
+.switch input{width:16px;height:16px;margin:0;accent-color:var(--accent)}
+#engineForm p,#piOptions p{font-size:13px}
+#engineLog{max-height:160px;background:#0e1115;padding:10px;border-radius:8px}
+#engineDefaults{margin-right:auto}
+@media(max-width:1120px){main>header .tag,#workCost,body.canvas #engineOpen{display:none}#inspector{position:absolute;inset:0 0 0 auto;z-index:2;width:min(520px,100%);box-shadow:-30px 0 80px #0006}}
+@media(max-width:970px){main>header #model{display:none}}
+@media(max-width:760px){#modes{margin:0}#modes button,#engineOpen{padding:7px}#modes svg,#engineOpen span{display:none}#projectBar{padding:10px}#workDock{padding-bottom:12px}#workTools{gap:5px}#engineDialog,#piOptions{padding:16px}#workMain{overflow:auto}}
+@media(max-width:500px){#status{font-size:0;gap:0;width:13px}#modes button{font-size:12px}main>header{padding:8px!important;gap:4px!important}#recap{font-size:10px}#landing{padding:18px}#workComposer{padding:10px}.presets{gap:3px}.presets button{padding:9px 7px}.fields{gap:0 9px}#engineForm footer{flex-wrap:wrap}#landing button{padding:10px 14px}}
+@media(prefers-reduced-motion:reduce){#workTurns .byline.live:before{animation:none}}
+#workTurns code{font:13px var(--mono);padding:1px 5px;color:#a7e9dc;background:#223035;border-radius:4px}
+.ruleHead,#piRules>div{display:flex;align-items:center;gap:6px;margin:10px 0}
+.ruleHead{justify-content:space-between}
+.ruleHead button{color:var(--accent);font-size:13px}
+#piRules input{min-width:0}
+#checks{white-space:pre-wrap;overflow-wrap:anywhere;max-height:120px;overflow:auto}
+#engineForm label[for=engineCtx] small{display:inline}
+#workApp .result{tab-size:4}
+@media(max-width:760px){body.working.canvas #workApp{display:none}body.working.canvas main{display:none}body.working.canvas #studio{width:100vw}}

@@ -57,6 +57,7 @@ export function projectPath(cwd, input, writing) {
 export default function warp(pi) {
     const max = Number(process.env.WARP_PI_STEPS || 32);
     const plan = process.env.WARP_PI_PLAN === "1";
+    const browser = process.env.WARP_PI_BROWSER === "1";
     const allowed = JSON.parse(process.env.WARP_PI_ALLOWED || "[]");
     let count = 0, repeated = 0, last, archive, corrected;
     const saved = new Set();
@@ -109,6 +110,17 @@ export default function warp(pi) {
         }
         try {
             const {file, rel, root} = projectPath(ctx.cwd, input.path ?? ".", writing);
+            if (browser) {
+                if (rel.split(path.sep).some(part => part.startsWith(".") ||
+                    /^(?:node_modules|target|__pycache__|build|dist|venv|vendor)$/i.test(part)))
+                    return stop("Hidden and build directories are excluded.");
+                if ((name === "grep" || name === "find") &&
+                    [input.glob, name === "find" && input.pattern].some(v =>
+                        typeof v === "string" && (path.isAbsolute(v) || v.includes(":") || v.split(/[\\/]/).includes(".."))))
+                    return stop("Use a search pattern inside this project.");
+                if (name === "write" && Buffer.byteLength(input.content ?? "", "utf8") > 512*1024)
+                    return stop("Preview files cannot exceed 512 KiB.");
+            }
             if (writing && allowed.length && !allowed.includes(rel))
                 return stop("File outside the --allow-edit list. No change made.");
             // Pi sometimes tries to "delete" scratch files by erasing them.

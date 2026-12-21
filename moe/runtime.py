@@ -1,0 +1,179 @@
+"""Local model lifecycle. The HTTP listener stays up during model changes."""
+
+import json
+import threading
+import time
+from collections import deque
+from pathlib import Path
+from types import SimpleNamespace
+
+DEFAULT = {
+    "ctx": 32768,
+    "threads": 8,
+    "batch": 0,
+    "gpu": -1,
+    "expert_cache": False,
+    "lazy": False,
+}
+STORE = Path(__file__).resolve().parent / "target/workbench/engine.json"
+
+
+def validate(settings):
+    if not isinstance(settings, dict) or settings.keys() != DEFAULT.keys():
+        raise ValueError("Expected all six engine settings")
+    for k, low, high in (
+        ("ctx", 1024, 131072),
+        ("threads", 1, 8),
+        ("batch", 0, 8192),
+        ("gpu", -1, 10),
+    ):
+        if type(settings[k]) is not int or not low <= settings[k] <= high:
+            raise ValueError(f"{k} must be {low} to {high}")
+    if any(type(settings[k]) is not bool for k in ("expert_cache", "lazy")):
+        raise ValueError("Invalid switch")
+    batch = settings["batch"] or (5120 if settings["ctx"] > 8192 else 128)
+    if settings["expert_cache"] and (settings["threads"] != 8 or batch < 192):
+        raise ValueError(
+            "Expert cache needs eight threads and a batch of at least 192. Choose 512 or higher for small contexts."
+        )
+    return dict(settings)
+
+
+def initial(args):
+    try:
+        values = validate(json.loads(STORE.read_text(encoding="utf8")))
+    except (OSError, ValueError):
+        values = DEFAULT.copy()
+    if args.ctx is not None:
+        values["ctx"] = args.ctx
+    if args.expert_cache:
+        values.update(expert_cache=True, threads=8)
+    if (
+        values["expert_cache"]
+        and (values["batch"] or (128 if values["ctx"] <= 8192 else 5120)) < 192
+    ):
+        values["batch"] = 512
+    return validate(values)
+
+
+def flags(args):
+    result = ["--ctx", str(args.ctx), "--threads", str(args.threads)]
+    if args.batch:
+        result.extend(["--batch", str(args.batch)])
+    if args.gpu >= 0:
+        result.extend(["--gpu-layers", str(args.gpu)])
+    if args.lazy:
+        result.append("--lazy")
+    if args.expert_cache:
+        result.append("--expert-cache")
+    if args.model:
+        result.extend(["--model", args.model])
+    return result
+
+
+class Runtime:
+    def __init__(self, server, args, factory):
+        self.server = server
+        self.factory = factory
+        self.model = args.model
+        self.current = initial(args)
+        self.transition = False
+        self.error = ""
+        self.closed = False
+        self.mutex = threading.Lock()
+        self.log = deque(maxlen=36)
+        self.launch(self.current)
+
+    def launch(self, settings):
+        with self.mutex:
+            if self.closed:
+                return
+            self.current = settings
+            self.server.worker = self.factory(
+                SimpleNamespace(**settings, model=self.model, log=self.log)
+            )
+
+    def describe(self):
+        worker = self.server.worker
+        return {
+            "config": self.current,
+            "defaults": DEFAULT,
+            "changing": self.transition,
+            "error": self.error,
+            "log": list(self.log.copy()),
+            "model": Path(self.model).name
+            if self.model
+            else "Cyber-Tiel Coder · UD-Q4_K_XL",
+            "status": worker.status,
+            "pid": worker.proc.pid if worker.proc.poll() is None else None,
+        }
+
+    def change(self, settings):
+        if settings is not None:
+            settings = validate(settings)
+        old = self.server.worker
+        if self.transition or old.status == "loading" or not old.lock.acquire(False):
+            raise ValueError("Worker busy. Wait for the active request or model load.")
+        try:
+            if old.status == "generating":
+                raise ValueError("Stop generation first")
+            fallback = self.current if old.status == "ready" else None
+            self.transition = True
+            self.error = ""
+            old.status = "offline"
+            threading.Thread(
+                target=self.replace, args=(old, settings, fallback), daemon=True
+            ).start()
+        finally:
+            old.lock.release()
+
+    def replace(self, old, settings, fallback):
+        try:
+            old.stop()
+            if settings is None:
+                self.log.append(
+                    "Worker unloaded. Browser controls are still available."
+                )
+                return
+            for candidate in [settings, fallback]:
+                if not candidate or self.closed:
+                    break
+                self.log.append(f"Starting worker · {candidate['ctx']:,} tokens")
+                try:
+                    self.launch(candidate)
+                    worker = self.server.worker
+                    deadline = time.monotonic() + 300
+                    while (
+                        worker.status == "loading"
+                        and time.monotonic() < deadline
+                        and not self.closed
+                    ):
+                        time.sleep(0.15)
+                    if self.closed:
+                        return
+                    if worker.status == "ready":
+                        if candidate is settings:
+                            STORE.parent.mkdir(parents=True, exist_ok=True)
+                            tmp = STORE.with_suffix(".tmp")
+                            tmp.write_text(json.dumps(settings), encoding="utf8")
+                            tmp.replace(STORE)
+                        else:
+                            self.error += " Restored previous settings."
+                        return
+                    worker.stop()
+                except OSError as exc:
+                    self.error = str(exc)
+                    if self.server.worker.status == "ready":
+                        return
+                self.error = "Model load failed. Check the worker log and reduce GPU layers, context or batch size."
+                if fallback == settings:
+                    break
+        except (OSError, RuntimeError) as exc:
+            self.error = str(exc)
+        finally:
+            self.transition = False
+
+    def close(self):
+        with self.mutex:
+            self.closed = True
+            self.server.worker.stop()

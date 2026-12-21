@@ -1,0 +1,200 @@
+"""No GPU required. Unit tests for Work mode and worker lifecycle."""
+
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import runtime
+from projects import safe
+from workbench import Workbench, options
+
+
+class ProjectChecks(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        self.root = self.home / "project"
+        self.root.mkdir()
+        self.source = self.root / "main.py"
+        self.source.write_bytes(b"x = 1\r\n")
+        self.w = Workbench(SimpleNamespace(), self.home / "private")
+        self.p = self.w.add(self.root)
+
+    def test_protected_and_linked_files(self):
+        for name in (
+            "../main.py",
+            "notes/../file.py",
+            "C:/outside.py",
+            ".env",
+            "keys.pem",
+            "credentials.json",
+            ".git/cmd.py",
+            "aux.txt",
+            "main.py:alt.txt",
+            "a\\b.py",
+        ):
+            with self.assertRaises(ValueError, msg=name):
+                safe(self.root, name)
+        (self.root / ".env").write_text("sample")
+        (self.root / "node_modules").mkdir()
+        (self.root / "other.txt").hardlink_to(self.source)
+        self.p.refresh()
+        self.assertEqual(self.p.meta["files"], [])
+        self.assertEqual(self.p.meta["skipped"], 4)
+
+    def propose(self):
+        (self.p.draft / "main.py").write_bytes(b"x=2\n")
+        (self.p.draft / "next.json").write_text('{"ok":true}')
+        self.assertFalse(self.p.inspect())
+        self.assertIn("+x=2", self.p.view("main.py")["diff"])
+        self.assertFalse((self.root / "next.json").exists())
+
+    def test_apply_persist_undo(self):
+        self.propose()
+        self.p.apply()
+        self.assertEqual(self.source.read_bytes(), b"x=2\n")
+        reloaded = Workbench(SimpleNamespace(), self.w.home)
+        p = reloaded.projects[self.p.meta["id"]]
+        p.apply(True)
+        self.assertFalse((self.root / "next.json").exists())
+        self.assertEqual(self.source.read_bytes(), b"x = 1\r\n")
+
+    def test_external_change_blocks_batch(self):
+        self.propose()
+        (self.root / "next.json").write_text("new")
+        with self.assertRaisesRegex(ValueError, "changed on disk"):
+            self.p.apply()
+        self.assertEqual(self.source.read_bytes(), b"x = 1\r\n")
+
+    def test_undo_refuses_to_clobber_user(self):
+        self.propose()
+        self.p.apply()
+        self.source.write_bytes(b"newer")
+        with self.assertRaisesRegex(ValueError, "changed on disk"):
+            self.p.apply(True)
+        self.assertEqual(self.source.read_bytes(), b"newer")
+        self.assertTrue((self.root / "next.json").exists())
+
+    def test_draft_integrity(self):
+        self.propose()
+        (self.p.draft / "next.json").write_text("42")
+        with self.assertRaisesRegex(ValueError, "Draft changed"):
+            self.p.apply()
+        self.assertEqual(self.source.read_bytes(), b"x = 1\r\n")
+
+    def test_parser_and_content_gates(self):
+        draft = self.p.draft / "main.py"
+        self.p.meta["requirements"] = [{"path": "main.py", "text": "keep_me"}]
+        draft.write_text("if :")
+        self.assertEqual(len(self.p.inspect()), 2)
+        draft.write_text("pass")
+        self.assertEqual(len(self.p.inspect()), 1)
+        with self.assertRaisesRegex(ValueError, "Verification"):
+            self.p.apply()
+        draft.write_text("keep_me=2")
+        self.assertEqual(self.p.inspect(), [])
+        self.p.apply()
+        self.assertEqual(self.source.read_text(), "keep_me=2")
+
+    def test_invalid_paths_and_options(self):
+        b = {
+            "prompt": "ok",
+            "steps": 6,
+            "tokens": 1000,
+            "minutes": 1,
+            "allowed": ["main.py"],
+        }
+        self.assertEqual(options(self.p, b)["mode"], "plan")
+        for extra in (
+            {"mode": "evil"},
+            {"allowed": ["../file.txt"]},
+            {"steps": 0},
+            {"minutes": 1440},
+            {"budget": "--no"},
+            {"requirements": [{"text": "abc", "path": ".git/test.py"}]},
+        ):
+            with self.assertRaises(ValueError):
+                options(self.p, {**b, **extra})
+
+    def test_stale_revision_and_active_guards(self):
+        b = {"id": self.p.meta["id"], "revision": 0}
+        with self.assertRaisesRegex(ValueError, "another tab"):
+            self.w.request("apply", b)
+        self.w.active = b["id"]
+        for key in ("unload", "reload", "apply", "undo", "discard", "forget", "run"):
+            with self.assertRaisesRegex(ValueError, "active"):
+                self.w.request(key, b)
+
+    def test_interrupted_session(self):
+        self.p.meta["turns"] = [{"state": "running"}]
+        self.p.save()
+        (self.p.draft / "new.txt").write_text("recovery")
+        again = Workbench(SimpleNamespace(), self.w.home)
+        p = again.projects[self.p.meta["id"]]
+        self.assertEqual(p.meta["turns"][-1]["state"], "interrupted")
+        self.assertEqual(p.meta["changes"][0]["path"], "new.txt")
+        self.assertFalse((self.root / "new.txt").exists())
+
+
+class Worker:
+    def __init__(self, args):
+        self.status = "offline" if args.gpu == 10 else "ready"
+        self.lock = threading.Lock()
+
+    def stop(self):
+        self.status = "offline"
+
+
+class LifecycleChecks(unittest.TestCase):
+    def test_validate(self):
+        self.assertEqual(runtime.validate(runtime.DEFAULT), runtime.DEFAULT)
+        for extra in (
+            {"threads": 9},
+            {"gpu": -2},
+            {"ctx": 131073},
+            {"lazy": 1},
+            {"batch": -1},
+            {"expert_cache": True, "threads": 4},
+            {"expert_cache": True, "ctx": 8192},
+        ):
+            with self.assertRaises(ValueError):
+                runtime.validate({**runtime.DEFAULT, **extra})
+
+    def test_persist_and_fallback(self):
+        def wait():
+            for _ in range(100):
+                if not engine.transition:
+                    return
+                time.sleep(0.02)
+            self.fail("lifecycle timeout")
+
+        args = SimpleNamespace(model=None, ctx=None, expert_cache=False)
+        server = SimpleNamespace()
+        with (
+            tempfile.TemporaryDirectory() as home,
+            patch.object(runtime, "STORE", Path(home) / "cfg.json"),
+        ):
+            engine = runtime.Runtime(server, args, Worker)
+            with server.worker.lock, self.assertRaises(ValueError):
+                engine.change(None)
+            engine.change(dict(runtime.DEFAULT, ctx=65536))
+            wait()
+            self.assertEqual(runtime.initial(args)["ctx"], 65536)
+            engine.change(dict(runtime.DEFAULT, gpu=10))
+            wait()
+            self.assertIn("Restored", engine.error)
+            self.assertEqual(engine.current["ctx"], 65536)
+            self.assertEqual(server.worker.status, "ready")
+            self.assertEqual(runtime.initial(args)["gpu"], -1)
+            engine.change(None)
+            wait()
+            self.assertEqual(server.worker.status, "offline")
+
+
+if __name__ == "__main__":
+    unittest.main()

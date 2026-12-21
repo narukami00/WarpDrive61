@@ -6,7 +6,9 @@ import json
 import os
 import queue
 import re
+import secrets
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -16,6 +18,8 @@ from pathlib import Path
 
 import chat
 import responses
+import runtime
+from workbench import Workbench
 
 ROOT = Path(__file__).resolve().parent
 MODEL = "cyber-tiel"
@@ -53,13 +57,28 @@ class Worker:
         self.last = {}
         self.seq = 0
         self.lines = queue.Queue()
-        cmd = [ROOT / "target/release/warp-moe.exe", "--worker", "--ctx", str(args.ctx)]
-        if args.model:
-            cmd.extend(["--model", args.model])
-        if args.expert_cache:
-            cmd.append("--expert-cache")
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        cmd = [ROOT / "target/release/warp-moe.exe", "--worker", *runtime.flags(args)]
+        self.proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        threading.Thread(target=self.diagnostics, args=(args.log,), daemon=True).start()
         threading.Thread(target=self.read, daemon=True).start()
+
+    def diagnostics(self, log):
+        for line in self.proc.stderr:
+            msg = line.decode("utf8", "replace").strip()[:500]
+            log.append(msg)
+            print(msg, file=sys.stderr, flush=True)
+
+    def stop(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self.status = "offline"
 
     def read(self):
         for line in self.proc.stdout:
@@ -256,7 +275,10 @@ class Worker:
 
 class Handler(BaseHTTPRequestHandler):
     def log_request(self, code="-", size="-"):
-        if self.path != "/health":
+        if (
+            self.path not in ("/health", "/control/state", "/control/engine")
+            or code != 200
+        ):
             super().log_request(code, size)
 
     def allowed(self):
@@ -316,9 +338,20 @@ class Handler(BaseHTTPRequestHandler):
             "context_length": worker.ctx,
         }
         if self.path == "/":
-            self.reply(
-                (ROOT / "index.html").read_bytes(), kind="text/html; charset=utf-8"
+            html = (ROOT / "index.html").read_text(encoding="utf8")
+            panel = (ROOT / "work.html").read_text(encoding="utf8")
+            css = (ROOT / "work.css").read_text(encoding="utf8")
+            js = (
+                (ROOT / "work.js")
+                .read_text(encoding="utf8")
+                .replace("__CONTROL__", self.server.control)
             )
+            html = html.replace("</head>", "<style>" + css + "</style></head>", 1)
+            html = html.replace(
+                "</script></body></html>",
+                "</script>" + panel + "<script>" + js + "</script></body></html>",
+            )
+            self.reply(html.encode(), kind="text/html; charset=utf-8")
         elif self.path == "/health":
             self.reply(
                 {
@@ -326,6 +359,8 @@ class Handler(BaseHTTPRequestHandler):
                     "model": MODEL,
                     "context": worker.ctx,
                     "last": worker.last,
+                    "changing": self.server.runtime.transition,
+                    "working": bool(self.server.work.active),
                 }
             )
         elif re.fullmatch(r"(?:/reason/(?:auto|off|[0-9]{1,6}))?/v1/models", self.path):
@@ -340,11 +375,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.allowed():
             return
+        if self.path.startswith("/control/"):
+            return self.control()
         if (
             self.path == "/shutdown"
             and self.headers.get("X-Warp-Control") == "shutdown"
         ):
-            if self.server.worker.status == "generating":
+            if (
+                self.server.worker.status == "generating"
+                or self.server.work.active
+                or self.server.runtime.transition
+            ):
                 return self.error(409, "Stop generation first")
             self.reply({"status": "stopping"})
             self.server.shutdown()
@@ -388,7 +429,11 @@ class Handler(BaseHTTPRequestHandler):
                 )
             if self.path == "/v1/token-count":
                 with worker.lock:
-                    if worker.status != "ready":
+                    if (
+                        self.server.runtime.transition
+                        or worker is not self.server.worker
+                        or worker.status != "ready"
+                    ):
                         return self.error(503, "Model unavailable")
                     return self.reply(
                         {"tokens": worker.count(body), "context": worker.ctx}
@@ -445,7 +490,11 @@ class Handler(BaseHTTPRequestHandler):
             if worker.status in ("loading", "offline"):
                 return self.error(503, "Model " + worker.status)
             with worker.lock:
-                if worker.status != "ready":
+                if (
+                    self.server.runtime.transition
+                    or worker is not self.server.worker
+                    or worker.status != "ready"
+                ):
                     return self.error(503, "Model unavailable")
                 if stream:
                     self.send_response(200)
@@ -510,16 +559,46 @@ class Handler(BaseHTTPRequestHandler):
         except (TimeoutError, ConnectionError):
             pass
 
+    def control(self):
+        if self.headers.get("Origin") != "http://" + self.headers[
+            "Host"
+        ] or not secrets.compare_digest(
+            self.headers.get("X-Warp-Session", "").encode(),
+            self.server.control.encode(),
+        ):
+            return self.error(403, "Reload the local page to open a control session.")
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if (
+                self.headers.get_content_type() != "application/json"
+                or not 0 < size <= 100000
+            ):
+                return self.error(400, "Expected a small JSON object")
+            body = json.loads(self.rfile.read(size))
+            if not isinstance(body, dict):
+                raise TypeError("Expected JSON object")
+            result = self.server.work.request(self.path[9:], body)
+            self.reply(result)
+        except (
+            ValueError,
+            OSError,
+            KeyError,
+            TypeError,
+            RuntimeError,
+            subprocess.SubprocessError,
+        ) as exc:
+            self.error(400, str(exc))
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--ctx", type=int, default=32768)
+    parser.add_argument("--ctx", type=int)
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--model")
     parser.add_argument("--expert-cache", action="store_true")
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
-    if not 1024 <= args.ctx <= 131072:
+    if args.ctx is not None and not 1024 <= args.ctx <= 131072:
         parser.error("Choose --ctx between 1024 and 131072")
     ThreadingHTTPServer.allow_reuse_address = False
     try:
@@ -537,7 +616,9 @@ if __name__ == "__main__":
             webbrowser.open(f"http://127.0.0.1:{args.port}/")
         raise SystemExit(0)
     with httpd as server:
-        server.worker = Worker(args)
+        server.control = secrets.token_hex(32)
+        server.work = Workbench(server)
+        server.runtime = runtime.Runtime(server, args, Worker)
         url = f"http://127.0.0.1:{args.port}/"
         print(url, flush=True)
         if not args.no_browser:
@@ -547,4 +628,5 @@ if __name__ == "__main__":
         except KeyboardInterrupt:
             pass
         finally:
-            server.worker.proc.terminate()
+            server.work.stop()
+            server.runtime.close()

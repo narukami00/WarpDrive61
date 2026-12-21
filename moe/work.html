@@ -1,0 +1,92 @@
+<nav id="modes" aria-label="Workspace">
+<button id="chatMode" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 1-8 8H5l-3 2 2-6a9 9 0 1 1 16-4Z"/></svg>Chat</button>
+<button id="workMode" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 6h6l2-3h4l2 3h4v14H3zM9 11l-2 2 2 2m6-4 2 2-2 2"/></svg>Work</button>
+</nav>
+<button id="engineOpen" title="Engine settings and worker log" aria-label="Engine settings"><svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 9h6v6H9z"/></svg><span>Engine</span></button>
+<div id="projects">
+<button id="pickProject" class="pick"><span>＋</span>Open folder</button>
+<button id="playground">Create empty project</button>
+<div class="upper">Work sessions</div>
+<div id="sessionList"></div>
+<div id="sideNote"><strong id="piVersion">Pi</strong><small>Local files · Review before apply</small></div>
+</div>
+<section id="workApp">
+<div id="workMain">
+<div id="landing">
+<svg class="blueprint" viewBox="0 0 260 126" aria-hidden="true">
+<defs><pattern id="dotgrid" width="13" height="13" patternUnits="userSpaceOnUse"><circle cx="3" cy="3" r="1" stroke="none" fill="#6dadae" opacity=".34"/></pattern><linearGradient id="folderInk" x2=".85" y2="1"><stop stop-color="#286963"/><stop offset="1" stop-color="#10232c"/></linearGradient></defs>
+<rect width="260" height="126" fill="url(#dotgrid)" stroke="none"/>
+<path d="M75 87V38q0-6 6-6h33l10 10h53q7 0 7 7v48H82q-7 0-7-10Z" fill="#183638" stroke="#6cf2cd"/>
+<path d="M94 61V24l62-6 7 43" fill="#19262f" stroke="#92abc2"/><path d="m106 35 38-4m-36 13 24-2" stroke="#a8c6d2"/>
+<path d="M75 93l10-35q1-4 6-4h98q5 0 4 5l-10 35q-2 6-7 6H81q-7 0-6-7Z" fill="url(#folderInk)" stroke="#81f6d4"/>
+<path d="m128 70-8 7 7 6m20-13 6 7-9 6m-4-16-8 19" stroke="#97ffe0" stroke-width="2.6"/>
+</svg>
+<h1>Work with Pi</h1><p>Open a trusted folder to explore code, plan changes and review edits.</p>
+<div><button id="pickStart" class="primary">Open folder</button> <button id="emptyStart">Start empty</button></div>
+<small>Pi works in a private copy. Your files change only when you apply a diff.</small>
+</div>
+<div id="workSession" hidden>
+<div id="projectBar">
+<div><b id="projectName"></b><small id="projectRoot"></small></div>
+<button id="sessionMenu" title="Session actions" aria-label="Session actions">•••</button>
+<button id="inspectFiles">Files</button>
+</div>
+<div id="workFeed"><div id="workTurns"></div></div>
+<div id="workDock">
+<div id="reviewNotice" hidden></div>
+<div id="workComposer">
+<textarea id="workPrompt" aria-label="Pi task" rows="3" maxlength="12000" placeholder="Describe a task for this folder…"></textarea>
+<div class="workTools">
+<select id="workKind" aria-label="Pi permissions"><option value="plan">Plan</option><option value="build">Build</option></select>
+<button id="taskSettings" title="Task settings"><span>Controls</span></button>
+<small id="workCost"></small><button id="workSend" class="primary">Run</button>
+</div></div>
+<div id="workHint"></div>
+</div>
+</div>
+</div>
+<div id="inspector" hidden>
+<div class="inspectBar"><button id="fileList">Files</button><button id="changeList">Changes</button><button id="closeInspector" title="Close file inspector" aria-label="Close file inspector">✕</button></div>
+<input id="fileQuery" placeholder="Filter files" aria-label="Filter files">
+<small id="fileCount"></small><div id="fileItems"></div>
+<div id="filePreview" hidden><div class="inspectBar"><b id="fileName"></b><button id="viewDiff">Diff</button><button id="viewFile">Source</button><button id="useFile">Mention</button><button id="previewFile">Preview</button></div><pre id="fileText"></pre></div>
+<div id="reviewActions"><small id="checks"></small><div><button id="discardChanges">Discard</button><button id="applyChanges" class="primary">Apply changes</button></div></div>
+</div>
+</section>
+<dialog id="sessionActions"><h2>Project session</h2><p id="activeFolder"></p>
+<button id="forkSession">New session from disk</button>
+<button id="renameSession">Rename session</button>
+<button id="refreshProject">Refresh files from disk</button>
+<button id="undoApply">Undo last apply</button>
+<button id="exportWork">Save task history</button>
+<button id="forgetProject">Remove session</button>
+<footer><button data-dismiss>Close</button></footer></dialog>
+<dialog id="piOptions"><form id="piForm"><h2>Pi controls</h2>
+<p>Limits apply to this session. Each task can make several model requests.</p>
+<div class="fields"><label>Thinking per request<select id="piBudget"><option value="auto">Automatic</option><option value="off">Off</option><option>128</option><option>256</option><option>512</option><option>1024</option><option>2048</option></select></label>
+<label>Reply tokens<input id="piTokens" type="number" required min="128" max="16384"></label>
+<label>Tool calls per task<input id="piSteps" type="number" required min="1" max="128"></label>
+<label>Minutes per task<input id="piMinutes" type="number" required min="1" max="120"></label></div>
+<label for="piAllowed">Limit edits to these files</label><textarea id="piAllowed" rows="3" placeholder="src/main.py&#10;tests/test_main.py"></textarea>
+<small>One exact relative path per line. Leave blank for supported files in the review copy. Plan always runs read-only.</small>
+<div class="ruleHead">Required text checks<button id="addRule" type="button">＋ Add check</button></div>
+<div id="piRules"></div>
+<small>Build can verify exact text in up to eight files. Checks run on the draft before Apply. They do not run your code.</small>
+<label class="switch"><input type="checkbox" id="piRepair">Retry once after a failed check or malformed tool call</label>
+<footer><button type="button" data-dismiss>Cancel</button><button class="primary">Save controls</button></footer></form></dialog>
+<dialog id="engineDialog"><form id="engineForm">
+<div class="engineTitle"><h2>Local engine</h2><button type="button" data-dismiss aria-label="Close engine">✕</button></div>
+<div class="machineCard"><strong id="engineName"></strong><span id="engineStatus"></span></div>
+<label for="engineCtx">Context window <small>tokens</small></label>
+<div class="presets"><button type="button" data-ctx="8192">8K</button><button type="button" data-ctx="32768">32K</button><button type="button" data-ctx="65536">64K</button><button type="button" data-ctx="102400">100K</button><input id="engineCtx" type="number" aria-label="Context tokens" required min="1024" max="131072"></div>
+<div class="fields">
+<label>CPU threads<input type="number" id="engineThreads" required min="1" max="8"></label>
+<label>GPU expert layers<select id="engineGpu"><option value="-1">Automatic</option></select></label>
+<label>Prefill batch<input id="engineBatch" type="number" min="0" max="8192" required><small>0 uses the engine default</small></label>
+<div><label class="switch"><input id="engineCache" type="checkbox">Expert cache</label><label class="switch"><input id="engineLazy" type="checkbox">Skip disk warmup</label></div>
+</div>
+<details><summary>Worker log and launch flags</summary><pre id="engineLog"></pre></details>
+<p>Reloading clears the model cache for all clients. Chats and work sessions stay here. Successful settings become the next startup defaults.</p>
+<div id="engineError" role="alert"></div>
+<footer><button id="engineDefaults" type="button">Defaults</button><button id="unloadModel" type="button">Unload</button><button class="primary" id="restartModel">Save & reload</button></footer>
+</form></dialog>
