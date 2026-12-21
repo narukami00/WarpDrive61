@@ -31,6 +31,56 @@ def html_document(output):
     return match[1]
 
 
+def complete_html(output, task):
+    try:
+        return html_document(output), False
+    except ValueError:
+        if (
+            not re.match(
+                r"\s*(?:```(?:html)?\s*)?(?:<!doctype\s+html>\s*)?<html\b",
+                output,
+                re.IGNORECASE,
+            )
+            or "</html>" in output.lower()
+        ):
+            raise
+    # One continuation only. Never execute the returned document or call tools.
+    import http.client
+
+    print("Incomplete HTML. Continuing once from the last character.", flush=True)
+    conn = http.client.HTTPConnection("127.0.0.1", 8787, timeout=300)
+    payload = {
+        "model": "cyber-tiel",
+        "messages": [
+            {"role": "system", "content": HTML_PROMPT},
+            {"role": "user", "content": task},
+            {"role": "assistant", "content": output.removesuffix("\n")},
+        ],
+        "continue_final_message": True,
+        "max_tokens": 2048,
+    }
+    try:
+        conn.request(
+            "POST",
+            "/v1/chat/completions",
+            json.dumps(payload).encode(),
+            {
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + KEY,
+            },
+        )
+        response = conn.getresponse()
+        data = json.load(response)
+        if response.status != 200:
+            raise ValueError(
+                data.get("error", {}).get("message", "Continuation failed")
+            )
+        suffix = data["choices"][0]["message"]["content"]
+        return html_document(payload["messages"][-1]["content"] + suffix), True
+    finally:
+        conn.close()
+
+
 def ready():
     # Never send local credentials to a proxy or a redirect.
     import http.client
@@ -288,7 +338,9 @@ sandbox="unelevated"
         if result.returncode:
             sys.exit(result.returncode)
         try:
-            document = html_document(result.stdout.decode("utf8"))
+            document, _ = complete_html(
+                result.stdout.decode("utf8").replace("\r\n", "\n"), args.prompt
+            )
             with destination.open("x", encoding="utf8", newline="\n") as f:
                 f.write(document)
         except (ValueError, OSError) as exc:

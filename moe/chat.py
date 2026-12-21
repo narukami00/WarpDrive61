@@ -127,6 +127,15 @@ def prompt(body, tools, prior=None):
             parts.append(START + "user\n\x01R\n" + text + "\n\x01Z" + END)
         else:
             raise ValueError("Unsupported message role")
+    resume = body.get("continue_final_message", False)
+    if not isinstance(resume, bool):
+        raise TypeError("continue_final_message must be boolean")
+    if resume:
+        if tools or thinking(body) or role != "assistant" or calls or not text:
+            raise ValueError(
+                "Continue requires a final assistant answer, no tools and thinking off"
+            )
+        return "".join(parts).removesuffix(END)
     return "".join(parts) + (THINK if thinking(body) else ASSISTANT)
 
 

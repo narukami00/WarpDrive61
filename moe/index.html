@@ -188,6 +188,7 @@ body.canvas #toggle{display:none}
 #runInfo span{white-space:pre-line}
 .thought summary:focus-visible{outline:1px solid var(--accent)}
 #liveBar~.actions{display:none}
+#continue{color:var(--accent);background:#17332e;font-size:13px;padding:6px 12px}
 #wrapCode.on{background:#1a3533;color:var(--accent)}
 #source{white-space:pre;overflow:auto}
 #source.wrapped{white-space:pre-wrap}
@@ -655,6 +656,7 @@ function render(){
  const divider=i===current.memory?.until?'<div class="divider">Earlier turns summarized</div>':''
  return m.role==='user'?divider+'<div class="user">'+esc(m.content)+'</div>':
  '<div class="bot'+(last&&live?' live':'')+'">'+icon('logo')+'Cyber-Tiel'+(last&&live?'<span id="phase">Preparing</span><span id="elapsed">0:00</span>':'')+'</div>'+(last&&live?livePanel():reasoning(m))+'<div class="answer">'+rich(m.content)+'</div><div class="actions"><button title="Copy response" data-copy="'+i+'">'+icon('copy')+'</button><button title="View as Markdown" data-markdown="'+i+'">'+icon('book')+'</button>'+
+ (last&&!busy&&m.truncated&&m.content?'<button id="continue" title="Continue from the last character">Continue</button>':'')+
  (last&&!busy?'<button title="Regenerate" id="retry">'+icon('retry')+'</button><button title="Edit last message" id="edit">'+icon('edit')+'</button>':'')+'<span class="small">'+esc(m.stats||'')+'</span></div>'
  }).join('')
  const empty=!current.messages.length
@@ -742,7 +744,7 @@ async function attach(files){
  attachments.push({name:f.name,text})
  } showFiles()
 }
-async function submit(retry=false){
+async function submit(retry=false,resume=false){
  if(busy){aborter.abort();return}
  const p=$('prompt')
  if(!retry){
@@ -755,16 +757,17 @@ async function submit(retry=false){
  live={start:performance.now(),tokens:0,output:0}
  const clock=setInterval(elapsed,500)
  busy=true;aborter=new AbortController()
- const answer={role:'assistant',content:''}
- current.messages.push(answer)
+ const answer=resume?current.messages.at(-1):{role:'assistant',content:''}
+ if(!resume)current.messages.push(answer)
+ answer.truncated=false;answer.stats=''
  render();update();$('note').textContent='Preparing prompt…'
  const area=[...document.querySelectorAll('.answer')].at(-1)
  let usage,first,finished=false
  try{
- const messages=await prepareMessages()
+ const messages=resume?activeMessages():await prepareMessages()
  phase('Reading prompt')
  const r=await fetch('/v1/chat/completions',{method:'POST',headers:headers(),signal:aborter.signal,
- body:JSON.stringify({model:'cyber-tiel',messages,enable_thinking:!!current.thinking,stream:true,warp_progress:true,reasoning_budget:current.budget||"auto",max_tokens:current.limit,stream_options:{include_usage:true}})})
+ body:JSON.stringify({model:'cyber-tiel',messages,continue_final_message:resume,enable_thinking:!resume&&!!current.thinking,stream:true,warp_progress:true,reasoning_budget:current.budget||"auto",max_tokens:current.limit,stream_options:{include_usage:true}})})
  if(!r.ok)throw Error((await r.json()).error.message)
  let buf=''
  for await(const piece of r.body.pipeThrough(new TextDecoderStream())){
@@ -777,7 +780,7 @@ async function submit(retry=false){
  if(obj.usage){usage=obj.usage;current.used=usage.total_tokens}
  const part=obj.choices[0]
  if(part?.delta?.warp_progress){progress(part.delta.warp_progress);continue}
- if(part?.finish_reason==='length')answer.stats='Token limit reached · '
+ if(part?.finish_reason==='length'){answer.truncated=true;answer.stats='Token limit reached · '}
  const thought=part?.delta?.reasoning_content
  if(thought){
   if(!first)first=performance.now()
@@ -788,7 +791,7 @@ async function submit(retry=false){
  const delta=part?.delta?.content
  if(delta){
  if(!first)first=performance.now()
- if(!live.output&&answer.reasoning_content){
+ if(!resume&&!live.output&&answer.reasoning_content){
   $('liveThought').querySelector('summary').firstChild.textContent='Reasoning complete'
   $('liveThought').open=false
  }
@@ -808,12 +811,12 @@ async function submit(retry=false){
  }
  }
  if(!finished)throw Error('Connection interrupted')
- if(answer.reasoning_content){
+ if(!resume&&answer.reasoning_content){
   answer.thoughtCount=fmt(usage?.completion_tokens_details?.reasoning_tokens||live.tokens)+' tokens'+(usage?.reasoning_capped?' · budget reached':'')
   if(!answer.content.trim())answer.stats='Reasoning used the reply budget. Increase max tokens or disable Reason and regenerate. '
  }
  if(usage&&first)answer.stats=(answer.stats||'')+usage.completion_tokens+' tokens · '+(usage.completion_tokens/Math.max(.01,(performance.now()-first)/1000)||0).toFixed(1)+' tok/s · '+usage.prompt_tokens_details.cached_tokens.toLocaleString()+' cached'
- }catch(e){answer.stats=e.name==='AbortError'?'Stopped':e.message}
+ }catch(e){answer.truncated=!!answer.content;answer.stats=e.name==='AbortError'?'Stopped':e.message}
  finally{
  clearInterval(clock);live=null
  busy=false;checkDraft();$('note').className='';$('note').textContent='';persist();render();update();health()
@@ -821,6 +824,7 @@ async function submit(retry=false){
 }
 $('messages').onclick=async e=>{
  const b=e.target.closest('button');if(!b)return
+ if(b.id==='continue'&&!busy)return submit(true,true)
  if(b.id==='retry'&&!busy){current.messages.pop();return submit(true)}
  if(b.id==='edit'&&!busy){
  const text=current.messages.at(-2).content

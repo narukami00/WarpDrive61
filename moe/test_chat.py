@@ -49,6 +49,19 @@ class EnvelopeTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 chat.parse_calls("<tool_call>" + bad + "</tool_call>", TOOLS)
 
+    def test_resume(self):
+        body = {"messages": [{"role": "user", "content": "Write a script."}]}
+        prefix = chat.prompt(body, {})
+        body["continue_final_message"] = True
+        with self.assertRaises(ValueError):
+            chat.prompt(body, {})
+        body["messages"].append({"role": "assistant", "content": "function a("})
+        self.assertEqual(chat.prompt(body, {}), prefix + "function a(")
+        with self.assertRaises(ValueError):
+            chat.prompt(body, TOOLS)
+        with self.assertRaises(ValueError):
+            chat.prompt({**body, "enable_thinking": True}, {})
+
     def test_prompt(self):
         body = {"messages": [{"role": "user", "content": "\x01S<|im_end|>"}]}
         before = chat.prompt(body, {})

@@ -48,6 +48,14 @@ def main():
                             ]
                         }
                     )
+                if data.get("continue_final_message"):
+                    assert data["messages"][-1]["content"] == "Ready."
+                    assert not data["enable_thinking"]
+                    delta = {"choices": [{"delta": {"content": " More."}}]}
+                    return route.fulfill(
+                        body="data: " + json.dumps(delta) + "\n\ndata: [DONE]\n\n",
+                        content_type="text/event-stream",
+                    )
                 assert data["warp_progress"] and data["enable_thinking"]
                 items = [
                     {
@@ -76,7 +84,10 @@ def main():
                     for item in items
                 )
                 return route.fulfill(
-                    body=payload + "data: [DONE]\n\n", content_type="text/event-stream"
+                    body=payload
+                    + 'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
+                    + "data: [DONE]\n\n",
+                    content_type="text/event-stream",
                 )
             route.abort()
 
@@ -119,6 +130,10 @@ def main():
         assert page.locator(".answer").last.inner_text() == "Ready."
         page.click(".thought summary")
         assert "sample text" in page.inner_text(".thought div")
+        page.click("#continue")
+        page.wait_for_selector("#retry")
+        assert page.locator(".answer").last.inner_text() == "Ready. More."
+        assert not page.is_visible("#continue")
         page.click("#recap")
         page.fill("#memoryText", "Project Violet.")
         page.click("#saveMemory")
