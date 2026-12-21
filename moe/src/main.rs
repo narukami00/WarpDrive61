@@ -37,10 +37,11 @@ fn main() {
                     .map(|s| s.parse().expect("invalid batch"))
                     .collect()
             }
-            "--compare-decode" | "--compare-experts" | "--expert-cache" => {
+            "--compare-decode" | "--compare-experts" | "--compare-prefetch" | "--expert-cache" => {
                 assert!(mode == engine::DecodeMode::None, "choose one decode mode");
                 mode = match a.as_str() {
                     "--compare-decode" => engine::DecodeMode::Attention,
+                    "--compare-prefetch" => engine::DecodeMode::Prefetch,
                     "--compare-experts" => engine::DecodeMode::Experts,
                     _ => engine::DecodeMode::Cache,
                 };
@@ -73,7 +74,7 @@ fn main() {
             "-p" | "--prompt" => prompt = args.next(),
             "--file" => prompt = Some(std::fs::read_to_string(args.next().unwrap()).unwrap()),
             _ => {
-                println!("warp-moe [--model PATH] [--ctx 8192] [--batch N] [--profile] [--expert-cache | --compare-decode | --compare-experts] [--probe 30000,50000,75000] [--gpu-layers COUNT] [--threads 8] [-n 128] [-p TEXT | --file PATH] [--lazy] [--raw] [--repeat N] [--tokens]");
+                println!("warp-moe [--model PATH] [--ctx 8192] [--batch N] [--profile] [--expert-cache | --compare-decode | --compare-experts | --compare-prefetch] [--probe 30000,50000,75000] [--gpu-layers COUNT] [--threads 8] [-n 128] [-p TEXT | --file PATH] [--lazy] [--raw] [--repeat N] [--tokens]");
                 return;
             }
         }
@@ -123,7 +124,7 @@ fn main() {
     }
     let compare = matches!(
         mode,
-        engine::DecodeMode::Attention | engine::DecodeMode::Experts
+        engine::DecodeMode::Attention | engine::DecodeMode::Experts | engine::DecodeMode::Prefetch
     );
     let batch = *batches.iter().max().unwrap();
     if matches!(

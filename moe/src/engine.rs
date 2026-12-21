@@ -16,6 +16,7 @@ pub enum DecodeMode {
     None,
     Attention,
     Experts,
+    Prefetch,
     Cache,
 }
 type DecodeGraphs = Vec<(usize, Option<[Tensor; 3]>)>;
@@ -33,6 +34,7 @@ pub struct Engine {
     graphs: DecodeGraphs,
     shared: Vec<usize>,
     reference: DecodeGraphs,
+    compare_prefetch: bool,
     state: Ptr,
     head: usize,
 }
@@ -382,6 +384,7 @@ impl Engine {
             graphs,
             shared,
             reference,
+            compare_prefetch: mode == DecodeMode::Prefetch,
             head,
             state,
         };

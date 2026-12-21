@@ -26,7 +26,7 @@ impl Engine {
     // balances gradual speed changes. Only KV positions >= pos are modified.
     pub fn compare_decode(&mut self, first: u32, pos: usize, n: usize) {
         assert!(
-            (!self.reference.is_empty() || self.hot.compare)
+            (!self.reference.is_empty() || self.hot.compare || self.compare_prefetch)
                 && self.checkpoint != 0
                 && pos + n <= self.ctx
         );
@@ -35,9 +35,10 @@ impl Engine {
         for old in [true, false, false, true] {
             self.gpu.copy(self.state, self.checkpoint, 4 * STATE);
             self.gpu.sync();
-            if old && !self.hot.compare {
+            if old && !self.reference.is_empty() {
                 std::mem::swap(&mut self.graphs, &mut self.reference);
             }
+            self.pool.prefetch = !old || !self.compare_prefetch;
             self.start_decode(pos, n, old);
             let mut ids = Vec::with_capacity(n);
             let mut id = first;
@@ -49,7 +50,7 @@ impl Engine {
             }
             self.finish_decode();
             let elapsed = start.elapsed().as_secs_f64();
-            if old && !self.hot.compare {
+            if old && !self.reference.is_empty() {
                 std::mem::swap(&mut self.graphs, &mut self.reference);
             }
             self.cache_report();
@@ -64,6 +65,7 @@ impl Engine {
                 cpu.as_secs_f64()
             );
         }
+        self.pool.prefetch = true;
         self.gpu.copy(self.state, self.checkpoint, 4 * STATE);
         self.gpu.sync();
     }

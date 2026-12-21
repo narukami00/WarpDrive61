@@ -31,7 +31,8 @@ The launcher builds on first use. By default it looks for the model under `pecul
 | `--probe 30000,50000,75000` | One-shot benchmark. Generate and discard `-n` greedy steps at each listed prefix before continuing the original prompt. Positions must be strictly increasing and inside the prompt. |
 | `--profile` | Time prompt stages and CPU expert calls during generation. This adds synchronization and timer overhead. |
 | `--expert-cache` | Opt into caching frequently used gate and up weights during decode. Requires eight threads, a batch limit of at least 192 and `-n` of at least 64. Falls back if fewer than 64 positions remain. |
-| `--compare-experts` | Compare ordinary and cached decode with the same attention kernel. Uses the same restrictions as both the cache and the attention benchmark. Select only one of the three decode flags. |
+| `--compare-experts` | Compare ordinary and cached decode with the same attention kernel. Uses the same restrictions as both the cache and the attention benchmark. Select only one decode mode. |
+| `--compare-prefetch` | Time CPU expert weight prefetch off and on in ABBA order with the same prompt, routes and GPU configuration. Requires a one-shot prompt, context above 8,192 and space for `-n` tokens. Fails on prediction mismatch. |
 | `--compare-decode` | Benchmark both long-context attention kernels at each probe and after the full prompt. Requires a one-shot prompt and a context above 8,192. Reserve `-n` free positions after the prompt. |
 | `--repeat 2` | Reprocess a one-shot prompt with a fresh model state each time. |
 
@@ -42,6 +43,24 @@ Use `/context` for position, `/reset` for a fresh conversation, and `/quit` to e
 ## Performance
 
 ### CPU experts and GPU overlap
+
+The CPU decoder requests expert weight cache lines 4 KiB ahead while unpacking the current quantized block. This changes scheduling only. In a [paired run](results/prefetch.csv) on the P4000 with six GPU expert layers, eight CPU threads and a 32,768-token window, pooled decode rose from 19.64 to 20.67 tok/s. Timed CPU expert work fell 9.3%. Each row below combines two 96-step runs per path from the same saved state. All predictions matched. These are short measurements on one machine.
+
+| Input position | Original tok/s | Prefetch tok/s |
+|---:|---:|---:|
+| 64 | 20.23 | 20.48 |
+| 8,192 | 19.67 | 21.39 |
+| 14,741 | 19.07 | 20.18 |
+
+To reproduce the workload in PowerShell from this directory, run on an idle GPU after building.
+
+~~~powershell
+$lines = 1..780 | ForEach-Object { "Warehouse item $_ has quantity 34 and unit cost 17." }
+$lines + 'Write a Python inventory parser with robust validation and five tests. Explain the edge cases.' | Set-Content target/prefetch.txt -Encoding utf8
+./target/release/warp-moe.exe --ctx 32768 --gpu-layers 6 --compare-prefetch --profile --probe 64,8192 --file target/prefetch.txt -n 96
+~~~
+
+#### Earlier overlap and cache results
 
 The default decoder returns routing choices to the CPU as soon as they are available. The GPU then runs the shared expert while CPU workers compute routed experts. Both branches finish before the next residual update. The AVX2 code unpacks group scales and computes offset corrections in vectors, retaining the original integer products, FP32 ordering and eight expert choices. Neither change requires a cache upload.
 

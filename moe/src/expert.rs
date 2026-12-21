@@ -168,7 +168,11 @@ unsafe fn dot<const K: usize>(w: *const u8, b: &Block) -> f32 {
     let m = half(w.add(2).cast::<u16>().read_unaligned());
     (hsum(acc) as f32 * d - sub as f32 * m) * b.d
 }
-fn project<const K: usize, const N: usize>(w: &[u8], x: &[Block], out: &mut [f32]) {
+fn project<const K: usize, const N: usize, const PREFETCH: bool>(
+    w: &[u8],
+    x: &[Block],
+    out: &mut [f32],
+) {
     let bytes = match K {
         12 => 144,
         13 => 176,
@@ -183,23 +187,39 @@ fn project<const K: usize, const N: usize>(w: &[u8], x: &[Block], out: &mut [f32
             // The length assertion covers every complete block. Byte loads from
             // the read-only mapping can be unaligned. Activation blocks are aligned.
             unsafe {
+                // Eight independent expert streams compete for memory. Request
+                // the next page while unpacking this block. PREFETCHT0 is a
+                // non-faulting x86 hint, never dereference the lookahead.
+                if PREFETCH {
+                    let ahead = w.as_ptr().wrapping_add((i * N + j) * bytes + 4096);
+                    for line in 0..bytes.div_ceil(64) {
+                        _mm_prefetch::<_MM_HINT_T0>(ahead.wrapping_add(line * 64).cast());
+                    }
+                }
                 v += dot::<K>(w.as_ptr().add((i * N + j) * bytes), b);
             }
         }
         *o = v;
     }
 }
-fn mv<const N: usize>(t: Tensor, map: &Map, id: usize, x: &[Block], out: &mut [f32]) {
+fn mv<const N: usize, const PREFETCH: bool>(
+    t: Tensor,
+    map: &Map,
+    id: usize,
+    x: &[Block],
+    out: &mut [f32],
+) {
     let size = t.len / 256;
     let w = &t.bytes(map)[id * size..(id + 1) * size];
     match t.kind {
-        12 => project::<12, N>(w, x, out),
-        13 => project::<13, N>(w, x, out),
-        14 => project::<14, N>(w, x, out),
+        12 => project::<12, N, PREFETCH>(w, x, out),
+        13 => project::<13, N, PREFETCH>(w, x, out),
+        14 => project::<14, N, PREFETCH>(w, x, out),
         _ => unreachable!(),
     }
 }
 struct Job {
+    prefetch: bool,
     weights: [Tensor; 3],
     x: Vec<Block>,
     route: [f32; 16],
@@ -207,6 +227,18 @@ struct Job {
     rows: std::sync::OnceLock<Box<[f32; 8192]>>,
 }
 fn work(job: &Job, map: &Map, lane: usize, n: usize) -> Box<[f32; 2048]> {
+    if job.prefetch {
+        work_inner::<true>(job, map, lane, n)
+    } else {
+        work_inner::<false>(job, map, lane, n)
+    }
+}
+fn work_inner<const PREFETCH: bool>(
+    job: &Job,
+    map: &Map,
+    lane: usize,
+    n: usize,
+) -> Box<[f32; 2048]> {
     let mut sum = Box::new([0.; 2048]);
     let mut gate = [0.; 512];
     let mut up = [0.; 512];
@@ -218,14 +250,14 @@ fn work(job: &Job, map: &Map, lane: usize, n: usize) -> Box<[f32; 2048]> {
             gate.copy_from_slice(&rows[..512]);
             up.copy_from_slice(&rows[512..1024]);
         } else {
-            mv::<8>(job.weights[0], map, id, &job.x, &mut gate);
-            mv::<8>(job.weights[1], map, id, &job.x, &mut up);
+            mv::<8, PREFETCH>(job.weights[0], map, id, &job.x, &mut gate);
+            mv::<8, PREFETCH>(job.weights[1], map, id, &job.x, &mut up);
         }
         for i in 0..512 {
             gate[i] = gate[i] / (1. + (-gate[i]).exp()) * up[i];
         }
         let hidden = quant(&gate);
-        mv::<2>(job.weights[2], map, id, &hidden, &mut down);
+        mv::<2, PREFETCH>(job.weights[2], map, id, &hidden, &mut down);
         for i in 0..2048 {
             sum[i] += down[i] * job.route[8 + h];
         }
@@ -332,6 +364,7 @@ enum Reply {
 type Worker = (Sender<Task>, Receiver<Reply>);
 
 pub struct Pool {
+    pub prefetch: bool,
     map: Arc<Map>,
     threads: Vec<Worker>,
 }
@@ -357,7 +390,11 @@ impl Pool {
                 (tx, done)
             })
             .collect();
-        Self { map, threads }
+        Self {
+            map,
+            threads,
+            prefetch: true,
+        }
     }
     pub fn batch(&self, weights: [Tensor; 3], x: &mut [f32], ids: &[f32]) {
         let mut by_expert = vec![vec![]; 256];
@@ -417,6 +454,7 @@ impl Pool {
         debug_assert_ne!(hot, 0);
         let main = hot.trailing_zeros() as usize;
         let job = Arc::new(Job {
+            prefetch: self.prefetch,
             weights,
             x: quant(&input[..2048]),
             route: input[2048..].try_into().unwrap(),
@@ -456,6 +494,7 @@ impl Pool {
     }
     pub fn eval(&self, weights: [Tensor; 3], input: &[f32; 2064], out: &mut [f32; 2052]) {
         let job = Arc::new(Job {
+            prefetch: self.prefetch,
             weights,
             x: quant(&input[..2048]),
             route: input[2048..].try_into().unwrap(),
@@ -520,7 +559,7 @@ mod tests {
             let mut result = vec![0.; 8192];
             g.read(y, &mut result);
             let mut expected = vec![0.; 1024];
-            project::<12, 8>(&data, &quant(&src), &mut expected);
+            project::<12, 8, true>(&data, &quant(&src), &mut expected);
             for (i, &v) in result.iter().enumerate() {
                 assert_eq!(
                     v.to_bits(),
