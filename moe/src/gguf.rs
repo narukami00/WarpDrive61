@@ -36,21 +36,41 @@ impl Map {
             len, 22_749_880_640,
             "expected the Cyber-Tiel-Coder UD-Q4_K_XL build"
         );
+        Self::map_readonly(file).expect("Cannot map Cyber-Tiel GGUF")
+    }
+    pub(crate) fn map_readonly(file: File) -> std::io::Result<Self> {
+        let len = file.metadata()?.len() as usize;
+        if len == 0 || len > isize::MAX as usize {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "bad mapping size",
+            ));
+        }
         unsafe {
             let h = CreateFileMappingW(file.as_raw_handle() as usize, 0, 2, 0, 0, 0);
-            assert_ne!(h, 0);
+            if h == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             let ptr = MapViewOfFile(h, 4, 0, 0, 0);
+            let err = ptr.is_null().then(std::io::Error::last_os_error);
             CloseHandle(h);
-            assert!(!ptr.is_null());
-            Self {
+            if let Some(e) = err {
+                return Err(e);
+            }
+            Ok(Self {
                 ptr,
                 len,
                 _file: file,
-            }
+            })
         }
     }
     pub fn bytes(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+impl AsRef<[u8]> for Map {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes()
     }
 }
 impl Drop for Map {

@@ -2,6 +2,8 @@
 
 An experimental Windows text runner for the 22,749,880,640-byte `Cyber-Tiel-Coder-35B-A3B-MTP-UD-Q4_K_XL.gguf` file. It uses Rust, AVX2 and custom CUDA kernels. No model weights or runtime binaries are distributed here. The GGUF identifies its architecture as `qwen35moe`.
 
+The experimental [Qwen4 port](research/qwen4/PORT.md) supports CPU-only directory inspection. Generation remains Cyber-Tiel only.
+
 ## Quick start
 
 For web chat, the OpenAI-compatible server and the Pi or OpenCode launchers, see [Local chat and coding](SERVER.md).
@@ -15,7 +17,7 @@ From the repository root in PowerShell, run
 .\start-pascal-coder.bat --model "D:\models\Cyber-Tiel-Coder-35B-A3B-MTP-UD-Q4_K_XL.gguf"
 ```
 
-The launcher builds on first use. By default it looks for the model under `peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF-MTP/` at the repository root. The runner assumes this specific trusted GGUF. Keep the file unchanged while it is mapped. Paths passed to `--model` override the default.
+The launcher builds on first use. By default it looks for the model under `F:/AI Models/peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF-MTP/`. The runner assumes this specific trusted GGUF. Keep the file unchanged while it is mapped. If the file is absent there, it checks the corresponding LM Studio models directory under USERPROFILE. Paths passed to `--model` override the default.
 
 | Option | Behavior |
 |---|---|

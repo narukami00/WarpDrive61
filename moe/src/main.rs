@@ -2,6 +2,7 @@ mod engine;
 mod expert;
 mod gguf;
 mod gpu;
+pub mod qwen4;
 mod token;
 mod worker;
 use std::{
@@ -10,8 +11,18 @@ use std::{
     time::Instant,
 };
 fn main() {
-    let mut path=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF-MTP/Cyber-Tiel-Coder-35B-A3B-MTP-UD-Q4_K_XL.gguf");
+    let cyber = "peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF-MTP/Cyber-Tiel-Coder-35B-A3B-MTP-UD-Q4_K_XL.gguf";
+    let mut path = PathBuf::from("F:/AI Models").join(cyber);
+    if !path.is_file() {
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            let alternate = PathBuf::from(home).join(".lmstudio/models").join(cyber);
+            if alternate.is_file() {
+                path = alternate;
+            }
+        }
+    }
     let mut args = std::env::args().skip(1);
+    let mut table: Option<PathBuf> = None;
     let mut ctx: usize = 8192;
     let mut n = 128usize;
     let mut threads = vec![8usize];
@@ -28,6 +39,7 @@ fn main() {
     let mut worker = false;
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--inspect-qwen4" => table = Some(args.next().expect("missing table path").into()),
             "--worker" => worker = true,
             "--batch" => {
                 batches = args
@@ -76,10 +88,17 @@ fn main() {
             "-p" | "--prompt" => prompt = args.next(),
             "--file" => prompt = Some(std::fs::read_to_string(args.next().unwrap()).unwrap()),
             _ => {
-                println!("warp-moe [--model PATH] [--ctx 8192] [--batch N] [--profile] [--expert-cache | --compare-decode | --compare-experts | --compare-prefetch | --compare-pipeline] [--probe 30000,50000,75000] [--gpu-layers COUNT] [--threads 8] [-n 128] [-p TEXT | --file PATH] [--lazy] [--raw] [--repeat N] [--tokens]");
+                println!("warp-moe [--model PATH] [--inspect-qwen4 TABLE] [--ctx 8192] [--batch N] [--profile] [--expert-cache | --compare-decode | --compare-experts | --compare-prefetch | --compare-pipeline] [--probe 30000,50000,75000] [--gpu-layers COUNT] [--threads 8] [-n 128] [-p TEXT | --file PATH] [--lazy] [--raw] [--repeat N] [--tokens]");
                 return;
             }
         }
+    }
+    if let Some(table) = table {
+        if let Err(e) = qwen4::inspect(&path, &table) {
+            eprintln!("Qwen4 preflight failed: {e}");
+            std::process::exit(2);
+        }
+        return;
     }
     assert!(n > 0 && repeat > 0);
     if inspect {

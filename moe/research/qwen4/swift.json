@@ -1,0 +1,16 @@
+{
+  "repo": "ukisai/Swift-Qwen4-35B-A3B-GGUF",
+  "revision": "13978aa0c053a7fc10fd10b8e68daf6bb4627f10",
+  "files": [
+    {
+      "path": "Q4_K_S/Swift-Qwen4-35B-A3B-Q4_K_S-00001-of-00002.gguf",
+      "bytes": 22655508448,
+      "sha256": "c9faa11481a62cc888bd97ec2684aca68dc09f4b5786f83cd2d3f4820d9139fa"
+    },
+    {
+      "path": "Q4_K_S/Swift-Qwen4-35B-A3B-Q4_K_S-00002-of-00002.gguf",
+      "bytes": 11520258240,
+      "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    }
+  ]
+}

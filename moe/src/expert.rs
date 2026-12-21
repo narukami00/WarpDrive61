@@ -82,6 +82,30 @@ unsafe fn hsum(x: __m256i) -> i32 {
 unsafe fn dot<const K: usize>(w: *const u8, b: &Block) -> f32 {
     let mut acc = _mm256_setzero_si256();
     let mask = _mm256_set1_epi8(15);
+    if K == 23 {
+        // IQ4_XS: eight signed six-bit scales and a nonlinear nibble codebook.
+        let lut = _mm256_setr_epi8(
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113, -127, -104,
+            -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+        );
+        let hi = w.add(2).cast::<u16>().read_unaligned() as i32;
+        for j in 0..8 {
+            let low = (*w.add(4 + j / 2) >> (4 * (j % 2))) & 15;
+            let scale = (low as i32 | ((hi >> (2 * j)) & 3) << 4) - 32;
+            let packed = _mm_loadu_si128(w.add(8 + j * 16).cast());
+            let both = _mm256_set_m128i(_mm_srli_epi16::<4>(packed), packed);
+            let weights = _mm256_shuffle_epi8(lut, _mm256_and_si256(both, mask));
+            let x = _mm256_loadu_si256(b.q.as_ptr().add(j * 32).cast());
+            // Unsigned |x| includes 128. No LUT entry is -128, so negation
+            // is exact and every pair fits in signed 16 bits.
+            let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(x), _mm256_sign_epi8(weights, x));
+            acc = _mm256_add_epi32(
+                acc,
+                _mm256_madd_epi16(pairs, _mm256_set1_epi16(scale as i16)),
+            );
+        }
+        return hsum(acc) as f32 * half(w.cast::<u16>().read_unaligned()) * b.d;
+    }
     if K == 14 {
         // One signed scale per 16 weights. Fold the zero-point correction
         // into the vector before the horizontal reduction.
@@ -188,6 +212,7 @@ fn project<const K: usize, const N: usize, const PREFETCH: i32>(
         12 => 144,
         13 => 176,
         14 => 210,
+        23 => 136,
         _ => unreachable!(),
     };
     assert_eq!(x.len(), N);
@@ -219,6 +244,7 @@ fn mv<const N: usize, const PREFETCH: i32>(
         12 => project::<12, N, PREFETCH>(w, x, out),
         13 => project::<13, N, PREFETCH>(w, x, out),
         14 => project::<14, N, PREFETCH>(w, x, out),
+        23 => project::<23, N, PREFETCH>(w, x, out),
         _ => unreachable!(),
     }
 }
@@ -280,6 +306,7 @@ fn project_group<const K: usize, const N: usize, const L: usize, const M: usize>
         12 => 144,
         13 => 176,
         14 => 210,
+        23 => 136,
         _ => unreachable!(),
     };
     assert_eq!(w.len(), M * N * bytes);
@@ -309,6 +336,7 @@ fn batch_mv<const N: usize, const L: usize, const M: usize>(
         12 => project_group::<12, N, L, M>(w, x, out),
         13 => project_group::<13, N, L, M>(w, x, out),
         14 => project_group::<14, N, L, M>(w, x, out),
+        23 => project_group::<23, N, L, M>(w, x, out),
         _ => unreachable!(),
     }
 }
@@ -604,7 +632,16 @@ mod tests {
         let mut offset = 0i32;
         for i in 0..256 {
             let q = b.q[i] as i32;
-            if K == 14 {
+            if K == 23 {
+                let g = i / 32;
+                let hi = (w[2 + g / 4] >> (2 * (g % 4))) & 3;
+                let lo = (w[4 + g / 2] >> (4 * (g % 2))) & 15;
+                let idx = (w[8 + 16 * g + i % 16] >> (4 * ((i / 16) % 2))) & 15;
+                let value = [
+                    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+                ][idx as usize];
+                product += (i32::from(hi * 16 + lo) - 32) * q * value;
+            } else if K == 14 {
                 let half = i / 128;
                 let j = i % 128 / 32;
                 let l = i % 32;
@@ -652,6 +689,7 @@ mod tests {
                 match K {
                     12 => 144,
                     13 => 176,
+                    23 => 136,
                     _ => 210,
                 }
             ];
@@ -660,7 +698,9 @@ mod tests {
                 w[208..].copy_from_slice(&0x1400u16.to_le_bytes());
             } else {
                 w[..2].copy_from_slice(&0x1400u16.to_le_bytes());
-                w[2..4].copy_from_slice(&0x1800u16.to_le_bytes());
+                if K != 23 {
+                    w[2..4].copy_from_slice(&0x1800u16.to_le_bytes());
+                }
             }
             let mut b = Block {
                 q: [0; 256],
@@ -689,6 +729,7 @@ mod tests {
         check::<12>();
         check::<13>();
         check::<14>();
+        check::<23>();
     }
     #[test]
     fn quant_matches_scalar() {
