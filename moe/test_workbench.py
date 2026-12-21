@@ -25,6 +25,16 @@ class ProjectChecks(unittest.TestCase):
         self.w = Workbench(SimpleNamespace(), self.home / "private")
         self.p = self.w.add(self.root)
 
+    def test_js_static_check_does_not_run_draft(self):
+        path = self.p.draft / "app.js"
+        path.write_text("export function broken( {")
+        self.assertTrue(self.p.inspect())
+        path.write_text("export const ok = 1; throw Error('must not execute')")
+        self.assertEqual(self.p.inspect(), [])
+        self.assertEqual(self.p.meta["changes"][0]["check"], "pass")
+        path.write_text("const await = 3; module.exports = await")
+        self.assertEqual(self.p.inspect(), [])
+
     def test_protected_and_linked_files(self):
         for name in (
             "../main.py",

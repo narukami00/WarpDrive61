@@ -224,20 +224,25 @@ def parse_file(path):
             import tomllib
 
             tomllib.loads(path.read_text(encoding="utf-8-sig"))
-        elif ext in (".mjs", ".cjs"):
-            result = subprocess.run(
-                [
-                    shutil.which("node.exe") or "node",
-                    "--check",
-                    "--input-type=" + ("module" if ext == ".mjs" else "commonjs"),
-                ],
-                input=path.read_bytes(),
-                check=False,
-                capture_output=True,
-                timeout=4,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        elif ext in (".js", ".mjs", ".cjs"):
+            node = shutil.which("node.exe") or shutil.which("node")
+            if not node:
+                return "unchecked", "Install Node to check JavaScript syntax"
+            modes = {".mjs": ["module"], ".cjs": ["commonjs"]}.get(
+                ext, ["module", "commonjs"]
             )
-            if result.returncode:
+            source = path.read_bytes()
+            # Node parses stdin only. No project imports, preloads or execution.
+            env = {k: v for k, v in os.environ.items() if k.upper() != "NODE_OPTIONS"}
+            for mode in modes:
+                result = subprocess.run(
+                    [node, "--check", "--input-type=" + mode],
+                    input=source, check=False, capture_output=True, timeout=4, env=env,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if result.returncode == 0:
+                    break
+            else:
                 return "error", result.stderr.decode(errors="replace")[:360]
         else:
             return "unchecked", "No parser configured"
