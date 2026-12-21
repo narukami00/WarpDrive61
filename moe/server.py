@@ -1,0 +1,404 @@
+"""Single-GPU loopback server. Python 3.10+, no pip dependencies."""
+
+import argparse
+import codecs
+import json
+import os
+import queue
+import subprocess
+import threading
+import time
+import uuid
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import chat
+
+ROOT = Path(__file__).resolve().parent
+MODEL = "cyber-tiel"
+KEY = os.getenv("WARP_API_KEY", "")
+LIMIT = 4 << 20
+
+
+class Worker:
+    def __init__(self, args):
+        self.lock = threading.Lock()
+        self.status = "loading"
+        self.ctx = args.ctx
+        self.prior = {}
+        self.last = {}
+        self.seq = 0
+        self.lines = queue.Queue()
+        cmd = [ROOT / "target/release/warp-moe.exe", "--worker", "--ctx", str(args.ctx)]
+        if args.model:
+            cmd.extend(["--model", args.model])
+        if args.expert_cache:
+            cmd.append("--expert-cache")
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        for line in self.proc.stdout:
+            if line.startswith(b"ready "):
+                self.status = "ready"
+                print("Model ready", flush=True)
+            else:
+                self.lines.put(line.decode().strip().split())
+        self.status = "offline"
+        self.lines.put(["offline"])
+
+    def send(self, data):
+        self.proc.stdin.write(data)
+        self.proc.stdin.flush()
+
+    def run(self, body, tools, emit, tick):
+        data = chat.prompt(body, tools, self.prior).encode()
+        n = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
+        if n < 1 or n > 131072:
+            raise ValueError("Invalid token limit")
+        stops = body.get("stop") or []
+        if isinstance(stops, str):
+            stops = [stops]
+        if not isinstance(stops, list) or any(
+            not isinstance(s, str) or not s for s in stops
+        ):
+            raise ValueError("Invalid stop sequences")
+        self.seq += 1
+        self.status = "generating"
+        self.send(f"{self.seq} {n} {len(data)}\n".encode() + data)
+        dec = codecs.getincrementaldecoder("utf-8")("replace")
+        raw = ""
+        sent = 0
+        done = stopped = False
+        marker = "<tool_call>"
+        guards = stops + ([marker] if tools else [])
+        try:
+            while True:
+                try:
+                    event, *args = self.lines.get(timeout=2)
+                except queue.Empty:
+                    tick()
+                    continue
+                if event == "offline":
+                    done = True
+                    raise RuntimeError("Worker exited")
+                if event == "overflow":
+                    done = True
+                    raise ValueError(
+                        f"Prompt uses {args[0]} tokens, context is {self.ctx}"
+                    )
+                if event == "begin":
+                    total, cached = map(int, args)
+                    self.last = {"prompt": total, "cached": cached, "processed": cached}
+                    print(
+                        f"Prompt {total}, reused {cached}, tools {list(tools)}",
+                        flush=True,
+                    )
+                elif event == "progress":
+                    self.last["processed"] = int(args[0])
+                    tick()
+                elif event == "token" and not stopped:
+                    raw += dec.decode(bytes.fromhex(args[0]))
+                    stop = min((raw.index(s) for s in stops if s in raw), default=None)
+                    if stop is not None:
+                        raw = raw[:stop]
+                        stopped = True
+                        self.send(f"{self.seq}\n".encode())
+                    end = raw.find(marker) if tools and marker in raw else len(raw)
+                    for guard in guards:
+                        for i in range(1, min(len(guard), len(raw) + 1)):
+                            if raw.endswith(guard[:i]):
+                                end = min(end, len(raw) - i)
+                    if end > sent:
+                        emit({"content": raw[sent:end]})
+                        sent = end
+                elif event == "end":
+                    done = True
+                    steps, length = map(int, args[:2])
+                    pre, decode = map(float, args[2:])
+                    break
+            reason = "length" if length and not stopped else "stop"
+            calls = []
+            if tools and marker in raw and not length and not stopped:
+                calls = chat.parse_calls(raw, tools)
+                if not calls or raw.count(marker) != len(calls):
+                    raise ValueError("Incomplete model tool call")
+            if calls:
+                reason = "tool_calls"
+                self.prior[chat.compact(calls)] = raw.replace(marker, "\x01C").replace(
+                    "</tool_call>", "\x01D"
+                )
+                if len(self.prior) > 32:
+                    self.prior.pop(next(iter(self.prior)))
+                emit({"tool_calls": [dict(index=i, **c) for i, c in enumerate(calls)]})
+            elif body.get("tool_choice") not in (None, "none", "auto"):
+                raise ValueError("Model failed to produce the requested tool call")
+            elif sent < len(raw):
+                emit({"content": raw[sent:]})
+            usage = {
+                "prompt_tokens": total,
+                "completion_tokens": steps,
+                "total_tokens": total + steps,
+                "prompt_tokens_details": {"cached_tokens": cached},
+            }
+            self.last.update(
+                completion=steps,
+                prefill_s=pre,
+                decode_s=decode,
+                tok_s=round(steps / max(decode, 0.001), 2),
+                calls=[c["function"]["name"] for c in calls],
+            )
+            print(chat.compact(self.last), flush=True)
+            return reason, usage
+        finally:
+            if not done and self.proc.poll() is None:
+                self.send(f"{self.seq}\n".encode())
+                while self.lines.get()[0] not in ("end", "overflow", "offline"):
+                    pass
+            self.status = "ready" if self.proc.poll() is None else "offline"
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_request(self, code="-", size="-"):
+        if self.path != "/health":
+            super().log_request(code, size)
+
+    def allowed(self):
+        port = self.server.server_port
+        hosts = [f"{h}:{port}" for h in ("localhost", "127.0.0.1")]
+        if self.headers.get("Host") not in hosts or self.headers.get("Origin") not in [
+            None,
+            *("http://" + h for h in hosts),
+        ]:
+            self.send_error(403)
+            return False
+        if (
+            KEY
+            and self.path != "/"
+            and self.headers.get("Authorization") != "Bearer " + KEY
+        ):
+            self.error(401, "API key required")
+            return False
+        return True
+
+    def reply(self, data, code=200, kind="application/json"):
+        if not isinstance(data, bytes):
+            data = chat.compact(data).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+        )
+        self.end_headers()
+        self.wfile.write(data)
+
+    def error(self, code, message):
+        self.reply(
+            {
+                "error": {
+                    "message": str(message),
+                    "type": "invalid_request_error" if code < 500 else "server_error",
+                    "code": code,
+                }
+            },
+            code,
+        )
+
+    def do_GET(self):
+        if not self.allowed():
+            return
+        worker = self.server.worker
+        model = {
+            "id": MODEL,
+            "object": "model",
+            "created": 0,
+            "owned_by": "local",
+            "context_length": worker.ctx,
+        }
+        if self.path == "/":
+            self.reply(
+                (ROOT / "index.html").read_bytes(), kind="text/html; charset=utf-8"
+            )
+        elif self.path == "/health":
+            self.reply(
+                {
+                    "status": worker.status,
+                    "model": MODEL,
+                    "context": worker.ctx,
+                    "last": worker.last,
+                }
+            )
+        elif self.path == "/v1/models":
+            self.reply({"object": "list", "data": [model]})
+        elif self.path == "/v1/models/" + MODEL:
+            self.reply(model)
+        else:
+            self.error(404, "Unknown route")
+
+    def do_POST(self):
+        if not self.allowed():
+            return
+        if (
+            self.path == "/shutdown"
+            and self.headers.get("X-Warp-Control") == "shutdown"
+        ):
+            if self.server.worker.status == "generating":
+                return self.error(409, "Stop generation first")
+            self.reply({"status": "stopping"})
+            self.server.shutdown()
+            return
+        if self.path != "/v1/chat/completions":
+            return self.error(404, "Use /v1/chat/completions")
+        if self.headers.get_content_type() != "application/json":
+            return self.error(415, "Expected application/json")
+        worker = self.server.worker
+        started = False
+
+        def sse(obj):
+            payload = obj if isinstance(obj, str) else chat.compact(obj)
+            self.wfile.write(("data: " + payload + "\n\n").encode())
+
+        def tick():
+            if started:
+                self.wfile.write(b": processing\n\n")
+
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= LIMIT:
+                return self.error(413, "Expected 1 byte to 4 MiB")
+            body = json.loads(self.rfile.read(size))
+            if not isinstance(body, dict):
+                raise TypeError("Expected a JSON object")
+            if body.get("model", MODEL) != MODEL:
+                return self.error(404, "Use model " + MODEL)
+            if (
+                body.get("n", 1) != 1
+                or body.get("response_format", {}).get("type", "text") != "text"
+            ):
+                raise ValueError("Only one text response supported")
+            tools = chat.tools_for(body)
+            chat.prompt(body, tools)
+            stream = body.get("stream", False)
+            if not isinstance(stream, bool) or not isinstance(
+                body.get("stream_options") or {}, dict
+            ):
+                raise TypeError("Invalid streaming options")
+            base = {
+                "id": "chatcmpl-" + uuid.uuid4().hex,
+                "created": int(time.time()),
+                "model": MODEL,
+                "object": "chat.completion.chunk" if stream else "chat.completion",
+            }
+            message = {"role": "assistant", "content": ""}
+
+            def chunk(delta, reason=None):
+                sse(
+                    dict(
+                        **base,
+                        choices=[{"index": 0, "delta": delta, "finish_reason": reason}],
+                    )
+                )
+
+            def emit(delta):
+                if stream:
+                    chunk(delta)
+                elif "tool_calls" in delta:
+                    message["tool_calls"] = [
+                        {k: v for k, v in c.items() if k != "index"}
+                        for c in delta["tool_calls"]
+                    ]
+                    message["content"] = message["content"] or None
+                else:
+                    message["content"] += delta["content"]
+
+            if worker.status in ("loading", "offline"):
+                return self.error(503, "Model " + worker.status)
+            with worker.lock:
+                if worker.status != "ready":
+                    return self.error(503, "Model unavailable")
+                if stream:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    started = True
+                    chunk({"role": "assistant", "content": ""})
+                reason, usage = worker.run(body, tools, emit, tick)
+                if stream:
+                    chunk({}, reason)
+                    if (body.get("stream_options") or {}).get("include_usage"):
+                        sse(dict(**base, choices=[], usage=usage))
+                    sse("[DONE]")
+                else:
+                    self.reply(
+                        dict(
+                            **base,
+                            choices=[
+                                {
+                                    "index": 0,
+                                    "message": message,
+                                    "finish_reason": reason,
+                                }
+                            ],
+                            usage=usage,
+                        )
+                    )
+        except (
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+            RuntimeError,
+            OverflowError,
+        ) as exc:
+            if started:
+                sse({"error": {"message": str(exc)}})
+                sse("[DONE]")
+            else:
+                self.error(400, exc)
+        except (TimeoutError, ConnectionError):
+            pass
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--ctx", type=int, default=32768)
+    parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument("--model")
+    parser.add_argument("--expert-cache", action="store_true")
+    parser.add_argument("--no-browser", action="store_true")
+    args = parser.parse_args()
+    if not 1024 <= args.ctx <= 131072:
+        parser.error("Choose --ctx between 1024 and 131072")
+    ThreadingHTTPServer.allow_reuse_address = False
+    try:
+        httpd = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    except OSError:
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", args.port, timeout=3)
+        conn.request("GET", "/health", headers={"Authorization": "Bearer " + KEY})
+        info = json.load(conn.getresponse())
+        if info.get("model") != MODEL:
+            raise
+        print("Server already running with context", info["context"])
+        if not args.no_browser:
+            webbrowser.open(f"http://127.0.0.1:{args.port}/")
+        raise SystemExit(0)
+    with httpd as server:
+        server.worker = Worker(args)
+        url = f"http://127.0.0.1:{args.port}/"
+        print(url, flush=True)
+        if not args.no_browser:
+            webbrowser.open(url)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.worker.proc.terminate()

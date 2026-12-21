@@ -4,6 +4,8 @@ An experimental Windows text runner for the 22,749,880,640-byte `Cyber-Tiel-Code
 
 ## Quick start
 
+For web chat, the OpenAI-compatible server and the Pi or OpenCode launchers, see [Local chat and coding](SERVER.md).
+
 The test machine is an i7-7820HQ with 32 GiB RAM and an 8 GiB Quadro P4000. The executable requires AVX2, F16C and compute capability 6.1. Build on the target machine because the compiler uses native CPU instructions. Use the Windows NVIDIA driver, the GNU Rust toolchain, w64devkit and Python 3. The build fetches NVIDIA NVRTC 12.6 if absent.
 
 From the repository root in PowerShell, run
@@ -189,6 +191,6 @@ The script loads both CUDA modules, uses the same random inputs, warms up each p
 - Prompt chunks of at least 192 tokens stream each offloaded projection once per layer. A per-expert queue maps each selection back to its token and rank. CUDA tiles multiply up to 32 selections by 64 output rows via DP4A. The 210 MiB staging area and idle projection buffers double as attention workspace. Shorter chunks use the AVX2 workers for offloaded experts. The workers group up to four selections per expert and merge them in rank order.
 - Full attention batches sixteen query positions and eight query heads per KV head, with causal masking and FP32 softmax. The recurrent layers keep each state row in registers while scanning the chunk in order. Both paths populate the same cache used for generation.
 - Generation uses CUDA graphs between CPU expert calls. Windows above 8,192 positions use grouped attention to read the same key/value tile once for eight heads. The prompt path uses 32-element activation scales for GPU expert products. Decode retains the original CPU and GPU expert arithmetic. Output text can change with batch size or placement.
-- The implementation uses a plain non-thinking chat envelope and byte-level BPE. It does not interpret the complete model template. Unicode segmentation can differ from other tokenizers. There is no MTP draft execution, multimodal processing, tool calling, API server, or web app in this branch.
+- The implementation uses a plain non-thinking chat envelope and byte-level BPE. It does not interpret the complete model template. Unicode segmentation can differ from other tokenizers. The server adds a tool-aware envelope for text chat. MTP draft execution and multimodal input remain unsupported.
 
 Architecture references include [Qwen 3.5 MoE](https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen3_5_moe/modeling_qwen3_5_moe.py) and the [GGUF conversion conventions for tiled value heads](https://github.com/ggml-org/llama.cpp/blob/master/conversion/qwen.py).

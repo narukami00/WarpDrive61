@@ -1,0 +1,135 @@
+//! Private pipe protocol. A request is a length-prefixed UTF-8 prompt with
+//! explicit control tokens. Only the HTTP adapter inserts these boundaries.
+use crate::engine::Engine;
+use std::{
+    io::{self, BufRead, Write},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc,
+    },
+    time::Instant,
+};
+
+fn encode(e: &Engine, prompt: &str) -> Vec<u32> {
+    let mut ids = vec![];
+    for (i, part) in prompt.split('\x01').enumerate() {
+        let text = if i == 0 {
+            part
+        } else {
+            ids.push(match part.as_bytes()[0] {
+                b'S' => 248045,
+                b'E' => 248046,
+                b'T' => 248068,
+                b'F' => 248069,
+                b'C' => 248058,
+                b'D' => 248059,
+                b'R' => 248066,
+                b'Z' => 248067,
+                _ => panic!("invalid control"),
+            });
+            &part[1..]
+        };
+        ids.extend(e.model.vocab.encode(text));
+    }
+    ids
+}
+
+pub fn serve(mut e: Engine) {
+    let cancel = Arc::new(AtomicUsize::new(0));
+    let flag = cancel.clone();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = io::stdin().lock();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            let mut fields = line.split_whitespace().map(|v| v.parse::<usize>().unwrap());
+            let seq = fields.next().unwrap();
+            let Some(limit) = fields.next() else {
+                flag.store(seq, Ordering::Relaxed);
+                continue;
+            };
+            let mut data = vec![0; fields.next().unwrap()];
+            io::Read::read_exact(&mut reader, &mut data).unwrap();
+            if tx
+                .send((seq, limit, String::from_utf8(data).unwrap()))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let mut out = io::stdout().lock();
+    writeln!(out, "ready {}", e.ctx).unwrap();
+    let mut history = String::new();
+    let mut pos = 0;
+    for (seq, limit, prompt) in rx {
+        let reuse = pos > 0 && prompt.len() > history.len() && prompt.starts_with(&history);
+        let suffix = if reuse {
+            &prompt[history.len()..]
+        } else {
+            &prompt
+        };
+        let ids = encode(&e, suffix);
+        let cached = if reuse { pos } else { 0 };
+        if cached + ids.len() >= e.ctx || ids.is_empty() {
+            writeln!(out, "overflow {}", cached + ids.len()).unwrap();
+            continue;
+        }
+        writeln!(out, "begin {} {}", cached + ids.len(), cached).unwrap();
+        if !reuse {
+            e.reset();
+            pos = 0
+        }
+        let stopped = || cancel.load(Ordering::Relaxed) == seq;
+        let start = Instant::now();
+        let mut id = 248046;
+        let mut done = 0;
+        while done < ids.len() && !stopped() {
+            let left = ids.len() - done;
+            let count = left.div_ceil(left.div_ceil(e.batch));
+            id = e.prefill(&ids[done..done + count], pos, count == left, false);
+            done += count;
+            pos += count;
+            writeln!(out, "progress {pos}").unwrap();
+        }
+        let pre = start.elapsed().as_secs_f64();
+        let start = Instant::now();
+        let n = limit.min(e.ctx - pos);
+        e.start_decode(pos, n, false);
+        let mut generated = vec![];
+        let mut steps = 0;
+        while steps < n && !matches!(id, 248044..=248046) && !stopped() {
+            let bytes = e.model.vocab.bytes(id);
+            generated.extend_from_slice(bytes);
+            write!(out, "token ").unwrap();
+            for b in bytes {
+                write!(out, "{b:02x}").unwrap();
+            }
+            writeln!(out).unwrap();
+            id = e.step(id, pos, true);
+            steps += 1;
+            pos += 1;
+        }
+        e.finish_decode();
+        history = prompt;
+        if stopped() {
+            pos = 0
+        } else {
+            history.push_str(
+                &String::from_utf8_lossy(&generated)
+                    .replace("<tool_call>", "\x01C")
+                    .replace("</tool_call>", "\x01D"),
+            );
+        }
+        writeln!(
+            out,
+            "end {steps} {} {pre:.5} {:.5}",
+            usize::from(steps == n),
+            start.elapsed().as_secs_f64()
+        )
+        .unwrap();
+    }
+}

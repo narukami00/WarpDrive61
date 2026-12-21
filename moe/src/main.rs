@@ -3,6 +3,7 @@ mod expert;
 mod gguf;
 mod gpu;
 mod token;
+mod worker;
 use std::{
     io::{self, Write},
     path::PathBuf,
@@ -24,8 +25,10 @@ fn main() {
     let mut probes: Vec<usize> = vec![];
     let mut mode = engine::DecodeMode::None;
     let mut profile = false;
+    let mut worker = false;
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--worker" => worker = true,
             "--batch" => {
                 batches = args
                     .next()
@@ -151,6 +154,9 @@ fn main() {
         e.model.warm();
     }
     eprintln!("Prepared in {:.2}s.", start.elapsed().as_secs_f64());
+    if worker {
+        return worker::serve(e);
+    }
     let chat = prompt.is_none();
     let mut pos = 0;
     if chat {

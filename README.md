@@ -2,6 +2,10 @@
 
 A Rust and CUDA inference engine for the NVIDIA Quadro P4000. The target is a Windows laptop with 8 GiB of Pascal VRAM, four CPU cores and 32 GiB of RAM. The runner reads GGUF directly and uses the CUDA driver API. It has no runtime dependency on llama.cpp.
 
+## Chat and coding
+
+After building, double-click `start-pascal-server.bat` for [local web chat](http://127.0.0.1:8787/) or `start-pascal-code.bat` to pick a project for Pi. Pass `--opencode` to use OpenCode. The compact profiles can edit files directly. See [setup, API examples and benchmark results](moe/SERVER.md).
+
 ## Cyber-Tiel-Coder 35B A3B
 
 This branch contains the [hybrid CPU and CUDA runner](moe/README.md) for the specific Qwen 3.5 MoE UD-Q4_K_XL file. The [dense baseline](https://github.com/narukami00/WarpDrive61/tree/gemma-p4000) remains available separately.

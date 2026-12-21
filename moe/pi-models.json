@@ -1,0 +1,22 @@
+{
+  "providers": {
+    "warp": {
+      "baseUrl": "http://127.0.0.1:8787/v1",
+      "api": "openai-completions",
+      "apiKey": "local",
+      "models": [
+        {
+          "id": "cyber-tiel",
+          "name": "Cyber-Tiel · WarpDrive61",
+          "reasoning": false,
+          "contextWindow": 32768,
+          "maxTokens": 4096,
+          "compat": {
+            "supportsDeveloperRole": false,
+            "supportsStore": false
+          }
+        }
+      ]
+    }
+  }
+}
