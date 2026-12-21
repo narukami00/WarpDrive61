@@ -110,13 +110,18 @@ def prompt(body, tools, prior=None):
             )
         elif role == "assistant":
             calls = m.get("tool_calls") or []
+            saved_thought = ""
             if calls:
                 key = compact(calls)
-                raw = prior.get(key) if prior else None
+                saved_thought, raw = prior.get(key, ("", None)) if prior else ("", None)
+                if raw and text and not raw.startswith(text + "\x01C"):
+                    saved_thought, raw = "", None
                 text = raw or (text + "\n".join(map(format_call, calls)))
             prefix = ASSISTANT
-            if m.get("reasoning_content"):
-                prefix = THINK + clean(m["reasoning_content"]) + "\x01F"
+            if m.get("reasoning_content") or saved_thought:
+                prefix = (
+                    THINK + clean(m.get("reasoning_content") or saved_thought) + "\x01F"
+                )
             parts.append(prefix + text + END)
         elif role == "tool":
             parts.append(START + "user\n\x01R\n" + text + "\n\x01Z" + END)

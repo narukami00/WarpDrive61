@@ -13,7 +13,9 @@ Double-click `start-pascal-server.bat` at the repository root. It opens [the loc
 
 ### Reasoning and canvas
 
-- Select **Reason** before sending. Direct answers remain the default. Thinking uses the reply token budget. The timer runs during reasoning and a collapsible section shows the local model's reasoning when it answers. Reasoning stays in browser history and is included in later requests. Conversation Markdown exports omit it.
+- Select **Reason** before sending. Direct answers remain the default. The live panel opens as Cyber-Tiel emits reasoning and folds at the start of its answer. Click the heading to reopen it. Reasoning stays in browser history, counts toward context and is omitted from Markdown exports. The model line shows prompt processing, reasoning and writing progress. While another client uses the worker, chat shows its progress without displaying the client's text.
+- Click the budget next to **Reason** or open Settings. Auto uses 1/32 of the context window, bounded to 64–2,048 tokens. The engine further limits any setting to one third of the available reply space, rounded down after reserving one token. The budget includes the closing token. For a fresh 32,768-token window this gives 158 thinking tokens for a 476-token reply or 1,024 for a 15,000-token reply. At the cap the engine inserts the closing token and continues decoding. Output can still reach the total reply limit.
+- Click the context counter or **Compact context** after two exchanges. Review and edit the local summary or **Restore full history**. Recent messages stay verbatim and the original transcript remains visible. Automatic compaction checks actual token counts before sending from turn three, near 80% usage or sooner for large reply reservations. Toggle it per chat in Settings. Summaries can lose details and break prefix reuse. A single oversized attachment or very long recent exchange can still exceed the window.
 - Fenced code blocks have **Copy**, **Save** and **Preview** or **Open**. The language tag determines the filename and view. Standalone SVG and HTML documents are also detected. Use the book icon under an answer to render the whole response as Markdown.
 - Canvas opens beside chat on wide screens. Switch between Preview and Source, edit text, reset, rename downloads or expand the panel. Download edits before closing or opening another block. Changes stay in the canvas and do not alter the chat.
 - SVG has checkerboard and dark backgrounds plus PNG export. Markdown handles headings, lists, tables, quotes, emphasis and fenced code. JSON gets formatted. CSV and TSV display as tables.
@@ -42,6 +44,14 @@ Double-click `start-pascal-code.bat` and select a trusted folder, or pass a fold
 **The harness can directly change files.** Use a trusted project with a recoverable working tree and inspect the diff. The profiles are conveniences, not sandboxes. **Codex can run shell commands** under its workspace-write sandbox. The other compact profiles request file tools. Review the permissions in your client. Project configurations may still affect harness behavior.
 
 Pi is the default. Its profile enables read, edit and write and skips extension, skill, MCP, template and context-file discovery. Add `--project-context` for Pi to load project instructions such as AGENTS.md. OpenCode runs standalone with a local provider and a restrictive permission list. Oh My Pi uses a short system prompt, read and write, with a five-minute cap on one-shot tasks. Codex uses the local Responses endpoint and an isolated CODEX_HOME. The CLI may warn about fallback model metadata. Runtime profiles use `moe/target` and process environment overrides. The launcher leaves existing global configuration files alone.
+
+All four launcher profiles use automatic reasoning by default. Set `--reasoning-budget 384` to reduce time spent thinking on each request, or `--reasoning-budget off` for direct responses. These limits apply per generation. A multi-step agent can still fill its history, so use the harness's own session compaction when needed.
+
+For a new single-page prototype, try Pi or OMP with `--html` in an existing project folder. This disables tools, checks for a complete HTML document and writes a new `index.html` without overwriting an existing file. Inspect generated code before running it. The check cannot verify behavior or safety.
+
+```powershell
+.\start-pascal-code.bat "D:\projects\demo" --omp --html --reasoning-budget 384 --prompt "Make an interactive piano with eight keys"
+```
 
 ### Real coding check
 
@@ -73,7 +83,8 @@ $body = @{
 - POST `/v1/chat/completions` supports plain JSON and SSE, `stream_options.include_usage`, text messages, `stop`, `max_tokens` or `max_completion_tokens`, and function tools. The request body limit is 4 MiB.
 - Pass tool definitions and return the assistant message with its tool calls followed by tool results using role `tool` and matching `tool_call_id`. The server converts model XML to structured calls and leaves execution to the client. Validate arguments and permissions before running a tool. Required or named tool choice uses prompting and validation, without constrained decoding.
 - Send the full history each turn. A single worker serializes requests. It reuses only an exact continuation of the latest rendered history. Switching conversations, changing system instructions or cancelling can require a fresh prefill. The usage field `prompt_tokens_details.cached_tokens` reports reuse.
-- Optional `enable_thinking: true` on Chat Completions opens the native thinking section. Read `reasoning_content` separately from `content` in messages or streaming deltas. Preserve it for prefix reuse. Usage includes `completion_tokens_details.reasoning_tokens`.
+- Optional `enable_thinking: true` on Chat Completions opens the native thinking section. Read `reasoning_content` separately from `content` in messages or streaming deltas. Preserve it for prefix reuse. Set `reasoning_budget` to `"auto"` or a positive integer up to 131072. Usage includes `completion_tokens_details.reasoning_tokens`, `reasoning_budget` and `reasoning_capped`. Add `warp_progress: true` to streaming chat requests for `delta.warp_progress` prompt counters. POST `/v1/token-count` with chat `messages` and `enable_thinking` counts a text-only chat prompt without advancing model state.
+- Coding profiles use `/reason/auto/v1`, `/reason/off/v1` or `/reason/384/v1` as their base URL. The server handles reasoning internally for those routes and sends the client the answer and tool calls.
 - POST `/v1/responses` implements a stateless text subset for local coding clients. Send full input history including function calls and outputs. It returns text or calls as JSON or streamed events. There is no stored response retrieval, hosted tool execution or `previous_response_id` chaining.
 - Greedy decoding only. Sampling options are ignored. No input images, structured JSON mode, embeddings or multiple choices. Chat rendering supports common inline Markdown and fenced code. The UI is for text chat, while CLI harnesses handle agent loops.
 

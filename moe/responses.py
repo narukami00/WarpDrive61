@@ -55,16 +55,16 @@ def as_chat(body):
                 if kind == "function_call"
                 else json.dumps({"input": item["input"]})
             )
-            messages.append(
+            # The Responses wire format splits text and calls into separate
+            # items, even for just the newlines after </think>. They belong
+            # to the same generated assistant turn in the native template.
+            if not messages or messages[-1]["role"] != "assistant":
+                messages.append({"role": "assistant"})
+            messages[-1].setdefault("tool_calls", []).append(
                 {
-                    "role": "assistant",
-                    "tool_calls": [
-                        {
-                            "id": item["call_id"],
-                            "type": "function",
-                            "function": {"name": item["name"], "arguments": args},
-                        }
-                    ],
+                    "id": item["call_id"],
+                    "type": "function",
+                    "function": {"name": item["name"], "arguments": args},
                 }
             )
         elif kind in ("function_call_output", "custom_tool_call_output"):

@@ -5,6 +5,7 @@ import codecs
 import json
 import os
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -53,6 +54,15 @@ class Worker:
         self.proc.stdin.write(data)
         self.proc.stdin.flush()
 
+    def count(self, body):
+        data = chat.prompt(body, chat.tools_for(body), self.prior).encode()
+        self.seq += 1
+        self.send(f"{self.seq} 0 {len(data)} 0\n".encode() + data)
+        event, *args = self.lines.get()
+        if event != "count":
+            raise RuntimeError("Tokenizer unavailable")
+        return int(args[0])
+
     def run(self, body, tools, emit, tick):
         data = chat.prompt(body, tools, self.prior).encode()
         n = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
@@ -65,11 +75,20 @@ class Worker:
             not isinstance(s, str) or not s for s in stops
         ):
             raise ValueError("Invalid stop sequences")
+        thinking = chat.thinking(body)
+        budget = body.get("reasoning_budget", "auto") if thinking else 0
+        if budget == "auto":
+            budget = 2**64 - 1
+        elif type(budget) is not int or not int(thinking) <= budget <= 131072:
+            raise ValueError("Use auto or a positive reasoning budget")
+        if thinking and n < 4:
+            raise ValueError("Reasoning needs at least four reply tokens")
         self.seq += 1
         self.status = "generating"
-        self.send(f"{self.seq} {n} {len(data)}\n".encode() + data)
+        self.send(f"{self.seq} {n} {len(data)} {budget}\n".encode() + data)
         dec = codecs.getincrementaldecoder("utf-8")("replace")
-        thinking = chat.thinking(body)
+        forced = False
+        thought = ""
         thought_tokens = 0
         raw = ""
         sent = 0
@@ -92,23 +111,41 @@ class Worker:
                         f"Prompt uses {args[0]} tokens, context is {self.ctx}"
                     )
                 if event == "begin":
-                    total, cached = map(int, args)
-                    self.last = {"prompt": total, "cached": cached, "processed": cached}
+                    total, cached, cap, available = map(int, args)
+                    self.last = {
+                        "prompt": total,
+                        "cached": cached,
+                        "processed": cached,
+                        "budget": cap,
+                        "available": available,
+                        "generated": 0,
+                        "reasoning": 0,
+                    }
+                    if body.get("warp_progress"):
+                        emit({"warp_progress": dict(self.last)})
                     print(
                         f"Prompt {total}, reused {cached}, tools {list(tools)}",
                         flush=True,
                     )
                 elif event == "progress":
                     self.last["processed"] = int(args[0])
+                    if body.get("warp_progress"):
+                        emit({"warp_progress": dict(self.last)})
                     tick()
+                elif event == "forced":
+                    forced = True
                 elif event == "token" and not stopped:
+                    self.last["generated"] += 1
                     piece = dec.decode(bytes.fromhex(args[0]))
                     if thinking:
                         thought_tokens += 1
+                        self.last["reasoning"] = thought_tokens
                         if piece == "</think>":
                             thinking = False
                         elif piece:
-                            emit({"reasoning_content": piece})
+                            thought += piece
+                            if not body.get("_harness"):
+                                emit({"reasoning_content": piece})
                         continue
                     raw += piece
                     stop = min((raw.index(s) for s in stops if s in raw), default=None)
@@ -129,16 +166,30 @@ class Worker:
                     steps, length = map(int, args[:2])
                     pre, decode = map(float, args[2:])
                     break
+            self.last.update(
+                completion=steps,
+                reasoning_capped=forced,
+                prefill_s=pre,
+                decode_s=decode,
+                tok_s=round(steps / max(decode, 0.001), 2),
+                calls=[],
+            )
             reason = "length" if length and not stopped else "stop"
             calls = []
             if tools and marker in raw and not length and not stopped:
-                calls = chat.parse_calls(raw, tools)
-                if not calls or raw.count(marker) != len(calls):
-                    raise ValueError("Incomplete model tool call")
+                try:
+                    calls = chat.parse_calls(raw, tools)
+                    if not calls or raw.count(marker) != len(calls):
+                        raise ValueError("Incomplete model tool call")
+                except (ValueError, TypeError, KeyError):
+                    self.last["tool_error"] = True
+                    print(chat.compact(self.last), flush=True)
+                    raise
             if calls:
                 reason = "tool_calls"
-                self.prior[chat.compact(calls)] = raw.replace(marker, "\x01C").replace(
-                    "</tool_call>", "\x01D"
+                self.prior[chat.compact(calls)] = (
+                    thought,
+                    raw.replace(marker, "\x01C").replace("</tool_call>", "\x01D"),
                 )
                 if len(self.prior) > 32:
                     self.prior.pop(next(iter(self.prior)))
@@ -150,17 +201,13 @@ class Worker:
             usage = {
                 "prompt_tokens": total,
                 "completion_tokens": steps,
+                "reasoning_budget": cap,
+                "reasoning_capped": forced,
                 "completion_tokens_details": {"reasoning_tokens": thought_tokens},
                 "total_tokens": total + steps,
                 "prompt_tokens_details": {"cached_tokens": cached},
             }
-            self.last.update(
-                completion=steps,
-                prefill_s=pre,
-                decode_s=decode,
-                tok_s=round(steps / max(decode, 0.001), 2),
-                calls=[c["function"]["name"] for c in calls],
-            )
+            self.last["calls"] = [c["function"]["name"] for c in calls]
             print(chat.compact(self.last), flush=True)
             return reason, usage
         finally:
@@ -245,9 +292,11 @@ class Handler(BaseHTTPRequestHandler):
                     "last": worker.last,
                 }
             )
-        elif self.path == "/v1/models":
+        elif re.fullmatch(r"(?:/reason/(?:auto|off|[0-9]{1,6}))?/v1/models", self.path):
             self.reply({"object": "list", "data": [model]})
-        elif self.path == "/v1/models/" + MODEL:
+        elif re.fullmatch(
+            r"(?:/reason/(?:auto|off|[0-9]{1,6}))?/v1/models/" + MODEL, self.path
+        ):
             self.reply(model)
         else:
             self.error(404, "Unknown route")
@@ -264,8 +313,14 @@ class Handler(BaseHTTPRequestHandler):
             self.reply({"status": "stopping"})
             self.server.shutdown()
             return
+        route = re.fullmatch(r"/reason/(auto|off|[0-9]{1,6})(/v1/.*)", self.path)
+        if route:
+            self.path = route[2]
         is_responses = self.path == "/v1/responses"
-        if not is_responses and self.path != "/v1/chat/completions":
+        if not is_responses and self.path not in (
+            "/v1/chat/completions",
+            "/v1/token-count",
+        ):
             return self.error(404, "Use /v1/chat/completions")
         if self.headers.get_content_type() != "application/json":
             return self.error(415, "Expected application/json")
@@ -289,6 +344,19 @@ class Handler(BaseHTTPRequestHandler):
                 raise TypeError("Expected a JSON object")
             if is_responses:
                 body, custom = responses.as_chat(body)
+            body["_harness"] = bool(route)
+            if route:
+                body["enable_thinking"] = route[1] != "off"
+                body["reasoning_budget"] = (
+                    int(route[1]) if route[1].isdigit() else "auto"
+                )
+            if self.path == "/v1/token-count":
+                with worker.lock:
+                    if worker.status != "ready":
+                        return self.error(503, "Model unavailable")
+                    return self.reply(
+                        {"tokens": worker.count(body), "context": worker.ctx}
+                    )
             if body.get("model", MODEL) != MODEL:
                 return self.error(404, "Use model " + MODEL)
             if (
@@ -299,6 +367,8 @@ class Handler(BaseHTTPRequestHandler):
             tools = chat.tools_for(body)
             chat.prompt(body, tools)
             stream = body.get("stream", False)
+            if not stream or route or is_responses:
+                body["warp_progress"] = False
             if not isinstance(stream, bool) or not isinstance(
                 body.get("stream_options") or {}, dict
             ):

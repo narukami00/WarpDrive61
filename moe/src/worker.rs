@@ -34,6 +34,18 @@ fn encode(e: &Engine, prompt: &str) -> Vec<u32> {
     ids
 }
 
+// Budget includes the closing token. Keep at least two thirds of the
+// actual reply window for content, even near the context boundary.
+fn budget(ctx: usize, available: usize, requested: usize) -> usize {
+    let ceiling = available.saturating_sub(1) / 3;
+    let desired = if requested == usize::MAX {
+        (ctx / 32).clamp(64, 2048)
+    } else {
+        requested
+    };
+    desired.min(ceiling)
+}
+
 pub fn serve(mut e: Engine) {
     let cancel = Arc::new(AtomicUsize::new(0));
     let flag = cancel.clone();
@@ -52,9 +64,10 @@ pub fn serve(mut e: Engine) {
                 continue;
             };
             let mut data = vec![0; fields.next().unwrap()];
+            let requested = fields.next().unwrap();
             io::Read::read_exact(&mut reader, &mut data).unwrap();
             if tx
-                .send((seq, limit, String::from_utf8(data).unwrap()))
+                .send((seq, limit, requested, String::from_utf8(data).unwrap()))
                 .is_err()
             {
                 break;
@@ -65,7 +78,7 @@ pub fn serve(mut e: Engine) {
     writeln!(out, "ready {}", e.ctx).unwrap();
     let mut history = String::new();
     let mut pos = 0;
-    for (seq, limit, prompt) in rx {
+    for (seq, limit, requested, prompt) in rx {
         let reuse = pos > 0 && prompt.len() > history.len() && prompt.starts_with(&history);
         let suffix = if reuse {
             &prompt[history.len()..]
@@ -74,11 +87,22 @@ pub fn serve(mut e: Engine) {
         };
         let ids = encode(&e, suffix);
         let cached = if reuse { pos } else { 0 };
+        let total = cached + ids.len();
+        if limit == 0 {
+            writeln!(out, "count {total}").unwrap();
+            continue;
+        }
         if cached + ids.len() >= e.ctx || ids.is_empty() {
             writeln!(out, "overflow {}", cached + ids.len()).unwrap();
             continue;
         }
-        writeln!(out, "begin {} {}", cached + ids.len(), cached).unwrap();
+        let n = limit.min(e.ctx - total);
+        let cap = budget(e.ctx, n, requested);
+        if requested > 0 && cap == 0 {
+            writeln!(out, "overflow {total}").unwrap();
+            continue;
+        }
+        writeln!(out, "begin {total} {cached} {cap} {n}").unwrap();
         if !reuse {
             e.reset();
             pos = 0
@@ -97,11 +121,23 @@ pub fn serve(mut e: Engine) {
         }
         let pre = start.elapsed().as_secs_f64();
         let start = Instant::now();
-        let n = limit.min(e.ctx - pos);
+        let mut reasoning = cap > 0;
         e.start_decode(pos, n, false);
         let mut generated = vec![];
         let mut steps = 0;
-        while steps < n && !matches!(id, 248044..=248046) && !stopped() {
+        while steps < n && !stopped() {
+            if reasoning && id != 248069 && (steps + 1 >= cap || matches!(id, 248044..=248046)) {
+                // Feed the boundary through the model, preserving its recurrent state.
+                id = 248069;
+                writeln!(out, "forced").unwrap();
+            }
+            if matches!(id, 248044..=248046) {
+                break;
+            }
+            if id == 248069 {
+                reasoning = false;
+            }
+
             let bytes = e.model.vocab.bytes(id);
             generated.extend_from_slice(bytes);
             write!(out, "token ").unwrap();
@@ -132,5 +168,18 @@ pub fn serve(mut e: Engine) {
             start.elapsed().as_secs_f64()
         )
         .unwrap();
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reserves_answer_space() {
+        assert_eq!(budget(32768, 15000, usize::MAX), 1024);
+        assert_eq!(budget(102400, 15000, usize::MAX), 2048);
+        assert_eq!(budget(32768, 476, 8192), 158);
+        assert_eq!(budget(32768, 61, 512), 20);
+        assert_eq!(budget(32768, 2, 512), 0);
+        assert_eq!(budget(32768, 5000, 0), 0);
     }
 }

@@ -2,7 +2,9 @@ import json
 import unittest
 
 import chat
+import coding
 import responses
+import server
 
 TOOLS = {
     "probe": {
@@ -85,6 +87,75 @@ class ReasoningAndResponses(unittest.TestCase):
         with self.assertRaises(TypeError):
             chat.prompt({**body, "enable_thinking": "false"}, {})
 
+    def test_tool_reasoning_reuse(self):
+        call = {"function": {"name": "probe", "arguments": '{"text":"ok"}'}}
+        raw = chat.format_call(call)
+        saved = {chat.compact([call]): ("plan", raw)}
+        body = {
+            "enable_thinking": True,
+            "messages": [
+                {"role": "assistant", "tool_calls": [call]},
+                {"role": "tool", "content": "done"},
+            ],
+        }
+        self.assertTrue(
+            chat.prompt(body, {}, saved).startswith(
+                chat.THINK + "plan\x01F" + raw + chat.END
+            )
+        )
+        self.assertNotIn("plan", chat.prompt(body, TOOLS))
+
+    def test_response_call_keeps_exact_prefix_after_whitespace(self):
+        spec = {"type": "function", **TOOLS["probe"]}
+        body = {"input": [{"role": "user", "content": "test"}], "tools": [spec]}
+        first, _ = responses.as_chat(body)
+        first["enable_thinking"] = True
+        expected = chat.prompt(first, TOOLS)
+        raw = "\n\n<tool_call>\n<function=probe>\n<parameter=text>\nok\n</parameter>\n</function>\n</tool_call>"
+        calls = chat.parse_calls(raw, TOOLS)
+        encoded = raw.replace("<tool_call>", "\x01C").replace("</tool_call>", "\x01D")
+        prior = {chat.compact(calls): ("plan", encoded)}
+        response = responses.Response("cyber-tiel", set(), None)
+        response.emit({"content": "\n\n"})
+        response.emit({"tool_calls": calls})
+        body["input"].extend(response.data["output"])
+        body["input"].append(
+            {
+                "type": "function_call_output",
+                "call_id": calls[0]["id"],
+                "output": "done",
+            }
+        )
+        second, _ = responses.as_chat(body)
+        second["enable_thinking"] = True
+        self.assertTrue(
+            chat.prompt(second, TOOLS, prior).startswith(
+                expected + "plan\x01F" + encoded + chat.END
+            )
+        )
+        second["messages"][1]["content"] = "edited"
+        self.assertNotIn("plan", chat.prompt(second, TOOLS, prior))
+
+    def test_budget_validation(self):
+        worker = server.Worker.__new__(server.Worker)
+        worker.prior = {}
+        for value in (True, 0, -2, 999999, "384", None):
+            body = {
+                "enable_thinking": True,
+                "reasoning_budget": value,
+                "messages": [{"role": "user", "content": "hello"}],
+            }
+            with self.assertRaises(ValueError):
+                worker.run(body, {}, None, None)
+
+    def test_html_only(self):
+        doc = "<!doctype html>\n<html><body>Hi</body></html>"
+        self.assertEqual(coding.html_document("```html\n" + doc + "\n```"), doc)
+        self.assertEqual(coding.html_document(doc), doc)
+        for bad in ("<html>cut", "preamble" + doc, doc + doc):
+            with self.assertRaises(ValueError):
+                coding.html_document(bad)
+
     def test_response_stream(self):
         events = []
         r = responses.Response(
@@ -130,6 +201,8 @@ class ReasoningAndResponses(unittest.TestCase):
                 ],
             }
         )
+        self.assertEqual(len(req["messages"]), 3)
+        self.assertEqual(req["messages"][-2]["content"], "hello world")
         self.assertEqual(req["messages"][-1]["content"], "42")
         self.assertEqual(req["messages"][-2]["tool_calls"][0]["id"], "call_1")
 

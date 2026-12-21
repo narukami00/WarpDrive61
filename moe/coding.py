@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -11,6 +12,23 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 KEY = os.getenv("WARP_API_KEY") or "local"
+HTML_PROMPT = (
+    "Create a complete, self-contained HTML document. You have no tools. "
+    "Return only the document from <!doctype html> to </html>. "
+    "The launcher saves it as index.html. No placeholders, commentary or external resources."
+)
+
+
+def html_document(output):
+    match = re.fullmatch(
+        r"\s*(?:```(?:html)?\s*)?((?:<!doctype\s+html>\s*)?<html\b[^>]*>.*?</html>)"
+        r"\s*(?:```)?\s*",
+        output,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not match or len(re.findall(r"</html>", output, re.IGNORECASE)) != 1:
+        raise ValueError("Expected a single complete HTML document")
+    return match[1]
 
 
 def ready():
@@ -41,11 +59,32 @@ def main():
         engines.add_argument(flag, action="store_true")
     parser.add_argument("--prompt", help="Run one task and exit")
     parser.add_argument(
+        "--html",
+        action="store_true",
+        help="Pi/OMP only. Save a tool-free answer as a new index.html",
+    )
+    parser.add_argument(
         "--project-context",
         action="store_true",
         help="Enable Pi project instruction discovery",
     )
+    parser.add_argument(
+        "--reasoning-budget",
+        default="auto",
+        help="auto, off, or maximum reasoning tokens per model request",
+    )
     args = parser.parse_args()
+    if args.html and (not args.prompt or args.opencode or args.codex):
+        parser.error("--html requires --prompt and Pi or OMP")
+    value = args.reasoning_budget
+    if value not in ("auto", "off") and not (
+        value.isascii()
+        and value.isdigit()
+        and len(value) <= 6
+        and 0 < int(value) <= 131072
+    ):
+        parser.error("Expected auto, off or 1..131072")
+    base = f"http://127.0.0.1:8787/reason/{value}/v1"
     folder = args.project
     if not folder:
         from tkinter.filedialog import askdirectory
@@ -59,6 +98,9 @@ def main():
     folder = folder.resolve(strict=True)
     if not folder.is_dir():
         sys.exit("Expected a project directory")
+    destination = folder / "index.html"
+    if args.html and destination.exists():
+        sys.exit("index.html already exists. Choose a different folder.")
     binary = (
         "codex.exe"
         if args.codex
@@ -95,7 +137,9 @@ def main():
     print(
         "Project:",
         folder,
-        "\nFile tools may change files directly. Review the diff before keeping changes.",
+        "\nCreating index.html without tools. Review before running."
+        if args.html
+        else "\nFile tools may change files directly. Review the diff before keeping changes.",
         flush=True,
     )
     env = os.environ.copy()
@@ -104,6 +148,7 @@ def main():
         config.mkdir(exist_ok=True)
         options = json.loads((ROOT / "pi-models.json").read_text(encoding="utf8"))
         provider = options["providers"]["warp"]
+        provider["baseUrl"] = base
         provider["models"][0]["contextWindow"] = info["context"]
         if os.getenv("WARP_API_KEY"):
             provider["apiKey"] = "WARP_API_KEY"
@@ -115,10 +160,11 @@ def main():
             "warp/cyber-tiel",
             "--offline",
             "--no-tools",
-            "--tools",
-            "read,write",
+            *([] if args.html else ["--tools", "read,write"]),
             "--system-prompt",
-            "You are a concise coding assistant. Use read to inspect files and write for complete file replacements. Use only the listed tools and return a brief summary when done.",
+            HTML_PROMPT
+            if args.html
+            else "You are a concise coding assistant. Use read to inspect files and write for complete file replacements. Use only the listed tools and return a brief summary when done.",
             "--no-skills",
             "--no-extensions",
         ]
@@ -129,7 +175,12 @@ def main():
         config.mkdir(exist_ok=True)
         env["CODEX_HOME"] = str(config)
         (config / "instructions.md").write_text(
-            "You are a coding assistant. Use available tools to make the requested changes in the current project. Prefer apply_patch. Verify the result.",
+            "You are a coding assistant working on Windows in PowerShell. "
+            "Use available tools to make the requested changes in the project. "
+            "Prefer apply_patch when listed. For whole files use a PowerShell "
+            "literal here-string (@' on its own line, content, then '@ at the "
+            "start of a new line) piped to Set-Content -Encoding utf8 -LiteralPath. "
+            "Bash heredocs (<<EOF) do not work. Respect task limits on commands and checks.",
             encoding="utf8",
         )
         auth = 'env_key="WARP_API_KEY"' if os.getenv("WARP_API_KEY") else ""
@@ -140,7 +191,7 @@ model_context_window={info["context"]}
 model_instructions_file="instructions.md"
 [model_providers.warp]
 name="WarpDrive61"
-base_url="http://127.0.0.1:8787/v1"
+base_url="{base}"
 wire_api="responses"
 request_max_retries=0
 stream_max_retries=0
@@ -160,6 +211,7 @@ sandbox="unelevated"
         options = json.loads(
             (ROOT / "opencode.json.example").read_text(encoding="utf8")
         )
+        options["provider"]["warp"]["options"]["baseURL"] = base
         options["provider"]["warp"]["models"]["cyber-tiel"]["limit"]["context"] = info[
             "context"
         ]
@@ -191,6 +243,7 @@ sandbox="unelevated"
         config.mkdir(exist_ok=True)
         options = json.loads((ROOT / "pi-models.json").read_text(encoding="utf8"))
         provider = options["providers"]["warp"]
+        provider["baseUrl"] = base
         provider["models"][0]["contextWindow"] = info["context"]
         if os.getenv("WARP_API_KEY"):
             provider["apiKey"] = "WARP_API_KEY"
@@ -206,8 +259,11 @@ sandbox="unelevated"
             "--no-mcp",
             "--no-skills",
             "--no-prompt-templates",
-            "--tools",
-            "read,edit,write",
+            *(
+                ["--no-tools", "--system-prompt", HTML_PROMPT]
+                if args.html
+                else ["--tools", "read,edit,write"]
+            ),
         ]
         if not args.project_context:
             cmd.append("--no-context-files")
@@ -225,6 +281,20 @@ sandbox="unelevated"
         cmd[:1] = ["node", manifest.parent / entry]
     if args.prompt:
         cmd.append(args.prompt)
+    if args.html:
+        result = subprocess.run(
+            cmd, cwd=folder, env=env, stdout=subprocess.PIPE, check=False
+        )
+        if result.returncode:
+            sys.exit(result.returncode)
+        try:
+            document = html_document(result.stdout.decode("utf8"))
+            with destination.open("x", encoding="utf8", newline="\n") as f:
+                f.write(document)
+        except (ValueError, OSError) as exc:
+            sys.exit(str(exc))
+        print("Saved", destination)
+        return
     sys.exit(subprocess.call(cmd, cwd=folder, env=env))
 
 
