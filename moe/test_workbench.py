@@ -26,6 +26,35 @@ class ProjectChecks(unittest.TestCase):
         self.w = Workbench(SimpleNamespace(), self.home / "private")
         self.p = self.w.add(self.root)
 
+    def test_repair_changes_only_last_task_budget(self):
+        opt = {
+            "mode": "build",
+            "tokens": 512,
+            "budget": "256",
+            "allowed": [],
+            "requirements": [],
+        }
+        with patch("workbench.pi_install", return_value=("node", "pi", None)):
+            first, _ = command(self.p, opt, "Fix", 8787, 32768, 36)
+            retry, _ = command(self.p, opt, "Repair", 8787, 32768, 12)
+        self.assertEqual(first[:-1], retry[:-1])
+        self.assertIn("12 tool calls", retry[-1])
+
+    def test_work_cancellation_is_scoped(self):
+        self.w.active = self.p.meta["id"]
+        self.w.run_id = "a" * 32
+        old = self.w.cancellation(self.w.run_id)
+        with self.assertRaises(ValueError):
+            self.w.cancellation("b" * 32)
+        self.w.stop()
+        self.assertTrue(old.is_set())
+        with self.assertRaises(ValueError):
+            self.w.cancellation(self.w.run_id)
+        self.w.cancel = threading.Event()
+        self.w.run_id = "b" * 32
+        self.assertFalse(self.w.cancellation(self.w.run_id).is_set())
+        self.assertTrue(old.is_set())
+
     def test_qwen4_pi_model(self):
         opt = {
             "mode": "plan",

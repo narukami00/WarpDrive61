@@ -672,6 +672,14 @@ impl Runner {
     }
 }
 impl crate::worker::Backend for Runner {
+    type Snapshot = probe::Checkpoint;
+    fn snapshot(&self) -> Self::Snapshot {
+        probe::Checkpoint::save(self)
+    }
+    fn restore(&mut self, state: &Self::Snapshot) {
+        state.restore(self)
+    }
+
     fn ctx(&self) -> usize {
         self.ctx
     }

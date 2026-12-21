@@ -767,6 +767,7 @@ function showActivity(info){
  $('activityRows').innerHTML=r.prompt?[
   row('Prompt',(done?'':fmt(r.processed)+' / ')+fmt(r.prompt)+' tokens'),
   row('Reused prefix',fmt(r.cached)+' · '+Math.round(100*r.cached/r.prompt)+'%'),
+  row('New prompt tokens',fmt(r.prompt-r.cached)+(done&&r.prefill_s>0?' · '+fmt((r.prompt-r.cached)/r.prefill_s)+' tok/s':'')),
   row('Thinking',r.budget?fmt(r.reasoning)+' / '+fmt(r.budget)+(r.reasoning_capped?' · capped':''):'Off'),
   row('Output incl. thinking',fmt(r.generated)+' / '+fmt(r.available)),
   row('Context after output',fmt(r.prompt+r.generated)+' · '+Math.round(100*(r.prompt+r.generated)/info.context)+'%'),

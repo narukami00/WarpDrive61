@@ -398,6 +398,18 @@ impl Engine {
         self.gpu.clear(self.state, STATE);
         self.gpu.sync();
     }
+    // Attention cache rows after a rewind are hidden by the causal mask.
+    // Only recurrent and convolution state need a copy.
+    pub(crate) fn recurrent_snapshot(&self) -> Vec<f32> {
+        let mut state = vec![0.; STATE];
+        self.gpu.read(self.state, &mut state);
+        state
+    }
+    pub(crate) fn restore_recurrent(&self, state: &[f32]) {
+        assert_eq!(state.len(), STATE);
+        self.gpu.floats(self.state, state);
+        self.gpu.sync();
+    }
     pub fn threads(&mut self, n: usize) {
         self.pool = Pool::new(self.model.map.clone(), n);
     }

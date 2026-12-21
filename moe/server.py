@@ -135,14 +135,18 @@ class Worker:
             raise ValueError("Use auto or a positive reasoning budget")
         if thinking and n < 4:
             raise ValueError("Reasoning needs at least four reply tokens")
-        # Only retain hidden turns when the entire requested reply fits.
-        # The worker can count the new suffix without advancing model state.
-        if native != visible and self.count_bytes(data) + n > self.ctx:
+        # The worker caps the requested output to available space. Keep
+        # the warm prefix unless it would leave too little usable reply.
+        reserve = min(n, 512)
+        if native != visible and self.count_bytes(data) + reserve > self.ctx:
             native = visible
             data = native.encode()
         if native == visible:
             self.history = HarnessHistory(self.qwen4)
         self.seq += 1
+        cancel = body.get("_work_cancel")
+        if cancel is not None and cancel.is_set():
+            raise ConnectionAbortedError("Stopped Work request")
         self.status = "generating"
         self.send(f"{self.seq} {n} {len(data)} {budget}\n".encode() + data)
         dec = codecs.getincrementaldecoder("utf-8")("replace")
@@ -157,9 +161,14 @@ class Worker:
         try:
             while True:
                 try:
-                    event, *args = self.lines.get(timeout=2)
+                    if cancel is not None and cancel.is_set():
+                        raise ConnectionAbortedError("Stopped Work request")
+                    event, *args = self.lines.get(
+                        timeout=0.1 if cancel is not None else 2
+                    )
                 except queue.Empty:
-                    tick()
+                    if cancel is None:
+                        tick()
                     continue
                 if event == "offline":
                     done = True
@@ -250,7 +259,15 @@ class Worker:
                     thought,
                     raw.replace(marker, "\x01C").replace("</tool_call>", "\x01D"),
                 )
-                if len(self.prior) > 32:
+                # Retain the exact serialized tool history across long Pi
+                # sessions. Bound both entry count and aggregate text.
+                while (
+                    len(self.prior) > 256
+                    or sum(
+                        len(k) + len(v[0]) + len(v[1]) for k, v in self.prior.items()
+                    )
+                    > 8 * LIMIT
+                ):
                     self.prior.pop(next(iter(self.prior)))
                 emit({"tool_calls": [dict(index=i, **c) for i, c in enumerate(calls)]})
             elif body.get("tool_choice") not in (None, "none", "auto"):
@@ -397,9 +414,11 @@ class Handler(BaseHTTPRequestHandler):
             self.reply({"status": "stopping"})
             self.server.shutdown()
             return
-        route = re.fullmatch(r"/reason/(auto|off|[0-9]{1,6})(/v1/.*)", self.path)
+        route = re.fullmatch(
+            r"/reason/(auto|off|[0-9]{1,6})(?:/run/([0-9a-f]{32}))?(/v1/.*)", self.path
+        )
         if route:
-            self.path = route[2]
+            self.path = route[3]
         is_responses = self.path == "/v1/responses"
         if not is_responses and self.path not in (
             "/v1/chat/completions",
@@ -429,6 +448,9 @@ class Handler(BaseHTTPRequestHandler):
             if is_responses:
                 body, custom = responses.as_chat(body)
             body["_harness"] = bool(route)
+            body["_work_cancel"] = (
+                self.server.work.cancellation(route[2]) if route and route[2] else None
+            )
             if route:
                 body["enable_thinking"] = route[1] != "off"
                 body["reasoning_budget"] = (

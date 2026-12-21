@@ -11,6 +11,7 @@
  let selected=localStorage.warpProject||'',lastRevision=-1,refreshTimer,requestID=0,sessionListKey='',viewID=0
  const defaults=()=>({mode:'plan',budget:'256',tokens:4096,steps:48,minutes:45,webEntry:'',repair:true,allowed:[],requirements:[]})
  let config=defaults()
+ let stopping=false
  const running=()=>!!active
  const ask=async(action,body={})=>{
    const res=await fetch('/control/'+action,{method:'POST',headers:{...headers(),'X-Warp-Session':token},body:JSON.stringify(body)})
@@ -63,11 +64,11 @@
    $('workCost').textContent=config.steps+' calls · '+config.budget+' thinking'
    const pending=project?.changes?.length||0
    const live=running()&&active===selected
-   $('workSend').textContent=live?'Stop':config.mode==='plan'?'Plan':'Build'
+   $('workSend').textContent=live?(stopping?'Stopping…':'Stop'):config.mode==='plan'?'Plan':'Build'
    $('workSend').classList.toggle('stop',live)
-   $('workSend').disabled=waiting||(!live&&(running()||!project||!!project.invalid||status!=='ready'||!$('workPrompt').value.trim()))
+   $('workSend').disabled=waiting||stopping||(!live&&(running()||!project||!!project.invalid||status!=='ready'||!$('workPrompt').value.trim()))
    for(const id of ['sessionMenu','workKind','taskSettings','pickProject','playground','pickStart','emptyStart','applyChanges','discardChanges'])$(id).disabled=running()||waiting
-   $('workHint').textContent=live?'Pi is working in the review copy. You can leave this tab.':
+   $('workHint').textContent=stopping?'Stopping inference… Your next message stays here.':live?'Pi is working in the review copy. You can leave this tab.':
      running()?'Another session is active. Select it in the sidebar.':
      status!=='ready'?'Model '+status+' · Open Engine to inspect the worker.':
      config.mode==='plan'?'Read-only · Pi can inspect the review copy without editing.':
@@ -82,7 +83,7 @@
    $('inspectFiles').querySelector('span').textContent=filesLabel
    $('inspectFiles').title=filesLabel
    $('inspectFiles').setAttribute('aria-label',filesLabel)
-   $('workPrompt').disabled=waiting
+   $('workPrompt').disabled=waiting&&!stopping
    $('chatMode').title=running()?'Chat shares the worker with Pi':'Open chat'
  }
  // Pi reports snapshots. Only commit whole units to the DOM, and retain their
@@ -386,6 +387,7 @@
    if(data.cancelled)return
    const previous=selected,was=active
    active=data.active
+   if(!active)stopping=false
    if(was&&!active)health().then(controls)
    project=data.project
    selected=project?.id||''
@@ -426,7 +428,7 @@
    }
    controls()
    clearTimeout(refreshTimer)
-   if(active)refreshTimer=setTimeout(refresh,850)
+   if(active)refreshTimer=setTimeout(refresh,stopping?180:850)
  }
  async function refresh(id=selected){
    if(waiting)return
@@ -440,6 +442,7 @@
  }
  async function mutate(action,extra={}){
    if(waiting)return
+   if(action==='stop')stopping=true
    ++requestID;waiting=true;controls()
    if(action==='pick')toast('Choose a folder in the Windows dialog')
    try{
@@ -448,7 +451,7 @@
        $('workPrompt').value='';sessionStorage.removeItem('warpDraft-'+selected)
        hidePanel()
      }
-     if(action==='stop'){toast('Stopping Pi…');return}
+     if(action==='stop'){health().then(controls);return}
      if(['undo','apply','discard','refresh'].includes(action))hidePanel()
      if(['discard','undo'].includes(action))lastRevision=-1
      show(data)
@@ -456,11 +459,11 @@
      if(['pick','fork','playground'].includes(action)&&mobile())document.body.classList.add('hide')
      if(action==='apply')toast('Applied to disk · Undo in session actions')
      if(action==='undo')toast('Restored the previous files')
-   }catch(e){failure(e);if(action==='apply'||action==='undo')setTimeout(refresh,200)}
+   }catch(e){stopping=false;failure(e);if(action==='apply'||action==='undo')setTimeout(refresh,200)}
    finally{
       waiting=false;controls()
       clearTimeout(refreshTimer)
-      if(active)refreshTimer=setTimeout(refresh,600)
+      if(active)refreshTimer=setTimeout(refresh,stopping?100:600)
    }
  }
  $('pickProject').onclick=$('pickStart').onclick=()=>mutate('pick')

@@ -269,6 +269,12 @@ class ReasoningAndResponses(unittest.TestCase):
         second["messages"][1]["content"] = "edited"
         self.assertNotIn("plan", chat.prompt(second, TOOLS, prior))
 
+    def test_extra_tool_data_never_dispatches_partial_batch(self):
+        valid = '<tool_call>{"name":"probe","arguments":{"text":"ok"}}</tool_call>'
+        bad = '<tool_call><function=probe><parameter=text>a</parameter><parameter=items>[1]\n[2]</parameter></function></tool_call>'
+        with self.assertRaisesRegex(ValueError, "Malformed tool JSON at line 2"):
+            chat.parse_calls(valid + bad, TOOLS)
+
     def test_budget_validation(self):
         worker = server.Worker.__new__(server.Worker)
         worker.prior = {}

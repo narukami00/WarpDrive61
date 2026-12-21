@@ -154,6 +154,17 @@ def prompt(body, tools, prior=None, *, qwen4=False):
 
 
 def parse_calls(raw, tools):
+    # Reject the entire batch before any tool dispatch. A recognizable
+    # message lets Work retry once using the existing repair budget.
+    try:
+        return _parse_calls(raw, tools)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Malformed tool JSON at line {exc.lineno}, column {exc.colno}. No calls ran. Send one valid value per parameter."
+        ) from exc
+
+
+def _parse_calls(raw, tools):
     calls = []
     for block in CALL.findall(raw):
         if block.startswith("{"):

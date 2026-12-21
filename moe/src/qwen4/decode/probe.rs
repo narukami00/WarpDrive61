@@ -1,13 +1,13 @@
 //! Direct long-context measurements on one growing prefix. Each reply
 //! branches from exactly the same state as the next prefix extension.
 use super::*;
-struct Checkpoint {
+pub(super) struct Checkpoint {
     history: History,
     at: usize,
     buffers: Vec<(u64, Vec<f32>)>,
 }
 impl Checkpoint {
-    fn save(r: &Runner) -> Self {
+    pub(super) fn save(r: &Runner) -> Self {
         // KV and complete groups are append-only, and causal bounds hide
         // stale suffixes after rewind. Save only mutable state.
         let mut regions = vec![(r.recurrent, STATE), (r.ple_state, 10 * 8192)];
@@ -28,7 +28,7 @@ impl Checkpoint {
             buffers,
         }
     }
-    fn restore(&self, r: &mut Runner) {
+    pub(super) fn restore(&self, r: &mut Runner) {
         for (ptr, buf) in &self.buffers {
             r.g.floats(*ptr, buf)
         }

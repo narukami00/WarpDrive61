@@ -105,7 +105,7 @@ def options(p, b):
     }
 
 
-def command(project, opt, prompt, port, ctx, steps, model="cyber-tiel"):
+def command(project, opt, prompt, port, ctx, steps, model="cyber-tiel", run_id=None):
     installed = pi_install()
     if not installed:
         raise ValueError(
@@ -116,7 +116,8 @@ def command(project, opt, prompt, port, ctx, steps, model="cyber-tiel"):
     config.mkdir(exist_ok=True)
     data = json.loads((ROOT / "pi-models.json").read_text(encoding="utf8"))
     provider = data["providers"]["warp"]
-    provider["baseUrl"] = f"http://127.0.0.1:{port}/reason/{opt['budget']}/v1"
+    scope = f"/run/{run_id}" if run_id else ""
+    provider["baseUrl"] = f"http://127.0.0.1:{port}/reason/{opt['budget']}{scope}/v1"
     if os.getenv("WARP_API_KEY"):
         provider["apiKey"] = "WARP_API_KEY"
     if model == "qwen4":
@@ -158,7 +159,9 @@ def command(project, opt, prompt, port, ctx, steps, model="cyber-tiel"):
         instructions += " Required literal text in files: " + json.dumps(
             opt["requirements"]
         )
-    instructions += f" Up to {steps} tool calls this pass. Finish early. Report unfinished work explicitly."
+    # Repair gets a different remaining allowance. Keep it out of the
+    # system prefix or one changed number invalidates the whole session.
+    instructions += " Finish early. Report unfinished work explicitly."
     if opt.get("webEntry"):
         instructions += (
             " Use browser_check to test the draft. Chrome also checks after your response on "
@@ -192,7 +195,7 @@ def command(project, opt, prompt, port, ctx, steps, model="cyber-tiel"):
         "--session-id",
         project.meta["session"],
         "-p",
-        "User task\n" + prompt,
+        f"User task (up to {steps} tool calls this pass)\n" + prompt,
     ]
     return args, env
 
@@ -207,6 +210,7 @@ class Workbench:
         self.active = None
         self.process = None
         self.cancel = threading.Event()
+        self.run_id = None
         self.picking = False
         self.projects = {}
         for d in self.sessions.iterdir():
@@ -322,7 +326,10 @@ class Workbench:
                 }
                 p.meta["turns"] = p.meta["turns"][-49:] + [turn]
                 p.save()
-                self.cancel.clear()
+                # Never clear a previous request's signal. A queued HTTP
+                # handler may still be draining when the next turn begins.
+                self.cancel = threading.Event()
+                self.run_id = uuid.uuid4().hex
                 self.active = p.meta["id"]
                 threading.Thread(
                     target=self.run, args=(p, turn, worker.ctx), daemon=True
@@ -363,6 +370,12 @@ class Workbench:
                 raise ValueError("Unknown action")
             return self.state(p)
 
+    def cancellation(self, run_id):
+        with self.lock:
+            if not self.active or run_id != self.run_id or self.cancel.is_set():
+                raise ValueError("Expired Work request")
+            return self.cancel
+
     def stop(self):
         self.cancel.set()
         if self.process and self.process.poll() is None:
@@ -380,8 +393,14 @@ class Workbench:
         if reserve:
             t["events"].append(f"{limit} calls available · {reserve} held for recovery")
         args, env = command(
-            p, opt, prompt, self.server.server_port, ctx, limit,
+            p,
+            opt,
+            prompt,
+            self.server.server_port,
+            ctx,
+            limit,
             model=getattr(self.server, "model_id", "cyber-tiel"),
+            run_id=self.run_id,
         )
         with self.lock:
             if self.cancel.is_set():
@@ -520,7 +539,7 @@ class Workbench:
                 if failures:
                     t["events"].extend(failures[:8])
                 recoverable = failures or re.search(
-                    "malformed|invalid.*tool|incomplete model tool|tool budget reached|output limit reached|repeated identical",
+                    "malformed|invalid.*tool|extra data: line|incomplete model tool|tool budget reached|output limit reached|repeated identical",
                     error,
                     re.IGNORECASE,
                 )
