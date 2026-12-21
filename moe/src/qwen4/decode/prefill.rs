@@ -42,15 +42,23 @@ impl Runner {
             for (&id, ple) in ids.iter().zip(rows.chunks_exact(2048)) {
                 self.step(id, ple, false);
             }
-            let bytes = self.weights.experts[..self.plan.shared.len()]
+            let bytes = self.weights.experts[..self.cpu_layers]
                 .iter()
                 .flatten()
                 .map(|w| w.len / 256 * 8)
                 .sum::<usize>();
             return bytes * ids.len();
         }
-        for (tokens, ple) in ids.chunks(batch).zip(rows.chunks(batch * 2048)) {
+        let chunks = ids.chunks(batch).zip(rows.chunks(batch * 2048));
+        let total_chunks = ids.len().div_ceil(batch);
+        for (idx, (tokens, ple)) in chunks.enumerate() {
             bytes += self.prefill(tokens, ple);
+            if idx + 1 < total_chunks {
+                if let Some(hot) = self.hot.as_mut() {
+                    self.g.sync();
+                    hot.pump_uploads(&self.g, &self.weights.experts, true);
+                }
+            }
         }
         bytes
     }
@@ -97,15 +105,32 @@ impl Runner {
         let history_bytes = 9 * 8192 * 4;
         assert!(next + history_bytes as u64 <= self.workspace.base + self.workspace.bytes as u64);
         let mut host = vec![0.; n * 2064];
+        let prof = self.profile.is_some();
+        let t_emb = prof.then(Instant::now);
         for (&id, row) in tokens.iter().zip(host.chunks_exact_mut(2048)) {
             self.embedding(id, row);
+        }
+        if let (Some(p), Some(t)) = (self.profile.as_mut(), t_emb) {
+            p.pp_embed_ns += t.elapsed().as_nanos() as u64;
+            p.pp_tokens += n as u64;
+            p.pp_chunks += 1;
         }
         let g = &mut self.g;
         let weights = &self.device;
         let mut traffic = 0;
+        let t_init = prof.then(Instant::now);
         g.floats(self.pos, &[self.at as f32]);
+        if let Some(p) = self.profile.as_mut() {
+            p.harvest_pp_gpu_layers(g);
+        }
         g.floats(sum, &host[..2048 * n]);
         g.floats(ple_input, ple);
+        if let (Some(p), Some(t)) = (self.profile.as_mut(), t_init) {
+            p.pp_upload_init_ns += t.elapsed().as_nanos() as u64;
+            g.record(&p.pp_a);
+        }
+        let mut t_pre = prof.then(Instant::now);
+        let mut t_gpu_layers = None;
         macro_rules! launch {
             ($name:expr,$blocks:expr,$rows:expr,$threads:expr,$($arg:expr),+)=>{g.launch($name,$blocks,$rows,$threads,&mut[$($arg),+])}
         }
@@ -117,6 +142,11 @@ impl Runner {
         launch!("q4_expand_rows", 32, b, 256, sum, streams);
         let mut linear = 0;
         for i in 0..40 {
+            if i == self.cpu_layers && prof {
+                let p = self.profile.as_mut().unwrap();
+                g.record(&p.pp_c);
+                t_gpu_layers = Some(Instant::now());
+            }
             let w = |key: &str| weights[&format!("blk.{i}.{key}")];
             let proj = |g: &mut Gpu, key: &str, dst: u64, cols: u64, rows: u64| {
                 assert_eq!(rows % 4, 0);
@@ -295,9 +325,18 @@ impl Runner {
             hc!("hc_ffn");
             launch!("mvf", 64, b, 128, w("ffn_gate_inp.weight"), norm, route);
             launch!("route", 1, b, 256, route, ids);
-            if i < self.plan.shared.len() {
+            if i < self.cpu_layers {
+                if let Some(p) = self.profile.as_mut() {
+                    g.record(&p.pp_b);
+                }
                 g.read(norm, &mut host);
+                if let Some(p) = self.profile.as_mut() {
+                    p.pp_pre_cpu_ns += t_pre.take().unwrap().elapsed().as_nanos() as u64;
+                    p.pp_pre_gpu_ms += g.elapsed_ms(&p.pp_a, &p.pp_b) as f64;
+                    g.record(&p.pp_c);
+                }
             }
+            let t_sh = (prof && i < self.cpu_layers).then(Instant::now);
             launch!(
                 "shared_gate",
                 1,
@@ -313,33 +352,240 @@ impl Runner {
             launch!("gated", 2 * b, 1, 256, eg, eu);
             quant!(eg, 512);
             mv!("ffn_down_shexp", out, 512, 2048);
-            if i < self.plan.shared.len() {
+            if i < self.cpu_layers {
                 let (x, selected) = host.split_at_mut(n * 2048);
-                traffic += self.pool.batch_exact(self.weights.experts[i], x, selected);
-                g.floats(sum, x);
+                let mut hot_hits = 0usize;
+                let mut hot_tbl = 0u64;
+                if let Some(hot) = self.hot.as_mut() {
+                    if i >= hot.min_layer() && std::env::var_os("WARP_Q4_NO_HOT_PREFILL").is_none() {
+                        let pres = hot.present_layer(i);
+                        for row in selected.as_chunks::<16>().0 {
+                            for h in 0..8 {
+                                if pres[row[h] as usize] != 0 {
+                                    hot_hits += 1;
+                                }
+                            }
+                        }
+                        if hot_hits > 0 {
+                            hot_tbl = hot.table_for_layer(i);
+                        }
+                    }
+                }
+                if hot_hits > 0 {
+                    // Launch GPU hot-cache grouped DP4A experts BEFORE CPU misses so they overlap 100%!
+                    let hot_q = partial;
+                    let hot_h = hot_q + (n * 2560).next_multiple_of(256) as u64;
+                    let ex = hot_h + (n * 8 * 640).next_multiple_of(256) as u64;
+                    let cpu_miss_gpu = ex + (n * 8 * 2048 * 4).next_multiple_of(256) as u64;
+                    let queues = cpu_miss_gpu + (n * 8 * 2048 * 4).next_multiple_of(256) as u64;
+                    let counts = queues + (256 * n * 4).next_multiple_of(256) as u64;
+                    let tiles = counts + 1024;
+                    let slot_map_gpu = tiles + ((8 * n + 256) * 8).next_multiple_of(256) as u64;
+                    g.clear(counts, 256);
+                    g.clear(tiles, 1);
+                    launch!("q4_hot_quant_rows", 8, b, 256, norm, hot_q);
+                    launch!(
+                        "q4_enqueue_hot",
+                        (8 * n).div_ceil(256) as u32,
+                        1,
+                        256,
+                        ids,
+                        hot_tbl,
+                        queues,
+                        counts,
+                        b as u64
+                    );
+                    launch!("q4_make_tiles8", 1, 1, 256, counts, tiles);
+                    let max_tiles = (8 * n + 256) as u32;
+                    let gu_kernel = if self.weights.experts[i][0].kind == 23 {
+                        "q4_hot_gu23_grp"
+                    } else {
+                        "q4_hot_gu12_grp"
+                    };
+                    launch!(
+                        gu_kernel,
+                        256,
+                        max_tiles,
+                        128,
+                        hot_tbl,
+                        hot_q,
+                        eg,
+                        eu,
+                        b as u64,
+                        queues,
+                        counts,
+                        tiles
+                    );
+                    launch!(
+                        "q4_hot_silu_quant_rows",
+                        2,
+                        8 * b,
+                        256,
+                        hot_tbl,
+                        ids,
+                        eg,
+                        eu,
+                        hot_h
+                    );
+                    launch!(
+                        "q4_hot_down13_grp",
+                        256,
+                        max_tiles,
+                        128,
+                        hot_tbl,
+                        hot_h,
+                        ex,
+                        b as u64,
+                        queues,
+                        counts,
+                        tiles
+                    );
+                    if let (Some(p), Some(t)) = (self.profile.as_mut(), t_sh) {
+                        g.record(&p.pp_d);
+                        p.pp_shared_launch_ns += t.elapsed().as_nanos() as u64;
+                    }
+                    let pres = self.hot.as_ref().unwrap().present_layer(i);
+                    let mut sample_opt = self.profile.as_ref().map(|_| crate::expert::BatchSample::default());
+                    let (bytes, miss_slots, slot_map, cpu_miss) = self.pool.batch_masked_ranks(
+                        self.weights.experts[i],
+                        x,
+                        selected,
+                        pres,
+                        sample_opt.as_mut(),
+                    );
+                    traffic += bytes;
+                    if let (Some(p), Some(s)) = (self.profile.as_mut(), sample_opt) {
+                        p.add_batch(i, s);
+                    }
+                    let t_up = self.profile.as_ref().map(|_| Instant::now());
+                    if let Some(p) = self.profile.as_mut() {
+                        g.record(&p.pp_a);
+                    }
+                    let map_bytes = unsafe {
+                        std::slice::from_raw_parts(slot_map.as_ptr().cast::<u8>(), slot_map.len() * 4)
+                    };
+                    g.upload(slot_map_gpu, map_bytes);
+                    if miss_slots > 0 {
+                        g.floats(cpu_miss_gpu, cpu_miss);
+                    }
+                    launch!(
+                        "q4_merge_hot_prefill",
+                        8,
+                        b,
+                        256,
+                        sum,
+                        cpu_miss_gpu,
+                        ex,
+                        ids,
+                        slot_map_gpu
+                    );
+                    if let Some(p) = self.profile.as_mut() {
+                        p.pp_upload_sum_ns += t_up.unwrap().elapsed().as_nanos() as u64;
+                        p.pp_shared_gpu_ms += g.elapsed_ms(&p.pp_c, &p.pp_d) as f64;
+                        p.pp_gpu_gap_ms += g.elapsed_ms(&p.pp_d, &p.pp_a) as f64;
+                        if i + 1 < self.cpu_layers {
+                            g.record(&p.pp_a);
+                            t_pre = Some(Instant::now());
+                        }
+                    }
+                    if let Some(hot) = self.hot.as_mut() {
+                        hot.observe_prefill_layer(i, selected);
+                    }
+                } else {
+                    if let (Some(p), Some(t)) = (self.profile.as_mut(), t_sh) {
+                        g.record(&p.pp_d);
+                        p.pp_shared_launch_ns += t.elapsed().as_nanos() as u64;
+                    }
+                    if let Some(hot) = self.hot.as_mut() {
+                        hot.observe_prefill_layer(i, selected);
+                    }
+                    if let Some(p) = self.profile.as_mut() {
+                        let (bytes, sample) =
+                            self.pool
+                                .batch_exact_profiled(self.weights.experts[i], x, selected);
+                        traffic += bytes;
+                        p.add_batch(i, sample);
+                        let t_up = Instant::now();
+                        g.record(&p.pp_a);
+                        g.floats(sum, x);
+                        p.pp_upload_sum_ns += t_up.elapsed().as_nanos() as u64;
+                        p.pp_shared_gpu_ms += g.elapsed_ms(&p.pp_c, &p.pp_d) as f64;
+                        p.pp_gpu_gap_ms += g.elapsed_ms(&p.pp_d, &p.pp_a) as f64;
+                        if i + 1 < self.cpu_layers {
+                            g.record(&p.pp_a);
+                            t_pre = Some(Instant::now());
+                        }
+                    } else {
+                        traffic += self.pool.batch_exact(self.weights.experts[i], x, selected);
+                        g.floats(sum, x);
+                    }
+                }
             } else {
                 // Attention scratch is no longer live. Keep the same FP32
                 // expert products and rank order as single-token generation.
                 let ex = partial;
-                for (j, (key, x, y)) in [("gate", norm, eg), ("up", norm, eu), ("down", eg, ex)]
-                    .into_iter()
-                    .enumerate()
-                {
-                    if j == 2 {
-                        launch!("gated", 16 * b, 1, 256, eg, eu);
-                    }
-                    let t = self.weights.experts[i][j];
+                if self.fast_experts {
+                    let queues = ex + (n * 8 * 2048 * 4) as u64;
+                    let counts = queues + (256 * n * 4).next_multiple_of(256) as u64;
+                    let tiles = counts + 1024;
+                    g.clear(counts, 256);
+                    g.clear(tiles, 1);
                     launch!(
-                        &format!("ex{}", t.kind),
-                        (t.shape[1] / 4) as u32,
-                        8 * b,
-                        128,
-                        w(&format!("ffn_{key}_exps.weight")),
-                        x,
+                        "enqueue",
+                        (8 * n).div_ceil(256) as u32,
+                        1,
+                        256,
                         ids,
-                        y,
-                        t.shape[0] as u64
+                        queues,
+                        counts,
+                        b as u64
                     );
+                    launch!("q4_make_tiles8", 1, 1, 256, counts, tiles);
+                    let max_tiles = (8 * n + 256) as u32;
+                    for (j, (key, x, y)) in [("gate", norm, eg), ("up", norm, eu), ("down", eg, ex)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        if j == 2 {
+                            launch!("gated", 16 * b, 1, 256, eg, eu);
+                        }
+                        let t = self.weights.experts[i][j];
+                        launch!(
+                            &format!("q4_ex{}_v2_grp", t.kind),
+                            (t.shape[1] / 16) as u32,
+                            max_tiles,
+                            128,
+                            w(&format!("ffn_{key}_exps.weight")),
+                            x,
+                            y,
+                            t.shape[0] as u64,
+                            b as u64,
+                            queues,
+                            counts,
+                            tiles
+                        );
+                    }
+                } else {
+                    for (j, (key, x, y)) in [("gate", norm, eg), ("up", norm, eu), ("down", eg, ex)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        if j == 2 {
+                            launch!("gated", 16 * b, 1, 256, eg, eu);
+                        }
+                        let t = self.weights.experts[i][j];
+                        launch!(
+                            &format!("ex{}", t.kind),
+                            (t.shape[1] / 4) as u32,
+                            8 * b,
+                            128,
+                            w(&format!("ffn_{key}_exps.weight")),
+                            x,
+                            ids,
+                            y,
+                            t.shape[0] as u64
+                        );
+                    }
                 }
                 g.clear(sum, n * 2048);
                 launch!("add_experts", 8, b, 256, sum, ex, ids);
@@ -352,6 +598,13 @@ impl Runner {
             streams + ((n - 1) * 8192 * 4) as u64,
             8192 * 4,
         );
+        if let Some(p) = self.profile.as_mut() {
+            if let Some(t) = t_gpu_layers {
+                g.record(&p.pp_d);
+                p.pp_gpu_layers_launch_ns += t.elapsed().as_nanos() as u64;
+                p.pp_gpu_layers_pending = true;
+            }
+        }
         self.at += n;
         traffic
     }

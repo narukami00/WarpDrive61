@@ -2,6 +2,12 @@ use crate::gpu::{Gpu, Ptr};
 use crate::token::Tokenizer;
 use std::{collections::HashMap, fs::File, os::windows::io::AsRawHandle, path::Path, sync::Arc};
 
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct MemoryRangeEntry {
+    addr: *const u8,
+    len: usize,
+}
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateFileMappingW(
@@ -16,6 +22,13 @@ extern "system" {
     fn UnmapViewOfFile(p: *const u8) -> i32;
     fn GlobalMemoryStatusEx(info: *mut u64) -> i32;
     fn CloseHandle(h: usize) -> i32;
+    fn GetCurrentProcess() -> usize;
+    fn PrefetchVirtualMemory(
+        process: usize,
+        count: usize,
+        entries: *const MemoryRangeEntry,
+        flags: u32,
+    ) -> i32;
 }
 pub struct Map {
     ptr: *const u8,
@@ -68,6 +81,16 @@ impl Map {
     pub(crate) fn fresh_view(&self) -> std::io::Result<Self> {
         Self::map_readonly(self._file.try_clone()?)
     }
+    #[cfg(feature = "qwen4")]
+    pub(crate) fn available_ram_bytes() -> usize {
+        let mut info = [0u64; 8];
+        info[0] = 64;
+        if unsafe { GlobalMemoryStatusEx(info.as_mut_ptr()) } != 0 {
+            info[2] as usize
+        } else {
+            0
+        }
+    }
     pub(crate) fn warm_experts(&self, mut tensors: Vec<&Tensor>) {
         tensors.sort_by_key(|t| t.start);
         let total: usize = tensors.iter().map(|t| t.len).sum();
@@ -104,6 +127,33 @@ impl Map {
     }
     pub fn bytes(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+    pub fn prefetch_ranges(&self, offsets: &[usize], entry_len: usize) {
+        if offsets.is_empty() {
+            return;
+        }
+        let proc = unsafe { GetCurrentProcess() };
+        let mut batch = [MemoryRangeEntry {
+            addr: std::ptr::null(),
+            len: 0,
+        }; 512];
+        for chunk in offsets.chunks(batch.len()) {
+            let mut n = 0;
+            for &off in chunk {
+                if off + entry_len <= self.len {
+                    batch[n] = MemoryRangeEntry {
+                        addr: unsafe { self.ptr.add(off) },
+                        len: entry_len,
+                    };
+                    n += 1;
+                }
+            }
+            if n > 0 {
+                unsafe {
+                    PrefetchVirtualMemory(proc, n, batch.as_ptr(), 0);
+                }
+            }
+        }
     }
 }
 impl AsRef<[u8]> for Map {

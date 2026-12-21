@@ -491,6 +491,55 @@ impl<R: Read + Seek> Table<R> {
         Ok(reads)
     }
 }
+impl Table<io::Cursor<Map>> {
+    pub fn gather_prefetch(
+        &mut self,
+        h: &mut History,
+        ids: &[u32],
+        output: &mut [f32],
+    ) -> Result<usize> {
+        require(
+            ids.len() <= 8192 && output.len() == ids.len() * 2048,
+            "bad lookup batch",
+        )?;
+        let mut trial = *h;
+        let mut order = Vec::with_capacity(ids.len() * 16);
+        for &id in ids {
+            require(id < 248320, "token outside vocabulary")?;
+            for row in self.lookup.next(&mut trial, id) {
+                order.push((row, order.len()));
+            }
+        }
+        order.sort_unstable();
+        let map = self.stream.get_ref();
+        let bytes = map.bytes();
+        let mut offsets = Vec::with_capacity(order.len());
+        let mut prev = None;
+        for &(row, _) in &order {
+            if prev != Some(row) {
+                let off = (self.start + 72 * u64::from(row)) as usize;
+                require(off + 72 <= bytes.len(), "lookup past table end")?;
+                offsets.push(off);
+                prev = Some(row);
+            }
+        }
+        map.prefetch_ranges(&offsets, 72);
+        let mut last = None;
+        let mut values = [0.0; 128];
+        let mut reads = 0;
+        for (row, slot) in order {
+            if last != Some(row) {
+                let off = (self.start + 72 * u64::from(row)) as usize;
+                decode_iq4_nl(&bytes[off..off + 72], &mut values);
+                last = Some(row);
+                reads += 1;
+            }
+            output[slot * 128..slot * 128 + 128].copy_from_slice(&values);
+        }
+        *h = trial;
+        Ok(reads)
+    }
+}
 pub fn inspect(body: &Path, table: &Path) -> Result<()> {
     let b = open(body, 0)?;
     println!(
@@ -695,5 +744,73 @@ mod tests {
     #[test]
     fn wrong_format() {
         assert!(Directory::read(io::Cursor::new(b"GGUF\x02\0\0\0"), 0, 8).is_err());
+    }
+    #[test]
+    #[ignore = "SSD PLE PrefetchVirtualMemory benchmark using WARP_TEST_Q4_HEADER and WARP_TEST_Q4_TABLE"]
+    fn bench_ple_prefetch() {
+        use std::time::Instant;
+        let body = Path::new(std::env::var_os("WARP_TEST_Q4_HEADER").unwrap().leak());
+        let table = Path::new(std::env::var_os("WARP_TEST_Q4_TABLE").unwrap().leak());
+        let mut w = Weights::open(body, table).unwrap();
+        // Use disjoint unseen token streams for serial vs PrefetchVirtualMemory.
+        let mut out_a = vec![0f32; 2048];
+        let mut out_b = vec![0f32; 2048];
+        // First verify bit-exact parity on 16 tokens
+        let mut h1 = History::default();
+        let mut h2 = History::default();
+        let check_ids: Vec<u32> = (1000..1016).collect();
+        let mut ba = vec![0f32; 16 * 2048];
+        let mut bb = vec![0f32; 16 * 2048];
+        let ra = w.table.gather(&mut h1, &check_ids, &mut ba).unwrap();
+        let rb = w.table.gather_prefetch(&mut h2, &check_ids, &mut bb).unwrap();
+        assert_eq!((ra, rb), (ra, ra));
+        assert_eq!(h1.0, h2.0);
+        for (x, y) in ba.iter().zip(&bb) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+        // Single-token cold SSD decode test: 48 fresh tokens each, alternating
+        let mut h_ser = History::default();
+        let mut h_pre = History::default();
+        let mut t_ser = 0f64;
+        let mut t_pre = 0f64;
+        for step in 0..48u32 {
+            let id_a = (step * 1777 + 50001) % 240000;
+            let id_b = (step * 1777 + 150001) % 240000;
+            if step % 2 == 0 {
+                let t0 = Instant::now();
+                w.table.gather(&mut h_ser, &[id_a], &mut out_a).unwrap();
+                t_ser += t0.elapsed().as_secs_f64() * 1000.;
+                let t1 = Instant::now();
+                w.table.gather_prefetch(&mut h_pre, &[id_b], &mut out_b).unwrap();
+                t_pre += t1.elapsed().as_secs_f64() * 1000.;
+            } else {
+                let t1 = Instant::now();
+                w.table.gather_prefetch(&mut h_pre, &[id_b], &mut out_b).unwrap();
+                t_pre += t1.elapsed().as_secs_f64() * 1000.;
+                let t0 = Instant::now();
+                w.table.gather(&mut h_ser, &[id_a], &mut out_a).unwrap();
+                t_ser += t0.elapsed().as_secs_f64() * 1000.;
+            }
+        }
+        println!(
+            "PLE decode (48 cold tokens each): serial {:.3} ms/tok | PrefetchVirtualMemory {:.3} ms/tok ({:.2}x)",
+            t_ser / 48.,
+            t_pre / 48.,
+            t_ser / t_pre.max(1e-6)
+        );
+        // Batch 512 fresh tokens each
+        let batch_a: Vec<u32> = (0..512u32).map(|i| (i * 421 + 20003) % 240000).collect();
+        let batch_b: Vec<u32> = (0..512u32).map(|i| (i * 421 + 120007) % 240000).collect();
+        let mut buf = vec![0f32; 512 * 2048];
+        let t0 = Instant::now();
+        let ra = w.table.gather(&mut History::default(), &batch_a, &mut buf).unwrap();
+        let ms_ser = t0.elapsed().as_secs_f64() * 1000.;
+        let t1 = Instant::now();
+        let rb = w.table.gather_prefetch(&mut History::default(), &batch_b, &mut buf).unwrap();
+        let ms_pre = t1.elapsed().as_secs_f64() * 1000.;
+        println!(
+            "PLE prefill (512 cold tokens, {ra}/{rb} rows): serial {ms_ser:.1} ms | PrefetchVirtualMemory {ms_pre:.1} ms ({:.2}x)",
+            ms_ser / ms_pre.max(1e-6)
+        );
     }
 }

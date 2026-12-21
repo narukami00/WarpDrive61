@@ -1,9 +1,13 @@
 //! Single-sequence Qwen4 with causal four-token sparse attention.
+mod hot;
 mod prefill;
 mod probe;
+mod profile;
 mod sparse;
 use super::*;
 use crate::{expert::Pool, gpu::Gpu};
+use hot::HotCache;
+use profile::{Profile, RouteTrace};
 use sparse::Sparse;
 use std::{io::Write, time::Instant};
 
@@ -13,8 +17,12 @@ const HEAD_BLOCKS: usize = 248320 * 8;
 const STATE: usize = 30 * (4096 * 128 + 3 * 8192);
 struct Graphs {
     fused: bool,
+    merged_shared: bool,
+    hot_enabled: bool,
+    hot_min: usize,
     segments: Vec<usize>,
     shared: Vec<usize>,
+    ready: Vec<crate::gpu::Event>,
     head: usize,
 }
 struct Runner {
@@ -23,7 +31,10 @@ struct Runner {
     device: BTreeMap<String, u64>,
     workspace: prefill::Workspace,
     ctx: usize,
+    cpu_layers: usize,
+    fast_experts: bool,
     sparse: Option<Sparse>,
+    hot: Option<HotCache>,
     kv: u64,
     streams: u64,
     logits: u64,
@@ -36,6 +47,9 @@ struct Runner {
     ple_input: u64,
     history: History,
     at: usize,
+    profile: Option<Profile>,
+    trace: Option<RouteTrace>,
+    ple_prefetch: bool,
 }
 
 fn resident(name: &str, cpu: usize) -> bool {
@@ -52,6 +66,7 @@ fn build(
     warm: bool,
     max_batch: usize,
     compare: bool,
+    enable_profile: bool,
 ) -> Runner {
     let mut g = Gpu::from_cubin(include_bytes!("../../target/qwen4.cubin"));
     let free = g.free();
@@ -64,22 +79,60 @@ fn build(
             .sum::<usize>()
     };
     let reserve = ((270 + max_batch) << 20) + ctx * 20480 + Sparse::bytes(ctx, max_batch);
+    let hot_cfg = std::env::var("WARP_Q4_HOT_MIB").ok();
+    let hot_leftover = hot_cfg
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("leftover"));
+    let hot_auto = hot_cfg
+        .as_deref()
+        .map_or(true, |s| s.eq_ignore_ascii_case("auto"));
+    let hot_req_bytes = if hot_leftover || hot_auto {
+        0usize
+    } else {
+        hot_cfg
+            .as_deref()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0)
+            << 20
+    };
+    let cpu_expert_bytes = |cpu: usize| -> usize {
+        model.experts[..cpu]
+            .iter()
+            .flatten()
+            .map(|t| t.len)
+            .sum::<usize>()
+            + model.tensors["token_embd.weight"].bytes as usize
+    };
     let cpu = match layers {
         Some(n) => {
             assert!(n <= 32);
             40 - n
         }
+        None if hot_auto => {
+            let base_cpu = (8..=40)
+                .find(|&n| device_bytes(n) + reserve < free)
+                .expect("insufficient VRAM");
+            let ram_budget = crate::gguf::Map::available_ram_bytes().saturating_sub(2048 << 20);
+            // Trade whole GPU layers for global hot-cache VRAM only while CPU weights stay RAM-resident.
+            (base_cpu..=40)
+                .rev()
+                .find(|&n| cpu_expert_bytes(n) <= ram_budget)
+                .unwrap_or(base_cpu)
+        }
         None => (8..=40)
-            .find(|&n| device_bytes(n) + reserve < free)
+            .find(|&n| device_bytes(n) + reserve + hot_req_bytes < free)
+            .or_else(|| (8..=40).find(|&n| device_bytes(n) + reserve < free))
             .expect("insufficient VRAM"),
     };
-    // A lane-major six-bit layout costs exactly the same as raw Q6_K.
+    // A tile-local lane-major six-bit layout costs exactly the same as raw Q6_K.
     let fast_head = std::env::var_os("WARP_Q4_COMPACT_HEAD").is_none();
+    let fast_experts = std::env::var_os("WARP_Q4_OLD_EXPERTS").is_none();
+    let split_shared = std::env::var_os("WARP_Q4_SPLIT_SHARED").is_some();
     let size = device_bytes(cpu);
     eprintln!(
         "Q6_K head layout: {}",
         if fast_head {
-            "six-bit lane-major"
+            "six-bit tiled"
         } else {
             "compact"
         }
@@ -109,7 +162,7 @@ fn build(
                 let count = (HEAD_BLOCKS - off).min(65536);
                 g.upload(stage, &src[off * 210..(off + count) * 210]);
                 g.launch(
-                    "q4_pack_six",
+                    "q4_pack_six_tiled",
                     count.div_ceil(8) as u32,
                     1,
                     256,
@@ -138,6 +191,7 @@ fn build(
         }
         next += w.bytes.next_multiple_of(256);
     }
+    g.free_mem(stage);
     let wt = |k: &str, kind: u32, dims: &[u64]| {
         let w = &model.tensors[k];
         assert_eq!((w.kind, w.shape.as_slice()), (kind, dims), "{k}");
@@ -209,9 +263,26 @@ fn build(
     let ple_k = alloc(8192);
     let ple_gated = alloc(8192);
     let ple_shift = alloc(9 * 8192);
+    let hot_q = alloc(1024);
+    let hot_h = alloc(1280);
+    let cpu_ex = alloc(16384);
+    let workspace = prefill::Workspace::new(&g, max_batch);
+    let hot_budget = if hot_leftover || hot_auto {
+        g.free().saturating_sub(112 << 20)
+    } else if hot_req_bytes > 0 {
+        hot_req_bytes.min(g.free().saturating_sub(112 << 20))
+    } else {
+        0
+    };
+    let hot = HotCache::new(&g, model.body.clone(), cpu, hot_budget);
     let mut capture = |fused: bool| {
+        let merged_shared = fused && !split_shared;
+        let ple_in_shared0 = fused && cpu > 0;
+        let hot_enabled = fused && hot.is_some();
+        let hot_min = hot.as_ref().map_or(40, HotCache::min_layer);
         let mut segments = Vec::new();
         let mut shared = Vec::new();
+        let mut ready = Vec::new();
         macro_rules! launch {($name:expr,$blocks:expr,$rows:expr,$threads:expr,$($arg:expr),+)=>{g.launch($name,$blocks,$rows,$threads,&mut[$($arg),+])}}
         macro_rules! quant {
             ($ptr:expr,$n:expr) => {
@@ -236,16 +307,29 @@ fn build(
         macro_rules! hc {
             ($base:expr,$last:expr) => {{
                 let prefix = $base;
-                launch!(
-                    "q4_stream_norm",
-                    4,
-                    1,
-                    256,
-                    streams,
-                    wt(&format!("{prefix}_norm.weight"), 0, &[8192]),
-                    xn
-                );
-                quant!(xn, 8192);
+                if fused {
+                    launch!(
+                        "q4_stream_norm_packed",
+                        4,
+                        1,
+                        256,
+                        streams,
+                        wt(&format!("{prefix}_norm.weight"), 0, &[8192]),
+                        xn,
+                        packed
+                    );
+                } else {
+                    launch!(
+                        "q4_stream_norm",
+                        4,
+                        1,
+                        256,
+                        streams,
+                        wt(&format!("{prefix}_norm.weight"), 0, &[8192]),
+                        xn
+                    );
+                    quant!(xn, 8192);
+                }
                 if $last {
                     proj!(&format!("{prefix}_down.weight"), low, 8192, 256);
                 } else {
@@ -297,33 +381,35 @@ fn build(
                 };
             }
             if i == 1 {
-                launch!(
-                    "q4_bf16",
-                    2048,
-                    1,
-                    128,
-                    w!("ple_key.weight", 30, &[2048, 8192]),
-                    ple_input,
-                    ple_key
-                );
-                launch!(
-                    "q4_bf16",
-                    512,
-                    1,
-                    128,
-                    w!("ple_value.weight", 30, &[2048, 2048]),
-                    ple_input,
-                    ple_val
-                );
-                launch!(
-                    "q4_stream_norm",
-                    4,
-                    1,
-                    256,
-                    ple_key,
-                    w!("ple_norm_key.weight", 0, &[8192]),
-                    ple_k
-                );
+                if !ple_in_shared0 {
+                    launch!(
+                        "q4_bf16",
+                        2048,
+                        1,
+                        128,
+                        w!("ple_key.weight", 30, &[2048, 8192]),
+                        ple_input,
+                        ple_key
+                    );
+                    launch!(
+                        "q4_bf16",
+                        512,
+                        1,
+                        128,
+                        w!("ple_value.weight", 30, &[2048, 2048]),
+                        ple_input,
+                        ple_val
+                    );
+                    launch!(
+                        "q4_stream_norm",
+                        4,
+                        1,
+                        256,
+                        ple_key,
+                        w!("ple_norm_key.weight", 0, &[8192]),
+                        ple_k
+                    );
+                }
                 launch!(
                     "q4_stream_norm",
                     4,
@@ -464,8 +550,14 @@ fn build(
             launch!("route", 1, 1, 256, route, ids);
             if i < cpu {
                 g.capture_result(norm, 8256);
-                segments.push(g.end());
-                g.begin();
+                if merged_shared {
+                    let ev = g.event();
+                    g.record_external(&ev);
+                    ready.push(ev);
+                } else {
+                    segments.push(g.end());
+                    g.begin();
+                }
             }
             launch!(
                 "shared_gate",
@@ -484,10 +576,60 @@ fn build(
             launch!("gated", 2, 1, 256, eg, eu);
             quant!(eg, 512);
             mv!("ffn_down_shexp", out, 512, 2048);
+            if i == 0 && ple_in_shared0 {
+                // Overlap layer-1 PLE key/value projections behind layer-0 CPU experts.
+                launch!(
+                    "q4_bf16",
+                    2048,
+                    1,
+                    128,
+                    wt("blk.1.ple_key.weight", 30, &[2048, 8192]),
+                    ple_input,
+                    ple_key
+                );
+                launch!(
+                    "q4_bf16",
+                    512,
+                    1,
+                    128,
+                    wt("blk.1.ple_value.weight", 30, &[2048, 2048]),
+                    ple_input,
+                    ple_val
+                );
+                launch!(
+                    "q4_stream_norm",
+                    4,
+                    1,
+                    256,
+                    ple_key,
+                    wt("blk.1.ple_norm_key.weight", 0, &[8192]),
+                    ple_k
+                );
+            }
             if i < cpu {
-                shared.push(g.end());
+                if hot_enabled && i >= hot_min {
+                    let tbl = hot.as_ref().unwrap().table_for_layer(i);
+                    let gu_kernel = if model.experts[i][0].kind == 23 {
+                        "q4_hot_gu23"
+                    } else {
+                        "q4_hot_gu12"
+                    };
+                    launch!("hot_quant", 8, 1, 256, norm, hot_q);
+                    launch!(gu_kernel, 256, 8, 128, tbl, ids, hot_q, eg, eu);
+                    launch!("q4_hot_silu_quant", 2, 8, 256, tbl, ids, eg, eu, hot_h);
+                    launch!("q4_hot_down13", 256, 8, 128, tbl, ids, hot_h, ex);
+                }
+                if merged_shared {
+                    segments.push(g.end());
+                } else {
+                    shared.push(g.end());
+                }
                 g.begin();
-                g.capture_input(input);
+                if hot_enabled && i >= hot_min {
+                    g.capture_cpu_ex(cpu_ex);
+                } else {
+                    g.capture_input(input);
+                }
             } else {
                 if !fused {
                     g.clear(input, 2048);
@@ -501,36 +643,68 @@ fn build(
                     }
                     let t = model.experts[i][j];
                     assert!(matches!(t.kind, 12 | 13));
-                    launch!(
-                        &format!("ex{}", t.kind),
-                        (t.shape[1] / 4) as u32,
-                        8,
-                        128,
-                        ptrs[format!("blk.{i}.ffn_{key}_exps.weight").as_str()],
-                        x,
-                        ids,
-                        y,
-                        t.shape[0] as u64
-                    );
+                    if fast_experts {
+                        launch!(
+                            &format!("q4_ex{}_v2", t.kind),
+                            (t.shape[1] / 16) as u32,
+                            8,
+                            128,
+                            ptrs[format!("blk.{i}.ffn_{key}_exps.weight").as_str()],
+                            x,
+                            ids,
+                            y,
+                            t.shape[0] as u64
+                        );
+                    } else {
+                        launch!(
+                            &format!("ex{}", t.kind),
+                            (t.shape[1] / 4) as u32,
+                            8,
+                            128,
+                            ptrs[format!("blk.{i}.ffn_{key}_exps.weight").as_str()],
+                            x,
+                            ids,
+                            y,
+                            t.shape[0] as u64
+                        );
+                    }
                 }
                 if !fused {
                     launch!("add_experts", 8, 1, 256, input, ex, ids);
                 }
             }
             if fused {
-                launch!(
-                    "q4_finish_ffn",
-                    8,
-                    1,
-                    256,
-                    streams,
-                    input,
-                    if i < cpu { 0 } else { ex },
-                    ids,
-                    out,
-                    share,
-                    inject
-                );
+                if hot_enabled && i < cpu && i >= hot_min {
+                    let tbl = hot.as_ref().unwrap().table_for_layer(i);
+                    launch!(
+                        "q4_finish_ffn_hot",
+                        8,
+                        1,
+                        256,
+                        streams,
+                        cpu_ex,
+                        ex,
+                        ids,
+                        tbl,
+                        out,
+                        share,
+                        inject
+                    );
+                } else {
+                    launch!(
+                        "q4_finish_ffn",
+                        8,
+                        1,
+                        256,
+                        streams,
+                        input,
+                        if i < cpu { 0 } else { ex },
+                        ids,
+                        out,
+                        share,
+                        inject
+                    );
+                }
             } else {
                 launch!("shared_add", 8, 1, 256, input, out, share);
                 launch!("q4_hc_add", 8, 1, 256, streams, input, inject);
@@ -542,10 +716,10 @@ fn build(
         let vocab = wt("output.weight", 14, &[2048, 248320]);
         if fast_head {
             launch!(
-                "q4_six_head",
-                248320 / 4,
+                "q4_six_head_v2",
+                248320 / 8,
                 1,
-                128,
+                256,
                 vocab,
                 norm,
                 logits,
@@ -560,18 +734,29 @@ fn build(
         Graphs {
             segments,
             shared,
+            ready,
             head,
             fused,
+            merged_shared,
+            hot_enabled,
+            hot_min: if hot_enabled { hot_min } else { 40 },
         }
     };
     let plan = capture(!compare && std::env::var_os("WARP_Q4_UNFUSED").is_none());
     let alternate = compare.then(|| capture(true));
-    let workspace = prefill::Workspace::new(&g, max_batch);
+    let enable_profile = enable_profile || std::env::var_os("WARP_Q4_PROFILE").is_some();
+    let profile = enable_profile.then(|| Profile::new(&g, cpu));
+    let trace = std::env::var_os("WARP_Q4_ROUTE_TRACE")
+        .map(|p| RouteTrace::create(Path::new(&p), cpu));
+    let ple_prefetch = std::env::var_os("WARP_Q4_NO_PLE_PREFETCH").is_none();
     Runner {
         workspace,
         device: ptrs,
         sparse,
+        hot,
         ctx,
+        cpu_layers: cpu,
+        fast_experts,
         kv,
         streams,
         logits,
@@ -586,11 +771,17 @@ fn build(
         ple_input,
         history: History::default(),
         at: 0,
+        profile,
+        trace,
+        ple_prefetch,
     }
 }
 
 impl Runner {
     fn reset(&mut self) {
+        if let Some(hot) = self.hot.as_mut() {
+            hot.drain(&self.g);
+        }
         self.at = 0;
         if let Some(s) = &self.sparse {
             self.g.clear(s.tail, 10 * 384);
@@ -606,42 +797,304 @@ impl Runner {
     }
     fn step(&mut self, id: u32, ple: &[f32], predict: bool) -> Option<u32> {
         assert!(self.at < self.ctx && id < 248320);
+        if self.profile.is_none() && self.trace.is_none() {
+            let mut input = [0f32; 2052];
+            let mut routed = [0f32; 2064];
+            assert_eq!(ple.len(), 2048);
+            self.g.floats(self.ple_input, ple);
+            self.embedding(id, &mut input[..2048]);
+            input[2048] = self.at as f32;
+            for (i, &graph) in self.plan.segments.iter().enumerate() {
+                let prev_hot = i > 0 && i - 1 >= self.plan.hot_min;
+                if i < self.cpu_layers {
+                    if self.plan.merged_shared {
+                        if prev_hot {
+                            self.g.run_until_ex(graph, &self.plan.ready[i], &mut routed);
+                        } else {
+                            self.g
+                                .run_until(graph, &self.plan.ready[i], &input, &mut routed);
+                        }
+                    } else {
+                        if prev_hot {
+                            self.g.run_ex(graph, &mut routed);
+                        } else {
+                            self.g.run(graph, &input, &mut routed);
+                        }
+                        self.g.replay(self.plan.shared[i]);
+                    }
+                    if i >= self.plan.hot_min {
+                        let miss_mask = self
+                            .hot
+                            .as_mut()
+                            .unwrap()
+                            .observe_decode_layer(i, &routed);
+                        self.pool.eval_masked(
+                            self.weights.experts[i],
+                            &routed,
+                            miss_mask,
+                            self.g.staging_cpu_ex_mut(),
+                        );
+                    } else {
+                        self.pool.eval(self.weights.experts[i], &routed, &mut input);
+                    }
+                } else if prev_hot {
+                    self.g.run_ex(graph, &mut routed);
+                } else {
+                    self.g.run(graph, &input, &mut routed);
+                }
+            }
+            self.at += 1;
+            if !predict {
+                if self.plan.hot_enabled {
+                    if let Some(hot) = self.hot.as_mut() {
+                        hot.pump_uploads(&self.g, &self.weights.experts, false);
+                    }
+                }
+                return None;
+            }
+            let next = self.predict();
+            if self.plan.hot_enabled {
+                if let Some(hot) = self.hot.as_mut() {
+                    hot.pump_uploads(&self.g, &self.weights.experts, false);
+                }
+            }
+            return Some(next);
+        }
+        self.step_instrumented(id, ple, predict)
+    }
+    fn step_instrumented(&mut self, id: u32, ple: &[f32], predict: bool) -> Option<u32> {
         let mut input = [0f32; 2052];
         let mut routed = [0f32; 2064];
         assert_eq!(ple.len(), 2048);
+        let record_decode = predict && self.profile.is_some();
+        let t_up = record_decode.then(Instant::now);
         self.g.floats(self.ple_input, ple);
+        if let (Some(p), Some(t)) = (self.profile.as_mut(), t_up) {
+            p.harvest_pp_gpu_layers(&self.g);
+            p.dec_ple_upload_ns += t.elapsed().as_nanos() as u64;
+        }
+        let t_emb = record_decode.then(Instant::now);
         self.embedding(id, &mut input[..2048]);
+        if let (Some(p), Some(t)) = (self.profile.as_mut(), t_emb) {
+            p.dec_embed_ns += t.elapsed().as_nanos() as u64;
+        }
         input[2048] = self.at as f32;
+        if predict {
+            if let Some(tr) = self.trace.as_mut() {
+                tr.begin_decode_step();
+            }
+        }
+        let mut prev_eval_ms = 0f64;
         for (i, &graph) in self.plan.segments.iter().enumerate() {
-            self.g.run(graph, &input, &mut routed);
-            if i < self.plan.shared.len() {
-                self.g.replay(self.plan.shared[i]);
-                self.pool.eval(self.weights.experts[i], &routed, &mut input);
+            let prev_hot = i > 0 && i - 1 >= self.plan.hot_min;
+            if record_decode {
+                let p = self.profile.as_mut().unwrap();
+                let t0 = Instant::now();
+                let gpu_ms = if self.plan.merged_shared && i < self.cpu_layers {
+                    if prev_hot {
+                        self.g.run_until_ex_timed(
+                            graph,
+                            &self.plan.ready[i],
+                            &mut routed,
+                            &p.seg_start,
+                            &p.seg_end,
+                        );
+                    } else {
+                        self.g.run_until_timed(
+                            graph,
+                            &self.plan.ready[i],
+                            &input,
+                            &mut routed,
+                            &p.seg_start,
+                            &p.seg_end,
+                        );
+                    }
+                    self.g.elapsed_ms(&p.seg_start, &self.plan.ready[i]) as f64
+                } else {
+                    if prev_hot {
+                        self.g
+                            .run_ex_timed(graph, &mut routed, &p.seg_start, &p.seg_end);
+                    } else {
+                        self.g
+                            .run_timed(graph, &input, &mut routed, &p.seg_start, &p.seg_end);
+                    }
+                    self.g.elapsed_ms(&p.seg_start, &p.seg_end) as f64
+                };
+                let cpu_ns = t0.elapsed().as_nanos() as u64;
+                if i > 0 {
+                    let (sh_ms, gap_ms) = if self.plan.merged_shared {
+                        (
+                            self.g
+                                .elapsed_ms(&self.plan.ready[i - 1], &p.seg_end_prev)
+                                as f64,
+                            self.g.elapsed_ms(&p.seg_end_prev, &p.seg_start) as f64,
+                        )
+                    } else {
+                        (
+                            self.g.elapsed_ms(&p.shared_start, &p.shared_end) as f64,
+                            self.g.elapsed_ms(&p.shared_end, &p.seg_start) as f64,
+                        )
+                    };
+                    p.dec_shared_gpu_ms += sh_ms;
+                    p.dec_gpu_gap_ms += gap_ms;
+                    if sh_ms > prev_eval_ms {
+                        p.dec_shared_overrun += 1;
+                    }
+                }
+                if self.plan.merged_shared && i < self.cpu_layers {
+                    std::mem::swap(&mut p.seg_end, &mut p.seg_end_prev);
+                }
+                if i == self.cpu_layers {
+                    p.dec_gpu_layers_cpu_ns += cpu_ns;
+                    p.dec_gpu_layers_gpu_ms += gpu_ms;
+                } else if i == 0 {
+                    p.dec_seg0_cpu_ns += cpu_ns;
+                    p.dec_seg0_gpu_ms += gpu_ms;
+                } else if i == 1 {
+                    p.dec_seg1_cpu_ns += cpu_ns;
+                    p.dec_seg1_gpu_ms += gpu_ms;
+                } else if i % 4 == 3 {
+                    p.dec_attn_cpu_ns += cpu_ns;
+                    p.dec_attn_gpu_ms += gpu_ms;
+                    p.dec_attn_cnt += 1;
+                } else {
+                    p.dec_delta_cpu_ns += cpu_ns;
+                    p.dec_delta_gpu_ms += gpu_ms;
+                    p.dec_delta_cnt += 1;
+                }
+            } else if self.plan.merged_shared && i < self.cpu_layers {
+                if prev_hot {
+                    self.g.run_until_ex(graph, &self.plan.ready[i], &mut routed);
+                } else {
+                    self.g
+                        .run_until(graph, &self.plan.ready[i], &input, &mut routed);
+                }
+            } else if prev_hot {
+                self.g.run_ex(graph, &mut routed);
+            } else {
+                self.g.run(graph, &input, &mut routed);
+            }
+            if i < self.cpu_layers {
+                if predict {
+                    if let Some(tr) = self.trace.as_mut() {
+                        tr.push_decode_layer(&routed);
+                    }
+                }
+                if record_decode {
+                    let p = self.profile.as_mut().unwrap();
+                    if !self.plan.merged_shared {
+                        let t_rep = Instant::now();
+                        self.g.record(&p.shared_start);
+                        self.g.replay(self.plan.shared[i]);
+                        self.g.record(&p.shared_end);
+                        p.dec_replay_shared_cpu_ns += t_rep.elapsed().as_nanos() as u64;
+                    }
+                    let sample = if i >= self.plan.hot_min {
+                        let miss_mask = self
+                            .hot
+                            .as_mut()
+                            .unwrap()
+                            .observe_decode_layer(i, &routed);
+                        self.pool.eval_masked_profiled(
+                            self.weights.experts[i],
+                            &routed,
+                            miss_mask,
+                            self.g.staging_cpu_ex_mut(),
+                        )
+                    } else {
+                        self.pool
+                            .eval_profiled(self.weights.experts[i], &routed, &mut input)
+                    };
+                    prev_eval_ms = sample.total_ns as f64 / 1e6;
+                    p.add_eval(i, sample);
+                } else {
+                    if !self.plan.merged_shared {
+                        self.g.replay(self.plan.shared[i]);
+                    }
+                    if i >= self.plan.hot_min {
+                        let miss_mask = self
+                            .hot
+                            .as_mut()
+                            .unwrap()
+                            .observe_decode_layer(i, &routed);
+                        self.pool.eval_masked(
+                            self.weights.experts[i],
+                            &routed,
+                            miss_mask,
+                            self.g.staging_cpu_ex_mut(),
+                        );
+                    } else {
+                        self.pool.eval(self.weights.experts[i], &routed, &mut input);
+                    }
+                }
+            }
+        }
+        if predict {
+            if let Some(tr) = self.trace.as_mut() {
+                tr.finish_decode_step();
             }
         }
         self.at += 1;
         if !predict {
+            if self.plan.hot_enabled {
+                if let Some(hot) = self.hot.as_mut() {
+                    hot.pump_uploads(&self.g, &self.weights.experts, false);
+                }
+            }
             return None;
         }
-        Some(self.predict())
+        let next = self.predict_inner(true);
+        if self.plan.hot_enabled {
+            let t_pump = record_decode.then(Instant::now);
+            if let Some(hot) = self.hot.as_mut() {
+                hot.pump_uploads(&self.g, &self.weights.experts, false);
+            }
+            if let (Some(p), Some(t)) = (self.profile.as_mut(), t_pump) {
+                p.dec_hot_pump_ns += t.elapsed().as_nanos() as u64;
+            }
+        }
+        Some(next)
     }
     fn ingest_prompt(&mut self, ids: &[u32], batch: usize) -> usize {
         assert!(!ids.is_empty());
         let mut bytes = 0;
         for chunk in ids.chunks(2048) {
             let mut rows = vec![0.; chunk.len() * 2048];
-            self.weights
-                .table
-                .gather(&mut self.history, chunk, &mut rows)
-                .expect("prompt lookup");
+            let t_g = self.profile.as_ref().map(|_| Instant::now());
+            if self.ple_prefetch {
+                self.weights
+                    .table
+                    .gather_prefetch(&mut self.history, chunk, &mut rows)
+                    .expect("prompt lookup");
+            } else {
+                self.weights
+                    .table
+                    .gather(&mut self.history, chunk, &mut rows)
+                    .expect("prompt lookup");
+            }
+            if let (Some(p), Some(t)) = (self.profile.as_mut(), t_g) {
+                p.pp_gather_ns += t.elapsed().as_nanos() as u64;
+            }
             bytes += self.prompt(chunk, &rows, batch);
+            let t_tr = self.profile.as_ref().map(|_| Instant::now());
             self.trim_table(chunk.len());
+            if let (Some(p), Some(t)) = (self.profile.as_mut(), t_tr) {
+                p.pp_trim_ns += t.elapsed().as_nanos() as u64;
+            }
         }
         bytes
     }
     fn extend(&mut self, ids: &[u32], batch: usize) -> (u32, usize) {
+        let t0 = self.profile.as_ref().map(|_| Instant::now());
         let bytes = self.ingest_prompt(ids, batch);
-        (self.predict(), bytes)
+        let next = self.predict_inner(false);
+        if let Some(hot) = self.hot.as_mut() {
+            hot.pump_uploads(&self.g, &self.weights.experts, true);
+        }
+        if let (Some(p), Some(t)) = (self.profile.as_mut(), t0) {
+            p.pp_total_ns += t.elapsed().as_nanos() as u64;
+        }
+        (next, bytes)
     }
     fn trim_table(&mut self, n: usize) {
         // Release random-access SSD pages periodically without unmapping
@@ -652,18 +1105,57 @@ impl Runner {
         }
     }
     fn advance(&mut self, id: u32) -> u32 {
+        let t_all = self.profile.as_ref().map(|_| Instant::now());
         let mut row = [0.; 2048];
-        self.weights
-            .table
-            .gather(&mut self.history, &[id], &mut row)
-            .expect("token lookup");
+        let t_g = self.profile.as_ref().map(|_| Instant::now());
+        if self.ple_prefetch {
+            self.weights
+                .table
+                .gather_prefetch(&mut self.history, &[id], &mut row)
+                .expect("token lookup");
+        } else {
+            self.weights
+                .table
+                .gather(&mut self.history, &[id], &mut row)
+                .expect("token lookup");
+        }
+        if let (Some(p), Some(t)) = (self.profile.as_mut(), t_g) {
+            p.dec_ple_gather_ns += t.elapsed().as_nanos() as u64;
+        }
         let next = self.step(id, &row, true).unwrap();
+        let t_tr = self.profile.as_ref().map(|_| Instant::now());
         self.trim_table(1);
+        if let (Some(p), Some(t)) = (self.profile.as_mut(), t_tr) {
+            p.dec_trim_ns += t.elapsed().as_nanos() as u64;
+            p.dec_advance_ns += t_all.unwrap().elapsed().as_nanos() as u64;
+            p.dec_steps += 1;
+        }
         next
     }
-    fn predict(&self) -> u32 {
+    fn predict(&mut self) -> u32 {
+        self.predict_inner(false)
+    }
+    fn predict_inner(&mut self, decode: bool) -> u32 {
         let mut routed = [0.; 2064];
-        self.g.run(self.plan.head, &[0.; 2052], &mut routed);
+        if let Some(p) = self.profile.as_mut() {
+            let t0 = Instant::now();
+            self.g
+                .run_timed(self.plan.head, &[0.; 2052], &mut routed, &p.head_start, &p.head_end);
+            let cpu_ns = t0.elapsed().as_nanos() as u64;
+            p.harvest_pp_gpu_layers(&self.g);
+            let gpu_ms = self.g.elapsed_ms(&p.head_start, &p.head_end) as f64;
+            if decode {
+                p.dec_head_calls += 1;
+                p.dec_head_cpu_ns += cpu_ns;
+                p.dec_head_gpu_ms += gpu_ms;
+            } else {
+                p.pp_head_calls += 1;
+                p.pp_head_cpu_ns += cpu_ns;
+                p.pp_head_gpu_ms += gpu_ms;
+            }
+        } else {
+            self.g.run(self.plan.head, &[0.; 2052], &mut routed);
+        }
         assert!(
             routed[1].is_finite() && routed[0] >= 0. && routed[0] < 248320.,
             "bad logits"
@@ -697,7 +1189,11 @@ impl crate::worker::Backend for Runner {
         self.ingest_prompt(ids, self.workspace.capacity);
         // No vocabulary projection is needed for intermediate HTTP chunks.
         if last {
-            self.predict()
+            let tok = self.predict();
+            if let Some(hot) = self.hot.as_mut() {
+                hot.pump_uploads(&self.g, &self.weights.experts, true);
+            }
+            tok
         } else {
             0
         }
@@ -705,6 +1201,30 @@ impl crate::worker::Backend for Runner {
     fn next_token(&mut self, id: u32, pos: usize) -> u32 {
         assert_eq!(pos, self.at);
         self.advance(id)
+    }
+    fn end_reply(&mut self) {
+        if let Some(p) = self.profile.as_mut() {
+            p.report();
+            if let Some(hot) = self.hot.as_mut() {
+                let tot = (hot.hits + hot.misses).max(1);
+                eprintln!(
+                    "  hot_cache: resident={}/{} | hits={}/{} ({:.1}%) | zero_miss_layers={} | uploads={} | evictions={}",
+                    hot.resident(),
+                    hot.cap,
+                    hot.hits,
+                    hot.hits + hot.misses,
+                    100. * hot.hits as f64 / tot as f64,
+                    hot.zero_miss_layers,
+                    hot.uploads,
+                    hot.evictions
+                );
+                hot.reset_stats();
+            }
+            p.reset();
+        }
+        if let Some(tr) = self.trace.as_mut() {
+            tr.flush();
+        }
     }
 }
 
@@ -717,6 +1237,7 @@ pub fn run(
     prompts: &[String],
     batches: &[usize],
     compare: bool,
+    profile: bool,
     n: usize,
     threads: usize,
     layers: Option<usize>,
@@ -784,6 +1305,7 @@ pub fn run(
         warm,
         *batches.iter().max().unwrap(),
         compare,
+        profile,
     );
     if batches.len() > 1 {
         assert!(
@@ -866,6 +1388,12 @@ fn generate(
     check: Option<&mut Vec<u32>>,
 ) -> Vec<u32> {
     runner.reset();
+    if let Some(p) = runner.profile.as_mut() {
+        p.reset();
+    }
+    if let Some(hot) = runner.hot.as_mut() {
+        hot.reset_stats();
+    }
     let begin = Instant::now();
     let (mut id, bytes) = runner.extend(ids, batch);
     let pp = begin.elapsed().as_secs_f64();
@@ -913,6 +1441,26 @@ fn generate(
         tokens.len() - 1,
         (tokens.len() - 1) as f64 / tg
     );
+    if let Some(p) = runner.profile.as_mut() {
+        p.report();
+        if let Some(hot) = runner.hot.as_ref() {
+            let tot = (hot.hits + hot.misses).max(1);
+            eprintln!(
+                "  hot_cache: resident={}/{} | hits={}/{} ({:.1}%) | zero_miss_layers={} | uploads={} | evictions={}",
+                hot.resident(),
+                hot.cap,
+                hot.hits,
+                hot.hits + hot.misses,
+                100. * hot.hits as f64 / tot as f64,
+                hot.zero_miss_layers,
+                hot.uploads,
+                hot.evictions
+            );
+        }
+    }
+    if let Some(tr) = runner.trace.as_mut() {
+        tr.flush();
+    }
     tokens
 }
 #[test]
@@ -1084,6 +1632,7 @@ fn pascal_head_benchmark() {
     let raw = g.alloc(HEAD_BLOCKS * 210);
     let expanded = g.alloc(HEAD_BLOCKS * 274);
     let six = g.alloc(HEAD_BLOCKS * 210);
+    let six_v2 = g.alloc(HEAD_BLOCKS * 210);
     let input = g.alloc(2048 * 4);
     let output = g.alloc(248320 * 4);
     for off in (0..HEAD_BLOCKS).step_by(65536) {
@@ -1105,8 +1654,15 @@ fn pascal_head_benchmark() {
             256,
             &mut [p, six, HEAD_BLOCKS as u64, off as u64, n as u64],
         );
+        g.launch(
+            "q4_pack_six_tiled",
+            n.div_ceil(8) as u32,
+            1,
+            256,
+            &mut [p, six_v2, HEAD_BLOCKS as u64, off as u64, n as u64],
+        );
     }
-    let mut timings = [Vec::new(), Vec::new(), Vec::new()];
+    let mut timings = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     let mut seed = 7283u32;
     for rep in 0..10 {
         let x: Vec<_> = (0..2048)
@@ -1116,12 +1672,25 @@ fn pascal_head_benchmark() {
             })
             .collect();
         g.floats(input, &x);
-        let mut results = [vec![0.; 248320], vec![0.; 248320], vec![0.; 248320]];
-        for i in [rep % 3, (rep + 1) % 3, (rep + 2) % 3] {
+        let mut results = [
+            vec![0.; 248320],
+            vec![0.; 248320],
+            vec![0.; 248320],
+            vec![0.; 248320],
+        ];
+        for i in [rep % 4, (rep + 1) % 4, (rep + 2) % 4, (rep + 3) % 4] {
             let start = Instant::now();
             for _ in 0..10 {
                 if i == 0 {
                     g.launch("q4_head", 248320 / 4, 1, 128, &mut [raw, input, output]);
+                } else if i == 3 {
+                    g.launch(
+                        "q4_six_head_v2",
+                        248320 / 8,
+                        1,
+                        256,
+                        &mut [six_v2, input, output, HEAD_BLOCKS as u64],
+                    );
                 } else {
                     g.launch(
                         if i == 1 {
@@ -1157,7 +1726,10 @@ fn pascal_head_benchmark() {
             }
         }
     }
-    for (kind, mut times) in ["compact", "expanded", "six"].into_iter().zip(timings) {
+    for (kind, mut times) in ["compact", "expanded", "six", "six_v2"]
+        .into_iter()
+        .zip(timings)
+    {
         times.sort_by(f64::total_cmp);
         println!("{kind}: {:.3} ms per projection", times[4]);
     }
@@ -1242,5 +1814,454 @@ fn fused_decode_parity() {
             &mut [fused, x, if gpu { ex } else { 0 }, ids, w, ids, inject],
         );
         eq(&g, plain, fused, 8192);
+    }
+}
+
+/// Isolated P4000 microbenchmark of every Qwen4 decode kernel (no model load).
+#[test]
+#[ignore = "requires Pascal GPU"]
+fn pascal_kernel_breakdown() {
+    let mut g = Gpu::from_cubin(include_bytes!("../../target/qwen4.cubin"));
+    let ev0 = g.event();
+    let ev1 = g.event();
+    let w_big = g.alloc(48 << 20);
+    let state = g.alloc((4096 * 128 + 3 * 8192) * 4);
+    let kv = g.alloc(2048 * 2048);
+    let buf = g.alloc(48 << 20);
+    let ex_w = g.alloc(192 << 20);
+    g.clear(buf, 12 << 20);
+    g.clear(state, 4096 * 128 + 3 * 8192);
+    g.clear(kv, 2048 * 512);
+    // Put valid expert IDs 0..7 in ids
+    let ids_ptr = buf + (8 << 20);
+    g.floats(ids_ptr, &[0., 1., 2., 3., 4., 5., 6., 7., 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125]);
+    let pos_ptr = buf + (9 << 20);
+    g.floats(pos_ptr, &[1023.]);
+
+    fn measure(
+        g: &mut Gpu,
+        ev0: &crate::gpu::Event,
+        ev1: &crate::gpu::Event,
+        label: &str,
+        bytes: usize,
+        iters: usize,
+        mut f: impl FnMut(&mut Gpu),
+    ) {
+        for _ in 0..5 {
+            f(g);
+        }
+        g.sync();
+        g.record(ev0);
+        for _ in 0..iters {
+            f(g);
+        }
+        g.record(ev1);
+        g.sync();
+        let us = g.elapsed_ms(ev0, ev1) as f64 * 1000. / iters as f64;
+        let gbps = if bytes > 0 {
+            bytes as f64 / (us * 1e3)
+        } else {
+            0.
+        };
+        println!("{label:<28} {us:7.2} us  ({gbps:6.1} GB/s)");
+    }
+    macro_rules! bench {
+        ($label:expr, $bytes:expr, $iters:expr, $body:expr) => {
+            measure(&mut g, &ev0, &ev1, $label, $bytes, $iters, $body)
+        };
+    }
+
+    let x = buf;
+    let y = buf + (1 << 20);
+    let z = buf + (2 << 20);
+    let p = buf + (3 << 20);
+    // mv8 shapes (Q8_0: 34 bytes per 32 weights)
+    for (label, n, m) in [
+        ("mv8 hc_down 8192x260", 8192u64, 260u64),
+        ("mv8 hc_up 256x8192", 256, 8192),
+        ("mv8 qkv_gate 2048x12288", 2048, 12288),
+        ("mv8 beta_alpha 2048x64", 2048, 64),
+        ("mv8 ssm_out 4096x2048", 4096, 2048),
+        ("mv8 attn_q 2048x8192", 2048, 8192),
+        ("mv8 attn_kv 2048x512", 2048, 512),
+        ("mv8 attn_out 4096x2048", 4096, 2048),
+        ("mv8 shexp_gu 2048x512", 2048, 512),
+        ("mv8 shexp_dn 512x2048", 512, 2048),
+    ] {
+        let bytes = (n * m / 32 * 34) as usize;
+        bench!(label, bytes, 50, |g| {
+            g.launch(
+                "mv8",
+                m.div_ceil(16) as u32,
+                1,
+                128,
+                &mut [w_big, p, y, n, m],
+            );
+        });
+    }
+    bench!("mvf router 2048x256 FP32", 2048 * 256 * 4, 100, |g| {
+        g.launch("mvf", 64, 1, 128, &mut [w_big, x, y])
+    });
+    bench!("route top8", 0, 200, |g| {
+        g.launch("route", 1, 1, 256, &mut [y, ids_ptr])
+    });
+    bench!("delta (read+write 4.2MB)", 4096 * 128 * 4 * 2, 100, |g| {
+        g.launch(
+            "delta",
+            512,
+            1,
+            DELTA_THREADS,
+            &mut [state + 3 * 8192 * 4, x, z, z, z, z, y],
+        )
+    });
+    bench!("conv 8192", 8192 * 4 * 8, 200, |g| {
+        g.launch("conv", 32, 1, 256, &mut [x, z, state])
+    });
+    bench!("q4_stream_norm 4x2048", 8192 * 4 * 3, 200, |g| {
+        g.launch("q4_stream_norm", 4, 1, 256, &mut [x, z, y])
+    });
+    bench!("q4_bf16 ple_key 2048x8192", 2048 * 8192 * 2, 50, |g| {
+        g.launch("q4_bf16", 2048, 1, 128, &mut [w_big, x, y])
+    });
+    bench!("q4_bf16 ple_val 2048x2048", 2048 * 2048 * 2, 100, |g| {
+        g.launch("q4_bf16", 512, 1, 128, &mut [w_big, x, y])
+    });
+    bench!("attention pos=1024", 1024 * 2048, 100, |g| {
+        g.launch("attention", 16, 16, 128, &mut [pos_ptr, x, kv, y])
+    });
+    bench!("ex12 gate/up 8x(2048x512)", 8 * 512 * 8 * 144, 50, |g| {
+        g.launch("ex12", 128, 8, 128, &mut [ex_w, x, ids_ptr, y, 2048])
+    });
+    bench!("ex13 down 8x(512x2048)", 8 * 2048 * 2 * 176, 50, |g| {
+        g.launch("ex13", 512, 8, 128, &mut [ex_w, x, ids_ptr, y, 512])
+    });
+    bench!("q4_ex12 gate/up 8x(2048x512)", 8 * 512 * 8 * 144, 50, |g| {
+        g.launch("q4_ex12", 128, 8, 128, &mut [ex_w, x, ids_ptr, y, 2048])
+    });
+    bench!("q4_ex13 down 8x(512x2048)", 8 * 2048 * 2 * 176, 50, |g| {
+        g.launch("q4_ex13", 512, 8, 128, &mut [ex_w, x, ids_ptr, y, 512])
+    });
+    bench!("q4_ex12_v2 8-lane int4", 8 * 512 * 8 * 144, 50, |g| {
+        g.launch("q4_ex12_v2", 32, 8, 128, &mut [ex_w, x, ids_ptr, y, 2048])
+    });
+    bench!("q4_ex13_v2 8-lane int4", 8 * 2048 * 2 * 176, 50, |g| {
+        g.launch("q4_ex13_v2", 128, 8, 128, &mut [ex_w, x, ids_ptr, y, 512])
+    });
+    bench!("q4_stream_norm_packed 8192", 8192 * 4 * 3, 200, |g| {
+        g.launch("q4_stream_norm_packed", 4, 1, 256, &mut [x, z, y, p])
+    });
+    bench!("q4_attn_grouped pos=1024", 1024 * 2048, 100, |g| {
+        g.launch("q4_attn_grouped", 16, 2, 64, &mut [pos_ptr, x, kv, y])
+    });
+    g.floats(pos_ptr, &[2047.]);
+    bench!("attention pos=2048", 2048 * 2048, 100, |g| {
+        g.launch("attention", 32, 16, 128, &mut [pos_ptr, x, kv, y])
+    });
+    bench!("q4_attn_grouped pos=2048", 2048 * 2048, 100, |g| {
+        g.launch("q4_attn_grouped", 32, 2, 64, &mut [pos_ptr, x, kv, y])
+    });
+    // Strict parity checks for q4_ex12/13 (vs ex12/13 and vs q4_ex12_grp/q4_ex13_grp)
+    let mut seed = 918273u32;
+    let mut next_b = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as u8
+    };
+    for (kind, bytes, cols, rows) in [(12usize, 144usize, 2048usize, 512usize), (13, 176, 512, 2048)] {
+        let mut raw_w = vec![0u8; 8 * rows * (cols / 256) * bytes];
+        for blk in raw_w.chunks_exact_mut(bytes) {
+            for b in blk.iter_mut() {
+                *b = next_b();
+            }
+            blk[1] = 0x1e + (next_b() & 3);
+            blk[3] = 0x1e + (next_b() & 3);
+        }
+        g.upload(ex_w, &raw_w);
+        let x_host: Vec<f32> = (0..8 * cols)
+            .map(|_| (next_b() as f32 - 128.) * 0.013)
+            .collect();
+        g.floats(x, &x_host);
+        let mut ref_out = vec![0f32; 8 * rows];
+        let mut new_out = vec![0f32; 8 * rows];
+        g.launch(&format!("ex{kind}"), (rows / 4) as u32, 8, 128, &mut [ex_w, x, ids_ptr, y, cols as u64]);
+        g.read(y, &mut ref_out);
+        g.launch(&format!("q4_ex{kind}"), (rows / 4) as u32, 8, 128, &mut [ex_w, x, ids_ptr, y, cols as u64]);
+        g.read(y, &mut new_out);
+        let mut max_rel = 0f32;
+        for (a, b) in ref_out.iter().zip(&new_out) {
+            assert!(a.is_finite() && b.is_finite());
+            max_rel = max_rel.max((a - b).abs() / (1. + a.abs()));
+        }
+        println!("q4_ex{kind} vs ex{kind}: max rel err = {max_rel:.3e}");
+        assert!(max_rel < 2e-4, "q4_ex{kind} rel err {max_rel}");
+        g.launch(&format!("q4_ex{kind}_v2"), (rows / 16) as u32, 8, 128, &mut [ex_w, x, ids_ptr, y, cols as u64]);
+        let mut v2_out = vec![0f32; 8 * rows];
+        g.read(y, &mut v2_out);
+        let max_rel2 = ref_out.iter().zip(&v2_out).map(|(a, b)| (a - b).abs() / (1. + a.abs())).fold(0f32, f32::max);
+        println!("q4_ex{kind}_v2 vs ex{kind}: max rel err = {max_rel2:.3e}");
+        assert!(max_rel2 < 2e-4, "q4_ex{kind}_v2 rel err {max_rel2}");
+        // Now verify grouped matches q4_ex{kind} BIT-FOR-BIT across 16 tokens with duplicate experts!
+        let n_tok = 16usize;
+        let x_b: Vec<f32> = (0..n_tok * 8 * cols).map(|_| (next_b() as f32 - 128.) * 0.011).collect();
+        g.floats(x, &x_b);
+        let mut id_b = vec![0f32; n_tok * 16];
+        for t in 0..n_tok {
+            for r in 0..8 {
+                id_b[t * 16 + r] = ((t * 3 + r) % 8) as f32;
+                id_b[t * 16 + 8 + r] = 0.125;
+            }
+        }
+        g.floats(ids_ptr, &id_b);
+        let out_a = buf + (4 << 20);
+        let out_b = buf + (6 << 20);
+        let queues = buf + (10 << 20);
+        let counts = buf + (11 << 20);
+        let tiles = buf + (12 << 20);
+        g.launch(&format!("q4_ex{kind}_v2"), (rows / 16) as u32, (8 * n_tok) as u32, 128, &mut [ex_w, x, ids_ptr, out_a, cols as u64]);
+        g.clear(counts, 256);
+        g.clear(tiles, 1);
+        g.launch("enqueue", ((8 * n_tok).div_ceil(256)) as u32, 1, 256, &mut [ids_ptr, queues, counts, n_tok as u64]);
+        g.launch("q4_make_tiles8", 1, 1, 256, &mut [counts, tiles]);
+        let max_tiles = (8 * n_tok + 256) as u32;
+        g.launch(&format!("q4_ex{kind}_v2_grp"), (rows / 16) as u32, max_tiles, 128, &mut [ex_w, x, out_b, cols as u64, n_tok as u64, queues, counts, tiles]);
+        let mut va = vec![0f32; n_tok * 8 * rows];
+        let mut vb = vec![0f32; n_tok * 8 * rows];
+        g.read(out_a, &mut va);
+        g.read(out_b, &mut vb);
+        let diff = va.iter().zip(&vb).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        println!("q4_ex{kind}_v2_grp vs q4_ex{kind}_v2 (16 tok): differing bits = {diff}");
+        assert_eq!(diff, 0);
+    }
+    // Check q4_stream_norm_packed bit-exact parity
+    let sn_x: Vec<f32> = (0..8192).map(|_| (next_b() as f32 - 128.) * 0.02).collect();
+    let sn_g: Vec<f32> = (0..8192).map(|_| (next_b() as f32 - 128.) * 0.01).collect();
+    g.floats(x, &sn_x);
+    g.floats(z, &sn_g);
+    let out_p1 = buf + (4 << 20);
+    let out_p2 = buf + (5 << 20);
+    g.launch("q4_stream_norm", 4, 1, 256, &mut [x, z, y]);
+    g.launch("qact", 32, 1, 256, &mut [y, out_p1, 8192]);
+    g.launch("q4_stream_norm_packed", 4, 1, 256, &mut [x, z, p, out_p2]);
+    let mut a1 = vec![0f32; 8192 * 9 / 32];
+    let mut a2 = vec![0f32; 8192 * 9 / 32];
+    g.read(out_p1, &mut a1);
+    g.read(out_p2, &mut a2);
+    assert_eq!(a1.iter().zip(&a2).filter(|(a, b)| a.to_bits() != b.to_bits()).count(), 0);
+    let mut y1 = vec![0f32; 8192];
+    let mut y2 = vec![0f32; 8192];
+    g.read(y, &mut y1);
+    g.read(p, &mut y2);
+    assert_eq!(y1.iter().zip(&y2).filter(|(a, b)| a.to_bits() != b.to_bits()).count(), 0);
+    println!("q4_stream_norm_packed parity: 0 differing bits");
+    // Measure 128-token prefill ex12+ex13 vs grouped q4_ex12_grp+q4_ex13_grp!
+    let b128 = 128usize;
+    let mut id128 = vec![0f32; b128 * 16];
+    for t in 0..b128 {
+        for r in 0..8 {
+            id128[t * 16 + r] = ((t * 7 + r * 31) % 64) as f32;
+            id128[t * 16 + 8 + r] = 0.125;
+        }
+    }
+    g.floats(ids_ptr, &id128);
+    let q128 = buf + (10 << 20);
+    let c128 = buf + (11 << 20);
+    let t128 = buf + (12 << 20);
+    let y_p = buf + (20 << 20);
+    bench!("prefill128 old ex12", 0, 5, |g| {
+        g.launch("ex12", 128, (8 * b128) as u32, 128, &mut [ex_w, x, ids_ptr, y_p, 2048])
+    });
+    bench!("prefill128 q4_ex12_v2_grp", 0, 5, |g| {
+        g.clear(c128, 256);
+        g.clear(t128, 1);
+        g.launch("enqueue", ((8 * b128).div_ceil(256)) as u32, 1, 256, &mut [ids_ptr, q128, c128, b128 as u64]);
+        g.launch("q4_make_tiles8", 1, 1, 256, &mut [c128, t128]);
+        g.launch("q4_ex12_v2_grp", 32, (8 * b128 + 256) as u32, 128, &mut [ex_w, x, y_p, 2048, b128 as u64, q128, c128, t128]);
+    });
+    bench!("prefill128 old ex13", 0, 5, |g| {
+        g.launch("ex13", 512, (8 * b128) as u32, 128, &mut [ex_w, x, ids_ptr, y_p, 512])
+    });
+    bench!("prefill128 q4_ex13_v2_grp", 0, 5, |g| {
+        g.clear(c128, 256);
+        g.clear(t128, 1);
+        g.launch("enqueue", ((8 * b128).div_ceil(256)) as u32, 1, 256, &mut [ids_ptr, q128, c128, b128 as u64]);
+        g.launch("q4_make_tiles8", 1, 1, 256, &mut [c128, t128]);
+        g.launch("q4_ex13_v2_grp", 128, (8 * b128 + 256) as u32, 128, &mut [ex_w, x, y_p, 512, b128 as u64, q128, c128, t128]);
+    });
+}
+
+/// Verify bit-exact parity and speed of GPU hot-expert DP4A kernels (Q4_K, IQ4_XS, Q5_K)
+/// against real Qwen4 CPU weights, plus measure async UploadStream PCIe bandwidth.
+#[test]
+#[ignore = "requires Pascal GPU and WARP_TEST_Q4_HEADER + WARP_TEST_Q4_TABLE"]
+fn pascal_hot_expert_parity() {
+    let body = Path::new(std::env::var_os("WARP_TEST_Q4_HEADER").unwrap().leak());
+    let table = Path::new(std::env::var_os("WARP_TEST_Q4_TABLE").unwrap().leak());
+    let weights = Weights::open(body, table).unwrap();
+    let mut g = Gpu::from_cubin(include_bytes!("../../target/qwen4.cubin"));
+    let ev0 = g.event();
+    let ev1 = g.event();
+    const SLOT_BYTES: usize = 1_900_544;
+    const UP_OFF: usize = 589_824;
+    const DOWN_OFF: usize = 1_179_648;
+    let slots_gpu = g.alloc(16 * SLOT_BYTES);
+    let tbl_gpu = g.alloc(256 * 8);
+    let x_gpu = g.alloc(2048 * 4);
+    let q_gpu = g.alloc(4096);
+    let eg_gpu = g.alloc(8 * 512 * 4);
+    let eu_gpu = g.alloc(8 * 512 * 4);
+    let h_gpu = g.alloc(8 * 640);
+    let ex_gpu = g.alloc(8 * 2048 * 4);
+    let ids_gpu = g.alloc(64);
+    let pool = Pool::new(weights.body.clone(), 8);
+
+    // Measure UploadStream PCIe HtoD bandwidth for 16 full experts (~29 MiB)
+    let up_stream = crate::gpu::UploadStream::new(g.context());
+    let mut best_up_ms = f64::MAX;
+    let exp_l8 = weights.experts[8];
+    for _ in 0..4 {
+        let t0 = Instant::now();
+        for s in 0..16 {
+            let dst = slots_gpu + (s * SLOT_BYTES) as u64;
+            let [tg, tu, td] = exp_l8;
+            let gs = tg.len / 256;
+            let ds = td.len / 256;
+            up_stream.copy(dst, &tg.bytes(&weights.body)[s * gs..(s + 1) * gs]);
+            up_stream.copy(dst + UP_OFF as u64, &tu.bytes(&weights.body)[s * gs..(s + 1) * gs]);
+            up_stream.copy(dst + DOWN_OFF as u64, &td.bytes(&weights.body)[s * ds..(s + 1) * ds]);
+        }
+        best_up_ms = best_up_ms.min(t0.elapsed().as_secs_f64() * 1000.);
+    }
+    println!(
+        "UploadStream 16 full experts ({:.2} MiB): {:.2} ms ({:.2} GB/s = {:.2} ms/expert)",
+        16. * SLOT_BYTES as f64 / 1048576.,
+        best_up_ms,
+        16. * SLOT_BYTES as f64 / (best_up_ms * 1e6),
+        best_up_ms / 16.
+    );
+
+    // Test both layer 0 (IQ4_XS + Q5_K) and layer 8 (Q4_K + Q5_K) against real CPU pool.eval!
+    let mut input = [0f32; 2064];
+    for i in 0..2048 {
+        input[i] = ((i as f32 * 0.0173).sin() * 1.4) + ((i as f32 * 0.0051).cos() * 0.7);
+    }
+    for h in 0..8 {
+        input[2048 + h] = (h * 11 + 3) as f32;
+        input[2056 + h] = (8 - h) as f32 / 36.;
+    }
+    g.floats(x_gpu, &input[..2048]);
+    g.floats(ids_gpu, &input[2048..]);
+
+    for (layer, gu_kernel) in [(0usize, "q4_hot_gu23"), (8usize, "q4_hot_gu12")] {
+        let [tg, tu, td] = weights.experts[layer];
+        let mut ptrs = [0u64; 256];
+        for h in 0..8 {
+            let id = input[2048 + h] as usize;
+            let dst = slots_gpu + (h * SLOT_BYTES) as u64;
+            let gs = tg.len / 256;
+            let ds = td.len / 256;
+            g.upload(dst, &tg.bytes(&weights.body)[id * gs..(id + 1) * gs]);
+            g.upload(dst + UP_OFF as u64, &tu.bytes(&weights.body)[id * gs..(id + 1) * gs]);
+            g.upload(dst + DOWN_OFF as u64, &td.bytes(&weights.body)[id * ds..(id + 1) * ds]);
+            ptrs[id] = dst;
+        }
+        let tbl_bytes: Vec<u8> = ptrs.iter().flat_map(|v| v.to_le_bytes()).collect();
+        g.upload(tbl_gpu, &tbl_bytes);
+
+        // Run GPU full hot pipeline
+        let run_gpu = |g: &mut Gpu| {
+            g.launch("hot_quant", 8, 1, 256, &mut [x_gpu, q_gpu]);
+            g.launch(gu_kernel, 256, 8, 128, &mut [tbl_gpu, ids_gpu, q_gpu, eg_gpu, eu_gpu]);
+            g.launch("q4_hot_silu_quant", 2, 8, 256, &mut [tbl_gpu, ids_gpu, eg_gpu, eu_gpu, h_gpu]);
+            g.launch("q4_hot_down13", 256, 8, 128, &mut [tbl_gpu, ids_gpu, h_gpu, ex_gpu]);
+        };
+        for _ in 0..5 {
+            run_gpu(&mut g);
+        }
+        g.sync();
+        g.record(&ev0);
+        for _ in 0..50 {
+            run_gpu(&mut g);
+        }
+        g.record(&ev1);
+        g.sync();
+        let us = g.elapsed_ms(&ev0, &ev1) as f64 * 1000. / 50.;
+
+        // Compare GPU weighted sum vs CPU pool.eval!
+        let mut ex_host = vec![0f32; 8 * 2048];
+        g.read(ex_gpu, &mut ex_host);
+        let mut gpu_sum = [0f32; 2048];
+        for h in 0..8 {
+            let scale = input[2056 + h];
+            for i in 0..2048 {
+                gpu_sum[i] += ex_host[h * 2048 + i] * scale;
+            }
+        }
+        let mut cpu_sum = [0f32; 2052];
+        pool.eval(weights.experts[layer], &input, &mut cpu_sum);
+        let diff_bits = gpu_sum.iter().zip(&cpu_sum[..2048]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let max_err = gpu_sum.iter().zip(&cpu_sum[..2048]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        println!(
+            "layer {layer} ({gu_kernel} + silu_q + down13, 8 full experts): {us:.1} us | diff_bits={diff_bits}/2048 | max_abs_err={max_err:.3e}"
+        );
+        assert!(max_err < 1e-4, "layer {layer} hot parity error {max_err}");
+    }
+
+    // End-to-end mixed hit/miss test using real HotCache + UploadStream + eval_masked + q4_finish_ffn_hot
+    let mut hc = HotCache::new(&g, weights.body.clone(), 40, 32 * hot::SLOT_BYTES).unwrap();
+    let streams_ref = g.alloc(8192 * 4);
+    let streams_hot = g.alloc(8192 * 4);
+    let cpu_in = g.alloc(2052 * 4);
+    let cpu_ex_gpu = g.alloc(8 * 2048 * 4);
+    let shared_out = g.alloc(2048 * 4);
+    let score_gpu = g.alloc(4);
+    let inject_gpu = g.alloc(16);
+    let init_streams: Vec<f32> = (0..8192).map(|i| (i as f32 * 0.013).sin()).collect();
+    let init_shared: Vec<f32> = (0..2048).map(|i| (i as f32 * 0.029).cos()).collect();
+    g.floats(shared_out, &init_shared);
+    g.floats(score_gpu, &[0.37]);
+    g.floats(inject_gpu, &[0.25, 0.35, -0.15, 0.45]);
+
+    for &layer in &[0usize, 8, 32, 39] {
+        // Admit experts for ranks 0, 2, 5, 7 (4 hits, 4 misses)
+        let mut partial_sel = [0f32; 16];
+        for (k, &h) in [0usize, 2, 5, 7].iter().enumerate() {
+            partial_sel[k] = input[2048 + h];
+            partial_sel[k + 4] = input[2048 + h];
+        }
+        hc.observe_prefill_layer(layer, &partial_sel);
+        hc.pump_uploads(&g, &weights.experts, true);
+        hc.drain(&g);
+
+        let miss_mask = hc.observe_decode_layer(layer, &input);
+        assert_eq!(miss_mask, 0b0101_1010, "layer {layer} expected 4 hits / 4 misses, got {miss_mask:#010b}");
+        let mut ref_cpu = [0f32; 2052];
+        pool.eval(weights.experts[layer], &input, &mut ref_cpu);
+        let mut masked_cpu = [[0f32; 2048]; 8];
+        pool.eval_masked(weights.experts[layer], &input, miss_mask, &mut masked_cpu);
+
+        // Reference path: full CPU -> q4_finish_ffn
+        g.floats(streams_ref, &init_streams);
+        g.floats(cpu_in, &ref_cpu);
+        g.launch("q4_finish_ffn", 8, 1, 256, &mut [streams_ref, cpu_in, 0, ids_gpu, shared_out, score_gpu, inject_gpu]);
+
+        // Hot hybrid path: GPU hot hits + CPU masked ranks -> q4_finish_ffn_hot
+        g.floats(streams_hot, &init_streams);
+        let flat_cpu: &[f32] = unsafe { std::slice::from_raw_parts(masked_cpu.as_ptr().cast::<f32>(), 8 * 2048) };
+        g.floats(cpu_ex_gpu, flat_cpu);
+        let tbl = hc.table_for_layer(layer);
+        let gu_kernel = if weights.experts[layer][0].kind == 23 { "q4_hot_gu23" } else { "q4_hot_gu12" };
+        g.launch("hot_quant", 8, 1, 256, &mut [x_gpu, q_gpu]);
+        g.launch(gu_kernel, 256, 8, 128, &mut [tbl, ids_gpu, q_gpu, eg_gpu, eu_gpu]);
+        g.launch("q4_hot_silu_quant", 2, 8, 256, &mut [tbl, ids_gpu, eg_gpu, eu_gpu, h_gpu]);
+        g.launch("q4_hot_down13", 256, 8, 128, &mut [tbl, ids_gpu, h_gpu, ex_gpu]);
+        g.launch("q4_finish_ffn_hot", 8, 1, 256, &mut [streams_hot, cpu_ex_gpu, ex_gpu, ids_gpu, tbl, shared_out, score_gpu, inject_gpu]);
+
+        let mut sr = vec![0f32; 8192];
+        let mut sh = vec![0f32; 8192];
+        g.read(streams_ref, &mut sr);
+        g.read(streams_hot, &mut sh);
+        let diff_bits = sr.iter().zip(&sh).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let max_err = sr.iter().zip(&sh).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        println!("mixed 4-hit/4-miss layer {layer}: diff_bits={diff_bits}/8192 | max_abs_err={max_err:.3e}");
+        assert_eq!(diff_bits, 0, "mixed layer {layer} diff_bits={diff_bits} max_err={max_err}");
     }
 }

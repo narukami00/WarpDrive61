@@ -29,6 +29,9 @@ impl Checkpoint {
         }
     }
     pub(super) fn restore(&self, r: &mut Runner) {
+        if let Some(hot) = r.hot.as_mut() {
+            hot.drain(&r.g);
+        }
         for (ptr, buf) in &self.buffers {
             r.g.floats(*ptr, buf)
         }

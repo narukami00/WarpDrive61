@@ -18,6 +18,8 @@ extern "system" {
     fn cuModuleLoadData(h: *mut Handle, p: *const u8) -> i32;
     fn cuModuleGetFunction(f: *mut Handle, h: Handle, s: *const i8) -> i32;
     fn cuMemAlloc_v2(p: *mut Ptr, n: usize) -> i32;
+    #[cfg(feature = "qwen4")]
+    fn cuMemFree_v2(p: Ptr) -> i32;
     fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> i32;
     fn cuMemHostAlloc(p: *mut *mut u8, n: usize, flags: u32) -> i32;
     fn cuMemFreeHost(p: *mut u8) -> i32;
@@ -46,6 +48,28 @@ extern "system" {
     fn cuGraphInstantiateWithFlags(e: *mut Handle, g: Handle, flags: u64) -> i32;
     fn cuGraphDestroy(g: Handle) -> i32;
     fn cuGraphLaunch(e: Handle, s: Handle) -> i32;
+    #[cfg(feature = "qwen4")]
+    fn cuEventCreate(e: *mut Handle, flags: u32) -> i32;
+    #[cfg(feature = "qwen4")]
+    fn cuEventDestroy_v2(e: Handle) -> i32;
+    #[cfg(feature = "qwen4")]
+    fn cuEventRecord(e: Handle, s: Handle) -> i32;
+    #[cfg(feature = "qwen4")]
+    fn cuEventRecordWithFlags(e: Handle, s: Handle, flags: u32) -> i32;
+    #[cfg(feature = "qwen4")]
+    fn cuEventSynchronize(e: Handle) -> i32;
+    #[cfg(feature = "qwen4")]
+    fn cuEventElapsedTime(ms: *mut f32, start: Handle, end: Handle) -> i32;
+}
+#[cfg(feature = "qwen4")]
+pub struct Event(Handle);
+#[cfg(feature = "qwen4")]
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe {
+            cuEventDestroy_v2(self.0);
+        }
+    }
 }
 #[track_caller]
 fn check(e: i32) {
@@ -61,6 +85,13 @@ fn check(e: i32) {
 const INPUT_BYTES: usize = 8208;
 const RESULT_BYTES: usize = 8256;
 const HOT: usize = 8192;
+#[cfg(feature = "qwen4")]
+const CPU_EX_OFF: usize = INPUT_BYTES + RESULT_BYTES + HOT * 4;
+#[cfg(feature = "qwen4")]
+const CPU_EX_BYTES: usize = 8 * 2048 * 4;
+#[cfg(feature = "qwen4")]
+const STAGING: usize = CPU_EX_OFF + CPU_EX_BYTES;
+#[cfg(not(feature = "qwen4"))]
 const STAGING: usize = INPUT_BYTES + RESULT_BYTES + HOT * 4;
 pub struct Gpu {
     context: Handle,
@@ -128,6 +159,12 @@ impl Gpu {
             let mut p = 0;
             check(cuMemAlloc_v2(&mut p, n));
             p
+        }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn free_mem(&self, p: Ptr) {
+        if p != 0 {
+            unsafe { check(cuMemFree_v2(p)) }
         }
     }
     pub fn upload(&self, p: Ptr, v: &[u8]) {
@@ -264,6 +301,179 @@ impl Gpu {
     pub fn replay(&self, e: Handle) {
         unsafe { check(cuGraphLaunch(e, self.stream)) }
     }
+    #[cfg(feature = "qwen4")]
+    pub fn event(&self) -> Event {
+        unsafe {
+            let mut e = 0;
+            check(cuEventCreate(&mut e, 0));
+            Event(e)
+        }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn record(&self, e: &Event) {
+        unsafe { check(cuEventRecord(e.0, self.stream)) }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn record_external(&self, e: &Event) {
+        // CU_EVENT_RECORD_EXTERNAL = 1: updates external event from inside a captured graph.
+        unsafe { check(cuEventRecordWithFlags(e.0, self.stream, 1)) }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn sync_event(&self, e: &Event) {
+        unsafe { check(cuEventSynchronize(e.0)) }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn run_until(&self, graph: Handle, ready: &Event, input: &[f32; 2052], out: &mut [f32; 2064]) {
+        unsafe {
+            std::ptr::copy_nonoverlapping(input.as_ptr().cast::<u8>(), self.staging, INPUT_BYTES)
+        }
+        self.replay(graph);
+        self.sync_event(ready);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.staging.add(INPUT_BYTES),
+                out.as_mut_ptr().cast::<u8>(),
+                RESULT_BYTES,
+            )
+        }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn run_until_timed(
+        &self,
+        graph: Handle,
+        ready: &Event,
+        input: &[f32; 2052],
+        out: &mut [f32; 2064],
+        start: &Event,
+        end: &Event,
+    ) {
+        unsafe {
+            std::ptr::copy_nonoverlapping(input.as_ptr().cast::<u8>(), self.staging, INPUT_BYTES)
+        }
+        self.record(start);
+        self.replay(graph);
+        self.record(end);
+        self.sync_event(ready);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.staging.add(INPUT_BYTES),
+                out.as_mut_ptr().cast::<u8>(),
+                RESULT_BYTES,
+            )
+        }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn staging_cpu_ex_mut(&self) -> &mut [[f32; 2048]; 8] {
+        unsafe { &mut *self.staging.add(CPU_EX_OFF).cast::<[[f32; 2048]; 8]>() }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn capture_cpu_ex(&self, p: Ptr) {
+        unsafe {
+            check(cuMemcpyHtoDAsync_v2(
+                p,
+                self.staging.add(CPU_EX_OFF),
+                CPU_EX_BYTES,
+                self.stream,
+            ))
+        }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn run_until_ex(&self, graph: Handle, ready: &Event, out: &mut [f32; 2064]) {
+        self.replay(graph);
+        self.sync_event(ready);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.staging.add(INPUT_BYTES),
+                out.as_mut_ptr().cast::<u8>(),
+                RESULT_BYTES,
+            )
+        }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn run_until_ex_timed(
+        &self,
+        graph: Handle,
+        ready: &Event,
+        out: &mut [f32; 2064],
+        start: &Event,
+        end: &Event,
+    ) {
+        self.record(start);
+        self.replay(graph);
+        self.record(end);
+        self.sync_event(ready);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.staging.add(INPUT_BYTES),
+                out.as_mut_ptr().cast::<u8>(),
+                RESULT_BYTES,
+            )
+        }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn run_ex(&self, graph: Handle, out: &mut [f32; 2064]) {
+        self.replay(graph);
+        self.sync();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.staging.add(INPUT_BYTES),
+                out.as_mut_ptr().cast::<u8>(),
+                RESULT_BYTES,
+            )
+        }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn run_ex_timed(
+        &self,
+        graph: Handle,
+        out: &mut [f32; 2064],
+        start: &Event,
+        end: &Event,
+    ) {
+        self.record(start);
+        self.replay(graph);
+        self.record(end);
+        self.sync();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.staging.add(INPUT_BYTES),
+                out.as_mut_ptr().cast::<u8>(),
+                RESULT_BYTES,
+            )
+        }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn elapsed_ms(&self, start: &Event, end: &Event) -> f32 {
+        unsafe {
+            let mut ms = 0f32;
+            check(cuEventElapsedTime(&mut ms, start.0, end.0));
+            ms
+        }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn run_timed(
+        &self,
+        graph: Handle,
+        input: &[f32; 2052],
+        out: &mut [f32; 2064],
+        start: &Event,
+        end: &Event,
+    ) {
+        unsafe {
+            std::ptr::copy_nonoverlapping(input.as_ptr().cast::<u8>(), self.staging, INPUT_BYTES)
+        }
+        self.record(start);
+        self.replay(graph);
+        self.record(end);
+        self.sync();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.staging.add(INPUT_BYTES),
+                out.as_mut_ptr().cast::<u8>(),
+                RESULT_BYTES,
+            )
+        }
+    }
 }
 impl Drop for Gpu {
     fn drop(&mut self) {
@@ -295,6 +505,16 @@ impl UploadStream {
             check(cuMemcpyHtoDAsync_v2(dst, data.as_ptr(), data.len(), self.0));
             check(cuStreamSynchronize(self.0))
         }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn copy_async(&self, dst: Ptr, data: &[u8]) {
+        unsafe {
+            check(cuMemcpyHtoDAsync_v2(dst, data.as_ptr(), data.len(), self.0));
+        }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn sync(&self) {
+        unsafe { check(cuStreamSynchronize(self.0)) }
     }
 }
 impl Drop for UploadStream {

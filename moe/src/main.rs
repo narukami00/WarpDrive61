@@ -97,7 +97,7 @@ fn main() {
             "--file" => prompt = Some(std::fs::read_to_string(args.next().unwrap()).unwrap()),
             _ => {
                 #[cfg(feature = "qwen4")]
-                println!("warp-qwen4 --model BODY --qwen4 TABLE [--worker] [--ctx 8192] [--probe 30000,50000,100000] [--batch 128] [--compare-decode] [-p TEXT | --file PATH] [--qwen4-prompt TEXT] [-n 128] [--threads 8] [--gpu-layers COUNT] [--repeat N] [--lazy]");
+                println!("warp-qwen4 --model BODY --qwen4 TABLE [--worker] [--ctx 8192] [--probe 30000,50000,100000] [--batch 128] [--profile] [--compare-decode] [-p TEXT | --file PATH] [--qwen4-prompt TEXT] [-n 128] [--threads 8] [--gpu-layers COUNT] [--repeat N] [--lazy]");
                 println!("warp-moe [--model PATH] [--inspect-qwen4 TABLE] [--ctx 8192] [--batch N] [--profile] [--expert-cache | --compare-decode | --compare-experts | --compare-prefetch | --compare-pipeline] [--probe 30000,50000,75000] [--gpu-layers COUNT] [--threads 8] [-n 128] [-p TEXT | --file PATH] [--lazy] [--raw] [--repeat N] [--tokens]");
                 return;
             }
@@ -145,7 +145,6 @@ fn main() {
     if let Some(t) = q4 {
         assert!(
             !raw && threads.len() == 1
-                && !profile
                 && matches!(
                     mode,
                     engine::DecodeMode::None | engine::DecodeMode::Attention
@@ -164,6 +163,7 @@ fn main() {
             &q4_prompts,
             &batches,
             mode == engine::DecodeMode::Attention,
+            profile,
             n,
             threads[0],
             gpu_layers,

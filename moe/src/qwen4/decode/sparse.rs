@@ -96,13 +96,23 @@ pub(super) fn attend(
                 512,
                 &mut [pos, s.scores, stride as u64, s.selected],
             );
-            g.launch(
-                "qsa_attention",
-                tiles,
-                b * 16,
-                128,
-                &mut [pos, temp, cache, partial, s.selected],
-            );
+            if b == 1 {
+                g.launch(
+                    "q4_qsa_grouped",
+                    tiles,
+                    2,
+                    64,
+                    &mut [pos, temp, cache, partial, s.selected],
+                );
+            } else {
+                g.launch(
+                    "qsa_attention",
+                    tiles,
+                    b * 16,
+                    128,
+                    &mut [pos, temp, cache, partial, s.selected],
+                );
+            }
             g.launch(
                 "qsa_merge",
                 16 * b,
@@ -113,13 +123,23 @@ pub(super) fn attend(
             return;
         }
     }
-    g.launch(
-        "attention",
-        tiles,
-        b * 16,
-        128,
-        &mut [pos, temp, cache, partial],
-    );
+    if b == 1 {
+        g.launch(
+            "q4_attn_grouped",
+            tiles,
+            2,
+            64,
+            &mut [pos, temp, cache, partial],
+        );
+    } else {
+        g.launch(
+            "attention",
+            tiles,
+            b * 16,
+            128,
+            &mut [pos, temp, cache, partial],
+        );
+    }
     g.launch(
         "merge",
         16 * b,
@@ -280,6 +300,32 @@ mod tests {
             g.read(ids, &mut got);
             let mut values = vec![0.; B * 4096];
             g.read(out, &mut values);
+            // Also verify single-token GQA-grouped sparse attention matches token 0 bit-for-bit.
+            let out_grp = g.alloc(4096 * 4);
+            let scratch_grp = g.alloc(33 * 16 * 258 * 4);
+            g.launch(
+                "q4_qsa_grouped",
+                33,
+                2,
+                64,
+                &mut [pos, q, kv, scratch_grp, ids],
+            );
+            g.launch(
+                "qsa_merge",
+                16,
+                1,
+                256,
+                &mut [pos, scratch_grp, qg, out_grp, 33],
+            );
+            let mut grp_vals = vec![0.; 4096];
+            g.read(out_grp, &mut grp_vals);
+            for d in 0..4096 {
+                assert_eq!(
+                    grp_vals[d].to_bits(),
+                    values[d].to_bits(),
+                    "q4_qsa_grouped parity end={end} d={d}"
+                );
+            }
             for i in 0..B {
                 let visible = end - B + i + 1;
                 let rows = selected_tokens(&queries[i], &pooled, visible);
