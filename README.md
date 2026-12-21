@@ -6,6 +6,8 @@ A Rust and CUDA inference engine for the NVIDIA Quadro P4000. The target is a Wi
 
 After building, double-click `start-pascal-server.bat` for [local web chat](http://127.0.0.1:8787/) or `start-pascal-code.bat` to pick a project for Pi. Choose `--opencode`, `--omp` or `--codex` for an alternative harness. Web chat streams local reasoning with a context-aware budget, offers reversible conversation summaries and includes a canvas for previewing and exporting files. Use `--reasoning-budget 384` for shorter planning or `--html --prompt "Make a piano"` with Pi or OMP for a single page. The compact profiles can edit files directly. See [setup, API examples and benchmark results](moe/SERVER.md).
 
+For longer Pi projects, use `--session NAME` to resume work, `--plan` for read-only review and `--allow-edit FILE` for each file Pi may change. You can watch prompt reuse and decode speed by clicking the model status in web chat. The [Pi field trials](moe/pilot/README.md) cover an arcade game, an SVG poster, a two-file repair and a decision across 740 records.
+
 ## Cyber-Tiel-Coder 35B A3B
 
 This branch contains the [hybrid CPU and CUDA runner](moe/README.md) for the specific Qwen 3.5 MoE UD-Q4_K_XL file. The [dense baseline](https://github.com/narukami00/WarpDrive61/tree/gemma-p4000) remains available separately.

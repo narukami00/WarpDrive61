@@ -2,10 +2,34 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
 
 const readOnly = new Set(["read", "grep", "find", "ls"]);
 const changes = new Set(["write", "edit"]);
 const stop = reason => ({ block: true, reason, terminate: true });
+
+// Only parse the edited file. Never import the project or run generated code.
+export function syntaxFeedback(file) {
+    const ext = path.extname(file).toLowerCase();
+    const python = ext === ".py" || ext === ".pyi";
+    if (!python && ext !== ".mjs" && ext !== ".cjs") return;
+    const exe = python ? process.env.WARP_PI_PYTHON : process.execPath;
+    if (!exe || !path.isAbsolute(exe) || fs.statSync(file).size > 512 * 1024) return;
+    const args = python ? ["-I", "-S", "-c",
+        "import sys; compile(sys.stdin.buffer.read().decode('utf-8-sig'), '<edited>', 'exec')"]
+        : ["--check", "--input-type=" + (ext === ".mjs" ? "module" : "commonjs")];
+    const check = spawnSync(exe, args, {
+        input: fs.readFileSync(file), encoding: "utf8", timeout: 3000,
+        windowsHide: true, maxBuffer: 65536,
+    });
+    if (check.error || check.status === null) return "Syntax check unavailable.";
+    if (check.status) {
+        const line = check.stderr.match(/(?:<edited>", line |\[stdin\]:)(\d+)/)?.[1];
+        const message = check.stderr.match(/^(?:Syntax|Indentation|Tab|UnicodeDecode)Error: .+$/m)?.[0];
+        return "File saved. Check syntax" + (line ? " at line " + line : "") +
+            ". " + (message || "Parser rejected the file.").slice(0, 200) + " Fix before finishing.";
+    }
+}
 
 // This limits the built-in file tools. It is not a filesystem sandbox.
 export function projectPath(cwd, input, writing) {
@@ -116,7 +140,16 @@ export default function warp(pi) {
             return stop(error.message);
         }
     });
-    pi.on("tool_result", event => {
+    pi.on("tool_result", (event, ctx) => {
+        if (changes.has(event.toolName) && !event.isError) {
+            let note;
+            try {
+                const {file} = projectPath(ctx.cwd, event.input.path, true);
+                note = syntaxFeedback(file);
+            } catch { note = "Syntax check unavailable."; }
+            if (note) return {content:[...event.content,{type:"text",text:"[Warp] "+note}]};
+            return;
+        }
         if (!readOnly.has(event.toolName) || event.isError) return;
         const text = event.content.filter(p => p.type === "text").map(p => p.text).join("\n");
         if (text.length > 9000 || event.content.some(p => p.type !== "text")) {

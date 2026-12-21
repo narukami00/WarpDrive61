@@ -3,7 +3,28 @@ import { test } from "node:test";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import warp, {projectPath} from "./warp-pi.mjs";
+import warp, {projectPath, syntaxFeedback} from "./warp-pi.mjs";
+import { execFileSync } from "node:child_process";
+
+test("syntax feedback parses local edits without executing the project", t => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "warp-syntax-"));
+    t.after(() => fs.rmSync(cwd, {recursive:true,force:true}));
+    process.env.WARP_PI_PYTHON = execFileSync("python",["-I","-S","-c","import sys; print(sys.executable)"],{encoding:"utf8"}).trim();
+    const handlers = {};
+    warp({on:(name,fn)=>handlers[name]=fn});
+    for (const [name,valid,bad] of [
+        ["test.py","raise Exception('never run')","a = 42\nelif x:"],
+        ["test.mjs","export const x = 5; throw Error()","const x = 2;\nlet = ;"],
+        ["test.cjs","throw Error()","let x = 2;\nconst a = ;"],
+    ]) {
+        const file=path.join(cwd,name);
+        fs.writeFileSync(file,valid);
+        assert.equal(syntaxFeedback(file),undefined);
+        fs.writeFileSync(file,bad);
+        const patch=handlers.tool_result({toolName:"edit",input:{path:file},content:[]},{cwd});
+        assert.match(patch.content[0].text,/line 2.*SyntaxError/);
+    }
+});
 
 test("file scope, budget, backups and result clipping", t => {
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), "warp-test-"));

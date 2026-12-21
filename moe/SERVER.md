@@ -9,7 +9,11 @@ Double-click `start-pascal-server.bat` at the repository root. It opens [the loc
 - Enter sends, Shift+Enter inserts a line, Escape stops generation and Ctrl+U starts a conversation. Stopping during prefill can take until the current batch finishes.
 - Attach or drop UTF-8 text or code. File contents go into the prompt. The browser has no autonomous access to the filesystem or terminal.
 - Set a per-chat system prompt and reply budget in Settings. The default maximum is 4,096 new tokens. Pause briefly while typing to see the token count including attachments and how many reply tokens fit. When an answer stops at the limit, select **Continue** to append from the last character without starting another reasoning pass. It needs free context space.
-- Search by title, double-click a title to rename, edit the last question in a new branch, regenerate, copy code or export Markdown. Chat history including attachments lives in browser local storage. Avoid secrets. A different browser or port has its own history.
+- Search by title or message text, double-click a title to rename, edit the last question in a new branch, regenerate, copy code or export Markdown. Chat history including attachments lives in browser local storage. Avoid secrets. A different browser or port has its own history.
+
+- Click the model status to inspect the active worker, context use, prompt reuse and recent decode rates. The list is sampled by this tab every two seconds and can miss short requests.
+- The current tab checkpoints a streaming answer every five seconds and on page exit when storage is available. Reloading after an interruption opens a recovered branch. **Continue** starts a fresh generation from its last text. The server does not keep the disconnected job running for you.
+- Settings offers **Save JSON** and **Import as new chat**. A backup contains system instructions, reasoning, summaries and attachments. Keep backups private and import only trusted ones. The API key is excluded. The import limit is 4 MB. Markdown export still omits reasoning.
 
 ### Reasoning and canvas
 
@@ -43,15 +47,47 @@ Double-click `start-pascal-code.bat` and select a trusted folder, or pass a fold
 
 **The harness can directly change files.** Use a trusted project with a recoverable working tree and inspect the diff. The profiles are conveniences, not sandboxes. **Codex can run shell commands** under its workspace-write sandbox. The other compact profiles request file tools. Review the permissions in your client. Project configurations may still affect harness behavior.
 
-Pi is the default. Its profile enables read, edit and write and skips extension, skill, MCP, template and context-file discovery. Add `--project-context` for Pi to load project instructions such as AGENTS.md. OpenCode runs standalone with a local provider and a restrictive permission list. Oh My Pi uses a short system prompt, read and write, with a five-minute cap on one-shot tasks. Codex uses the local Responses endpoint and an isolated CODEX_HOME. The CLI may warn about fallback model metadata. Runtime profiles use `moe/target` and process environment overrides. The launcher leaves existing global configuration files alone.
+Pi is the default. The profile is tested with Pi 1.8.0. OpenCode runs standalone with a local provider and a restrictive permission list. Oh My Pi uses a short system prompt, read and write, with a five-minute cap on one-shot tasks. Codex uses the local Responses endpoint and an isolated CODEX_HOME. The CLI may warn about fallback model metadata. Runtime profiles use `moe/target` and process environment overrides. The launcher leaves existing global configuration files alone.
 
 All four launcher profiles use automatic reasoning by default. Set `--reasoning-budget 384` to reduce time spent thinking on each request, or `--reasoning-budget off` for direct responses. These limits apply per generation. A multi-step agent can still fill its history, so use the harness's own session compaction when needed.
+
+### Pi for longer projects
+
+```powershell
+.\start-pascal-code.bat "D:\projects\demo" --plan --session import-v2 --prompt "Trace how the importer handles duplicate rows."
+.\start-pascal-code.bat "D:\projects\demo" --session import-v2 --max-steps 48 --reasoning-budget 512 --prompt "Implement the plan. Keep the old API."
+.\start-pascal-code.bat "D:\projects\demo" --continue
+.\start-pascal-code.bat "D:\projects\demo" --plan --brief requirements.md --prompt "Audit the project against these requirements."
+.\start-pascal-code.bat "D:\projects\demo" --allow-edit ledger.py --allow-edit report.py --prompt "Implement SPEC.md."
+```
+
+- **Build** uses read, edit, write, grep, find and ls. **Plan** excludes edit and write. Neither grants a shell. A command to run tests in the final text is a suggestion. Review the diff before you execute anything.
+- **Write scope** can be restricted with one `--allow-edit` per file. Use exact project-relative filenames, including case. Reads still work elsewhere inside the project. The list applies to this invocation only. Repeat it when reopening a session. The write tool also refuses to replace a nonempty file with blank text.
+- **Warm follow-ups** can reuse the previous local reasoning turn when Pi sends an exact continuation of the visible transcript and the requested reply still fits. Changing a prior message, the tool list or the system prompt can drop reuse. The worker keeps one such prefix in memory. It is lost at shutdown. Check actual reuse in the terminal or by clicking the model status in web chat.
+- **Syntax feedback** after a successful edit or write checks UTF-8 Python files (`.py`, `.pyi`) and Node modules (`.mjs`, `.cjs`) up to 512 KiB. Pi receives a short diagnostic if parsing fails. Checks use the launcher’s Python or Node parser without executing the edited program. They do not roll back edits or run tests.
+- **Sessions** belong to a project folder. `--session NAME` creates or reopens one. `--continue` resumes the most recent saved session here. One-shot prompts without these flags use no saved conversation. Pi stores session files and original file backups under `moe/target/warp-pi`. Keep them private. Copy important work elsewhere before cleaning the build directory.
+- **Context** is tuned to the loaded worker. At 32,768 tokens, Pi starts compacting above 26,215 estimated tokens and aims to keep the latest 8,192. Use `/compact` interactively to focus the summary earlier. A single huge prompt can still exceed the window. Attach a UTF-8 text file inside the project with `--brief` (600 KB file cap). Use search and line ranges when the full file would crowd out the answer.
+- **Limits** apply per prompt. The profile stops after 32 tool calls by default, or before a third consecutive identical call. Adjust `--max-steps` from 1 to 256. Reads return at most 180 lines, search and listings at most 60 results, and text results are clipped at 9,000 characters. A malformed function envelope at the end of an answer can trigger one fresh model decision. The omitted call is never executed as text.
+- **Backups** capture the first version of each existing regular file before Pi edits it within a prompt. The terminal prints the backup folder. It contains `project.txt` and a `files` tree with the original relative paths. Compare before restoring manually. New files have no prior copy. Files over 8 MiB, linked write targets and direct access to selected sensitive paths are blocked. These checks cover Pi's exposed file tools only. Search, local project instructions, shell commands entered by a user and operating system races are outside this protection.
+- The launcher sets `PI_OFFLINE`, loads only [our Pi extension](warp-pi.mjs) for normal tasks, and disables automatic discovery of skills, MCP and templates. Use `--project-context` to enable project instructions in a trusted folder. It writes local provider and compaction defaults on launch, separate from your global Pi installation.
+
+These features adapt ideas from OpenCode’s [compaction](https://opencode.ai/docs/compaction/), [agent roles](https://opencode.ai/docs/agents/) and [snapshots](https://opencode.ai/docs/snapshots/). They use Pi's native session model and extension hooks. Backups are file copies, with no automatic Git rollback.
+
+### Single-file prototypes
 
 For a new single-page prototype, try Pi or OMP with `--html` in an existing project folder. This disables tools, checks for a complete HTML document and writes a new `index.html` without overwriting an existing file. If the document cuts off, the launcher requests one direct continuation of up to 2,048 tokens from the local server. Inspect generated code before running it. The check cannot verify behavior or safety.
 
 ```powershell
-.\start-pascal-code.bat "D:\projects\demo" --omp --html --reasoning-budget 384 --prompt "Make an interactive piano with eight keys"
+.\start-pascal-code.bat "D:\projects\demo" --html --reasoning-budget 384 --prompt "Make an interactive piano with eight keys"
 ```
+
+For Pi, `--svg` saves a static `art.svg`. The launcher parses XML and rejects common active elements and external links. This is a format check, not a security guarantee. The two Pi artifact profiles request up to 8,192 output tokens, capped at half the context, and allow one direct continuation. Use `--keep-draft` for a separate text copy of a rejected answer.
+
+```powershell
+.\start-pascal-code.bat "D:\projects\demo" --svg --keep-draft --prompt "Draw a moonlit port as an art deco poster."
+```
+
+See the [Pi field trials](pilot/README.md) for reproducible game, SVG, coding and long-session benchmarks.
 
 ### Browser game comparison
 

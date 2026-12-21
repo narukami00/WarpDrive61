@@ -523,6 +523,7 @@ sandbox="unelevated"
         env["WARP_PI_STEPS"] = str(args.max_steps or 32)
         env["WARP_PI_PLAN"] = "1" if args.plan else "0"
         env["WARP_PI_ALLOWED"] = json.dumps(allowed)
+        env["WARP_PI_PYTHON"] = sys.executable
         if args.session:
             cmd.extend(["--session-id", args.session])
         elif args.resume_last:
