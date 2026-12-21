@@ -942,6 +942,79 @@ mod tests {
 
     #[cfg(feature = "qwen4")]
     #[test]
+    #[ignore = "CPU-only Qwen4 prefetch timings with WARP_TEST_Q4_HEADER and WARP_TEST_Q4_TABLE"]
+    fn bench_qwen4_prefetch() {
+        use std::{path::PathBuf, time::Instant};
+        let body = PathBuf::from(std::env::var_os("WARP_TEST_Q4_HEADER").unwrap());
+        let table = PathBuf::from(std::env::var_os("WARP_TEST_Q4_TABLE").unwrap());
+        let weights = crate::qwen4::Weights::open(&body, &table).unwrap();
+        let mut pool = Pool::new(weights.body.clone(), 8);
+        // Same CPU placement as the 32K HTTP worker. Vary the top eight
+        // ranks per layer and step. No GPU, attention, or live routing.
+        let layers = &weights.experts[..32];
+        let mut inputs = Vec::new();
+        for step in 0..4 {
+            for layer in 0..layers.len() {
+                let mut row = [0f32; 2064];
+                for (k, x) in row[..2048].iter_mut().enumerate() {
+                    *x = ((k + 17 * step + 71 * layer) as f32 * 0.0123).cos();
+                }
+                for rank in 0..8 {
+                    row[2048 + rank] = ((layer * 53 + step * 19 + rank * 37) % 256) as f32;
+                    row[2056 + rank] = (8 - rank) as f32 / 36.;
+                }
+                inputs.push(row);
+            }
+        }
+        let mut output = vec![[0f32; 2052]; inputs.len()];
+        let mut reference = output.clone();
+        let bytes: usize = layers.iter().flatten().map(|w| w.len / 256 * 8).sum();
+        println!("logical expert MiB/step {:.2}", bytes as f64 / 1048576.);
+        let mut ms = [vec![], vec![], vec![]];
+        let orders = [
+            [0, 1, 2],
+            [2, 1, 0],
+            [1, 2, 0],
+            [0, 2, 1],
+            [2, 0, 1],
+            [1, 0, 2],
+        ];
+        for round in 0..13 {
+            let order = if round == 0 {
+                orders[0]
+            } else {
+                orders[(round - 1) % 6]
+            };
+            for i in order {
+                pool.prefetch = [0, _MM_HINT_T0, _MM_HINT_T1][i];
+                let start = Instant::now();
+                for (j, (input, dst)) in inputs.iter().zip(&mut output).enumerate() {
+                    pool.eval(layers[j % layers.len()], input, dst);
+                }
+                let elapsed = start.elapsed().as_secs_f64() * 1000. / 4.;
+                if round == 0 && i == 0 {
+                    reference.copy_from_slice(&output);
+                }
+                for (a, b) in reference.as_flattened().iter().zip(output.as_flattened()) {
+                    assert!(a.is_finite() && a.to_bits() == b.to_bits());
+                }
+                if round > 0 {
+                    ms[i].push(elapsed);
+                }
+            }
+        }
+        for (label, mut values) in ["off", "T0", "T1"].into_iter().zip(ms) {
+            println!("{label} ms/step {values:.2?}");
+            values.sort_by(f64::total_cmp);
+            println!(
+                "{label} median {:.3} ms/step",
+                (values[5] + values[6]) * 0.5
+            );
+        }
+    }
+
+    #[cfg(feature = "qwen4")]
+    #[test]
     #[ignore = "requires WARP_TEST_Q4_HEADER and WARP_TEST_Q4_TABLE"]
     fn bench_group_width() {
         use std::path::PathBuf;
