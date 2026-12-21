@@ -32,6 +32,7 @@ The launcher builds on first use. By default it looks for the model under `pecul
 | `--profile` | Time prompt stages and CPU expert calls during generation. This adds synchronization and timer overhead. |
 | `--expert-cache` | Opt into caching frequently used gate and up weights during decode. Requires eight threads, a batch limit of at least 192 and `-n` of at least 64. Falls back if fewer than 64 positions remain. |
 | `--compare-experts` | Compare ordinary and cached decode with the same attention kernel. Uses the same restrictions as both the cache and the attention benchmark. Select only one decode mode. |
+| `--compare-pipeline` | Replay each prompt chunk with serial and optimized expert execution. Verify the full recurrent state, new KV entries and last hidden vector bit for bit. Compare three CPU prefetch settings at the probes and final position. Use the same context and generation limits as `--compare-prefetch`. |
 | `--compare-prefetch` | Time CPU expert weight prefetch off and on in ABBA order with the same prompt, routes and GPU configuration. Requires a one-shot prompt, context above 8,192 and space for `-n` tokens. Fails on prediction mismatch. |
 | `--compare-decode` | Benchmark both long-context attention kernels at each probe and after the full prompt. Requires a one-shot prompt and a context above 8,192. Reserve `-n` free positions after the prompt. |
 | `--repeat 2` | Reprocess a one-shot prompt with a fresh model state each time. |
@@ -41,6 +42,40 @@ The default batch limit is 5,120 for contexts above 8,192 or one-shot inputs ove
 Use `/context` for position, `/reset` for a fresh conversation, and `/quit` to exit. A reset clears convolution and recurrent state. Subsequent tokens overwrite attention entries in causal order.
 
 ## Performance
+
+### Expert transfers and long-context results
+
+On the Quadro P4000 and i7-7820HQ, the 100,006-token inventory took **467.13 s** to process, down from **503.22 s** with serial transfers. Both paths used the same 102,400-position window, four GPU expert layers, eight CPU threads and 5,120-token batch limit. The new path overlaps weight uploads with CUDA compute. It alternates between the normal staging buffer and the unused expert output buffer. Smaller chunks that cannot fit an entire up matrix there use the serial path.
+
+| Position | Serial prompt tok/s | Overlapped prompt tok/s | Decode without prefetch | Decode T0 (default) | Decode T1 |
+|---:|---:|---:|---:|---:|---:|
+| 30,000 | 354.70 | 406.44 | 17.58 | 18.80 | 18.48 |
+| 50,000 | 290.34 | 323.88 | 16.90 | 17.94 | 17.85 |
+| 100,006 | 198.73 | 214.09 | 14.67 | 15.07 | 15.09 |
+
+[Prompt rates](results/pipeline-prompt.csv) are cumulative, excluding load, snapshots and generation. Replay order alternated by chunk. All 20 resulting states matched bit for bit. [Decode rates](results/pipeline-decode.csv) pool two 96-step branches per setting in forward and reverse order. Every prediction matched. Both CPU hints look 4 KiB ahead. The alternative T1 hint did not improve consistently over T0, so the default stays T0. At 100K the default averaged 26.63 ms per token in CPU expert calls alone. The final answer recalled the keyword and matched the previous inventory answer byte for byte. This checks one workload.
+
+Reproduce with `python long_benchmark.py --probe 30000,50000 --compare-pipeline`. Check the automatic layer placement in the log. This benchmark replays the entire prompt twice and holds two temporary host snapshots per chunk. The prompt CSV and decode trials are written under `target`. In the pipeline log the labels `previous`, `l1` and `current` denote disabled, T0 and T1 respectively. The one-off final generation is separate from the paired trials.
+
+### Short follow-ups
+
+Chunks of 4–191 tokens use CPU workers for offloaded experts. Each worker now handles three remaining routes for one expert together instead of splitting them into two calls. Singleton routes use the decoder's T0 prefetch loop. Larger groups keep their prior four-route limit. The merge still follows the original route order.
+
+[Seventeen paired chunks](results/short-pipeline.csv) covering 1,807 inventory tokens in a 32,768-position window with seven GPU layers averaged 66.86 → 69.29 prompt tokens/s. All state comparisons passed. The number of compressed weight bytes traversed, estimated from the size and number of expert matrix passes, fell 8.74%. This is a logical byte count, not measured DRAM bandwidth. These are short additions to a growing context, not independent cold launches.
+
+| Chunk tokens | Original tok/s | Updated tok/s | Fewer logical weight bytes |
+|---:|---:|---:|---:|
+| 32 | 52.87 | 58.06 | 11.18% |
+| 80 | 64.53 | 65.71 | 10.96% |
+| 144 | 66.95 | 70.65 | 8.20% |
+| 191 | 71.58 | 72.84 | 7.34% |
+
+The table pools four trials of each length. The aggregate includes a final 19-token remainder. To reproduce just the timing run, use these commands from `moe`. The single decode step exercises the checkpoint and is too short to estimate generation throughput.
+
+~~~powershell
+python inventory.py 65
+./target/release/warp-moe.exe --ctx 32768 --batch 5120 --compare-pipeline --probe 32,112,256,447,638,782,862,894,926,1006,1150,1341,1532,1676,1756,1788 --file target/ledger-65.txt -n 1
+~~~
 
 ### CPU experts and GPU overlap
 

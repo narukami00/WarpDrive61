@@ -26,19 +26,33 @@ impl Engine {
     // balances gradual speed changes. Only KV positions >= pos are modified.
     pub fn compare_decode(&mut self, first: u32, pos: usize, n: usize) {
         assert!(
-            (!self.reference.is_empty() || self.hot.compare || self.compare_prefetch)
+            (!self.reference.is_empty()
+                || self.hot.compare
+                || self.compare_prefetch
+                || self.compare_pipeline)
                 && self.checkpoint != 0
                 && pos + n <= self.ctx
         );
         self.gpu.copy(self.checkpoint, self.state, 4 * STATE);
         let mut baseline = None;
-        for old in [true, false, false, true] {
+        use std::arch::x86_64::{_MM_HINT_T0, _MM_HINT_T1};
+        let modes: &[i32] = if self.compare_pipeline {
+            &[-1, _MM_HINT_T0, _MM_HINT_T1, _MM_HINT_T1, _MM_HINT_T0, -1]
+        } else {
+            &[-1, _MM_HINT_T0, _MM_HINT_T0, -1]
+        };
+        for &hint in modes {
+            let old = hint < 0;
             self.gpu.copy(self.state, self.checkpoint, 4 * STATE);
             self.gpu.sync();
             if old && !self.reference.is_empty() {
                 std::mem::swap(&mut self.graphs, &mut self.reference);
             }
-            self.pool.prefetch = !old || !self.compare_prefetch;
+            self.pool.prefetch = if self.compare_prefetch || self.compare_pipeline {
+                hint
+            } else {
+                _MM_HINT_T0
+            };
             self.start_decode(pos, n, old);
             let mut ids = Vec::with_capacity(n);
             let mut id = first;
@@ -61,11 +75,17 @@ impl Engine {
             }
             eprintln!(
                 "paired {pos} {} {n} steps {elapsed:.6}s CPU {:.6}s",
-                if old { "previous" } else { "current" },
+                if old {
+                    "previous"
+                } else if self.compare_pipeline && hint == _MM_HINT_T0 {
+                    "l1"
+                } else {
+                    "current"
+                },
                 cpu.as_secs_f64()
             );
         }
-        self.pool.prefetch = true;
+        self.pool.prefetch = _MM_HINT_T0;
         self.gpu.copy(self.state, self.checkpoint, 4 * STATE);
         self.gpu.sync();
     }
@@ -97,7 +117,72 @@ impl Engine {
         );
     }
 
+    // Timing excludes the checkpoint and bit comparison. Inspect all new KV
+    // entries, the complete recurrent state and the last hidden vector.
+    fn snapshot(&self, pos: usize, n: usize) -> Vec<f32> {
+        let mut data = vec![0.; STATE + 2048 + n * 512 * 10];
+        self.gpu.read(self.state, &mut data[..STATE]);
+        self.gpu.read(self.x, &mut data[STATE..STATE + 2048]);
+        for (layer, dst) in data[STATE + 2048..].chunks_exact_mut(n * 512).enumerate() {
+            self.gpu
+                .read(self.cache + ((layer * self.ctx + pos) * 2048) as u64, dst);
+        }
+        data
+    }
+    pub fn compare_prompt(
+        &mut self,
+        tokens: &[u32],
+        pos: usize,
+        predict: bool,
+        serial_first: bool,
+    ) -> (u32, f64) {
+        assert!(self.checkpoint != 0);
+        self.gpu.copy(self.checkpoint, self.state, 4 * STATE);
+        self.gpu.sync();
+        let mut times = [0.; 2];
+        let mut first = None;
+        let mut id = 0;
+        for overlap in [!serial_first, serial_first] {
+            self.gpu.copy(self.state, self.checkpoint, 4 * STATE);
+            self.gpu.sync();
+            let start = Instant::now();
+            id = self.prefill_impl(tokens, pos, predict, false, overlap);
+            times[overlap as usize] = start.elapsed().as_secs_f64();
+            let data = self.snapshot(pos, tokens.len());
+            if let Some((expected, ref before)) = first {
+                assert_eq!(id, expected);
+                assert!(
+                    data.iter()
+                        .zip(before)
+                        .all(|(a, b): (&f32, &f32)| a.to_bits() == b.to_bits()),
+                    "state mismatch after chunk at {pos}"
+                );
+            } else {
+                first = Some((id, data));
+            }
+        }
+        eprintln!(
+            "pipeline {} {} {:.6} {:.6}",
+            pos + tokens.len(),
+            tokens.len(),
+            times[0],
+            times[1]
+        );
+        (id, times[1])
+    }
+
     pub fn prefill(&mut self, tokens: &[u32], pos: usize, predict: bool, profile: bool) -> u32 {
+        self.prefill_impl(tokens, pos, predict, profile, true)
+    }
+
+    fn prefill_impl(
+        &mut self,
+        tokens: &[u32],
+        pos: usize,
+        predict: bool,
+        profile: bool,
+        overlap: bool,
+    ) -> u32 {
         self.finish_decode();
         self.hot.active = false;
         let b = tokens.len();
@@ -120,7 +205,13 @@ impl Engine {
 
         // Attention and expert evaluation are disjoint. Reuse all large buffers.
         let padded = b.next_multiple_of(16);
-        let ex = alloc(16384 * b + 4096 * (padded - b));
+        let ex_elements = 16384 * b + 4096 * (padded - b);
+        let ex = alloc(ex_elements);
+        // After attention, ex is idle until the down projection. When it can
+        // hold a complete up matrix, use it as the second transfer buffer.
+        let spare = ex_elements * 4;
+        let transfer = (overlap && b >= STREAM && spare >= 144 << 20)
+            .then(|| crate::gpu::UploadStream::new(g.context()));
         let qkv = ex;
         let gate = qkv + (8192 * 4 * b) as u64;
         let k = gate;
@@ -160,6 +251,8 @@ impl Engine {
         let mut selected = vec![0.; 16 * b];
         let mut recurrent = 0;
         let mut times = [0.; 5];
+        let mut pipelined = false;
+        let mut weight_bytes = 0;
         let mut last = Instant::now();
         let mut mark = |g: &Gpu, i: usize| {
             if profile {
@@ -195,6 +288,19 @@ impl Engine {
                         b
                     );
                 }};
+            }
+            let weights = [
+                weight("ffn_gate_exps"),
+                weight("ffn_up_exps"),
+                weight("ffn_down_exps"),
+            ];
+            let pipeline = transfer
+                .as_ref()
+                .filter(|_| weights[0].p == 0 && weights[1].len <= spare);
+            if pipeline.is_some() {
+                pipelined = true;
+                // The previous layer may still be reading stage or ex.
+                g.sync();
             }
             launch!("rms", 1, b, 256, x, w("attn_norm"), norm, 0);
             quant!(norm, 2048, b);
@@ -319,6 +425,10 @@ impl Engine {
                     );
                 }
                 mark(g, 1);
+                if pipeline.is_some() {
+                    // The attention workspace aliases stage.
+                    g.sync();
+                }
                 quant!(aux, 4096, b);
                 mm!("attn_output", out);
             }
@@ -341,16 +451,17 @@ impl Engine {
             quant!(eg, 512, b);
             mm!("ffn_down_shexp", out);
             launch!("shared_add", 8, b, 256, x, out, share);
+            if let Some(stream) = pipeline {
+                assert!(weights[0].len <= capacity && weights[2].len <= capacity);
+                stream.copy(stage, weights[0].bytes(&self.model.map));
+                // qkv / gate share ex. Finish their last use before copying up.
+                g.sync();
+            }
             mark(g, 0);
-            let weights = [
-                weight("ffn_gate_exps"),
-                weight("ffn_up_exps"),
-                weight("ffn_down_exps"),
-            ];
             if weights[0].p == 0 && b < STREAM {
                 g.read(norm, &mut host);
                 g.read(ids, &mut selected);
-                self.pool.batch(weights, &mut host, &selected);
+                weight_bytes += self.pool.batch(weights, &mut host, &selected, overlap);
                 g.floats(out, &host);
                 launch!("residual", 8 * b, 1, 256, x, out);
                 mark(g, 4);
@@ -366,7 +477,9 @@ impl Engine {
                         quant!(eg, 512, b * 8);
                     }
                     let [n, m, _] = t.shape;
-                    let p = if t.p == 0 {
+                    let p = if pipeline.is_some() {
+                        [stage, ex, stage][j]
+                    } else if t.p == 0 {
                         mark(g, 3);
                         assert!(t.len <= capacity);
                         g.upload(stage, t.bytes(&self.model.map));
@@ -391,6 +504,14 @@ impl Engine {
                         counts,
                         tiles
                     );
+                    if let Some(stream) = pipeline {
+                        if j < 2 {
+                            // UploadStream::copy waits for the upload only. The
+                            // kernel runs concurrently on the compute stream.
+                            stream.copy([ex, stage][j], weights[j + 1].bytes(&self.model.map));
+                            g.sync();
+                        }
+                    }
                 }
                 launch!("add_experts", 8, b, 256, x, ex, ids);
                 mark(g, 3);
@@ -398,8 +519,22 @@ impl Engine {
         }
         g.copy(self.x, x + ((b - 1) * 8192) as u64, 8192);
         g.sync();
+        if weight_bytes > 0 && self.compare_pipeline {
+            eprintln!(
+                "cpu_weights {} {} {weight_bytes}",
+                pos + b,
+                if overlap { "optimized" } else { "original" }
+            );
+        }
         if profile {
-            eprintln!("seconds [dense+recurrent, attention, transfer, GPU experts, CPU experts] {times:.3?}");
+            // When pipelined the first upload shares the dense interval and
+            // subsequent uploads share the GPU expert interval.
+            let labels = if pipelined {
+                "dense+gate upload, attention, serial transfer, GPU experts+uploads, CPU experts"
+            } else {
+                "dense+recurrent, attention, transfer, GPU experts, CPU experts"
+            };
+            eprintln!("seconds [{labels}] {times:.3?}");
         }
         if !predict {
             return 0;

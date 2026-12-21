@@ -37,10 +37,12 @@ fn main() {
                     .map(|s| s.parse().expect("invalid batch"))
                     .collect()
             }
-            "--compare-decode" | "--compare-experts" | "--compare-prefetch" | "--expert-cache" => {
+            "--compare-decode" | "--compare-experts" | "--compare-prefetch"
+            | "--compare-pipeline" | "--expert-cache" => {
                 assert!(mode == engine::DecodeMode::None, "choose one decode mode");
                 mode = match a.as_str() {
                     "--compare-decode" => engine::DecodeMode::Attention,
+                    "--compare-pipeline" => engine::DecodeMode::Pipeline,
                     "--compare-prefetch" => engine::DecodeMode::Prefetch,
                     "--compare-experts" => engine::DecodeMode::Experts,
                     _ => engine::DecodeMode::Cache,
@@ -74,7 +76,7 @@ fn main() {
             "-p" | "--prompt" => prompt = args.next(),
             "--file" => prompt = Some(std::fs::read_to_string(args.next().unwrap()).unwrap()),
             _ => {
-                println!("warp-moe [--model PATH] [--ctx 8192] [--batch N] [--profile] [--expert-cache | --compare-decode | --compare-experts | --compare-prefetch] [--probe 30000,50000,75000] [--gpu-layers COUNT] [--threads 8] [-n 128] [-p TEXT | --file PATH] [--lazy] [--raw] [--repeat N] [--tokens]");
+                println!("warp-moe [--model PATH] [--ctx 8192] [--batch N] [--profile] [--expert-cache | --compare-decode | --compare-experts | --compare-prefetch | --compare-pipeline] [--probe 30000,50000,75000] [--gpu-layers COUNT] [--threads 8] [-n 128] [-p TEXT | --file PATH] [--lazy] [--raw] [--repeat N] [--tokens]");
                 return;
             }
         }
@@ -124,7 +126,10 @@ fn main() {
     }
     let compare = matches!(
         mode,
-        engine::DecodeMode::Attention | engine::DecodeMode::Experts | engine::DecodeMode::Prefetch
+        engine::DecodeMode::Attention
+            | engine::DecodeMode::Experts
+            | engine::DecodeMode::Prefetch
+            | engine::DecodeMode::Pipeline
     );
     let batch = *batches.iter().max().unwrap();
     if matches!(
@@ -229,6 +234,7 @@ fn main() {
         let mut pre = 0.;
         let mut id = 0;
         let mut done = 0;
+        let mut chunk = 0;
         for end in probes.iter().copied().chain(std::iter::once(ids.len())) {
             assert!(
                 done < end && end <= ids.len(),
@@ -238,9 +244,17 @@ fn main() {
                 let left = end - done;
                 // Balance each interval to avoid streaming a layer for a tiny tail.
                 let count = left.div_ceil(left.div_ceil(limit));
-                let now = Instant::now();
-                id = e.prefill(&ids[done..done + count], pos, done + count == end, profile);
-                let dt = now.elapsed().as_secs_f64();
+                let span = &ids[done..done + count];
+                let predict = done + count == end;
+                let dt;
+                if mode == engine::DecodeMode::Pipeline {
+                    (id, dt) = e.compare_prompt(span, pos, predict, chunk % 2 == 0);
+                    chunk += 1;
+                } else {
+                    let now = Instant::now();
+                    id = e.prefill(span, pos, predict, profile);
+                    dt = now.elapsed().as_secs_f64();
+                }
                 done += count;
                 pos += count;
                 pre += dt;

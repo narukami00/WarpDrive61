@@ -168,7 +168,18 @@ unsafe fn dot<const K: usize>(w: *const u8, b: &Block) -> f32 {
     let m = half(w.add(2).cast::<u16>().read_unaligned());
     (hsum(acc) as f32 * d - sub as f32 * m) * b.d
 }
-fn project<const K: usize, const N: usize, const PREFETCH: bool>(
+// Non-faulting x86 hint only. Never dereference the wrapping lookahead.
+// Fetch every line of the block one page before we need it.
+#[inline(always)]
+unsafe fn prefetch_block<const HINT: i32>(ptr: *const u8, bytes: usize) {
+    if HINT > 0 {
+        let ahead = ptr.wrapping_add(4096);
+        for line in 0..bytes.div_ceil(64) {
+            _mm_prefetch::<HINT>(ahead.wrapping_add(line * 64).cast());
+        }
+    }
+}
+fn project<const K: usize, const N: usize, const PREFETCH: i32>(
     w: &[u8],
     x: &[Block],
     out: &mut [f32],
@@ -187,22 +198,15 @@ fn project<const K: usize, const N: usize, const PREFETCH: bool>(
             // The length assertion covers every complete block. Byte loads from
             // the read-only mapping can be unaligned. Activation blocks are aligned.
             unsafe {
-                // Eight independent expert streams compete for memory. Request
-                // the next page while unpacking this block. PREFETCHT0 is a
-                // non-faulting x86 hint, never dereference the lookahead.
-                if PREFETCH {
-                    let ahead = w.as_ptr().wrapping_add((i * N + j) * bytes + 4096);
-                    for line in 0..bytes.div_ceil(64) {
-                        _mm_prefetch::<_MM_HINT_T0>(ahead.wrapping_add(line * 64).cast());
-                    }
-                }
-                v += dot::<K>(w.as_ptr().add((i * N + j) * bytes), b);
+                let ptr = w.as_ptr().add((i * N + j) * bytes);
+                prefetch_block::<PREFETCH>(ptr, bytes);
+                v += dot::<K>(ptr, b);
             }
         }
         *o = v;
     }
 }
-fn mv<const N: usize, const PREFETCH: bool>(
+fn mv<const N: usize, const PREFETCH: i32>(
     t: Tensor,
     map: &Map,
     id: usize,
@@ -219,7 +223,7 @@ fn mv<const N: usize, const PREFETCH: bool>(
     }
 }
 struct Job {
-    prefetch: bool,
+    prefetch: i32,
     weights: [Tensor; 3],
     x: Vec<Block>,
     route: [f32; 16],
@@ -227,13 +231,13 @@ struct Job {
     rows: std::sync::OnceLock<Box<[f32; 8192]>>,
 }
 fn work(job: &Job, map: &Map, lane: usize, n: usize) -> Box<[f32; 2048]> {
-    if job.prefetch {
-        work_inner::<true>(job, map, lane, n)
-    } else {
-        work_inner::<false>(job, map, lane, n)
+    match job.prefetch {
+        _MM_HINT_T0 => work_inner::<_MM_HINT_T0>(job, map, lane, n),
+        _MM_HINT_T1 => work_inner::<_MM_HINT_T1>(job, map, lane, n),
+        _ => work_inner::<0>(job, map, lane, n),
     }
 }
-fn work_inner<const PREFETCH: bool>(
+fn work_inner<const PREFETCH: i32>(
     job: &Job,
     map: &Map,
     lane: usize,
@@ -312,6 +316,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 struct Group {
     weights: [Tensor; 3],
     input: Vec<Block>,
+    optimized: bool,
     tasks: Vec<(usize, Vec<usize>)>,
     cursor: AtomicUsize,
 }
@@ -320,8 +325,13 @@ fn apply<const L: usize>(job: &Group, map: &Map, id: usize, slots: &[usize], par
     let x = std::array::from_fn(|i| &job.input[slots[i] / 8 * 8..][..8]);
     let mut gate = [[0.; 512]; L];
     let mut up = [[0.; 512]; L];
-    batch_mv::<8, L, 512>(job.weights[0], map, id, x, &mut gate);
-    batch_mv::<8, L, 512>(job.weights[1], map, id, x, &mut up);
+    if L == 1 && job.optimized {
+        mv::<8, _MM_HINT_T0>(job.weights[0], map, id, x[0], &mut gate[0]);
+        mv::<8, _MM_HINT_T0>(job.weights[1], map, id, x[0], &mut up[0]);
+    } else {
+        batch_mv::<8, L, 512>(job.weights[0], map, id, x, &mut gate);
+        batch_mv::<8, L, 512>(job.weights[1], map, id, x, &mut up);
+    }
     for j in 0..L {
         for i in 0..512 {
             let a = gate[j][i];
@@ -330,13 +340,17 @@ fn apply<const L: usize>(job: &Group, map: &Map, id: usize, slots: &[usize], par
     }
     let h = quant(gate.as_flattened());
     let mut down = [[0.; 2048]; L];
-    batch_mv::<2, L, 2048>(
-        job.weights[2],
-        map,
-        id,
-        std::array::from_fn(|j| &h[j * 2..][..2]),
-        &mut down,
-    );
+    if L == 1 && job.optimized {
+        mv::<2, _MM_HINT_T0>(job.weights[2], map, id, &h, &mut down[0]);
+    } else {
+        batch_mv::<2, L, 2048>(
+            job.weights[2],
+            map,
+            id,
+            std::array::from_fn(|j| &h[j * 2..][..2]),
+            &mut down,
+        );
+    }
     for (slot, v) in slots.iter().zip(down) {
         parts.push((*slot, Box::new(v)));
     }
@@ -347,6 +361,7 @@ fn grouped(job: &Group, map: &Map) -> Partials {
         match slots.len() {
             1 => apply::<1>(job, map, *id, slots, &mut parts),
             2 => apply::<2>(job, map, *id, slots, &mut parts),
+            3 => apply::<3>(job, map, *id, slots, &mut parts),
             4 => apply::<4>(job, map, *id, slots, &mut parts),
             _ => unreachable!(),
         }
@@ -364,7 +379,7 @@ enum Reply {
 type Worker = (Sender<Task>, Receiver<Reply>);
 
 pub struct Pool {
-    pub prefetch: bool,
+    pub prefetch: i32,
     map: Arc<Map>,
     threads: Vec<Worker>,
 }
@@ -393,10 +408,16 @@ impl Pool {
         Self {
             map,
             threads,
-            prefetch: true,
+            prefetch: _MM_HINT_T0,
         }
     }
-    pub fn batch(&self, weights: [Tensor; 3], x: &mut [f32], ids: &[f32]) {
+    pub fn batch(
+        &self,
+        weights: [Tensor; 3],
+        x: &mut [f32],
+        ids: &[f32],
+        optimized: bool,
+    ) -> usize {
         let mut by_expert = vec![vec![]; 256];
         for (row, v) in ids.as_chunks::<16>().0.iter().enumerate() {
             for i in 0..8 {
@@ -405,14 +426,21 @@ impl Pool {
         }
         let mut tasks = vec![];
         for (id, mut slots) in by_expert.into_iter().enumerate() {
-            for count in [4, 2, 1] {
+            // A three-token remainder used to cost two passes over the same weights.
+            for count in [4, 3, 2, 1] {
+                if count == 3 && !optimized {
+                    continue;
+                }
                 while slots.len() >= count {
                     tasks.push((id, slots.split_off(slots.len() - count)));
                 }
             }
         }
+        // Logical compressed bytes visited, not hardware DRAM counters.
+        let bytes = tasks.len() * weights.iter().map(|t| t.len / 256).sum::<usize>();
         tasks.sort_by_key(|(_, s)| std::cmp::Reverse(s.len()));
         let job = Arc::new(Group {
+            optimized,
             weights,
             input: quant(x),
             tasks,
@@ -438,6 +466,7 @@ impl Pool {
                 *dst += a * scale;
             }
         }
+        bytes
     }
     // Eight threads own one top-k slot apiece. Start the misses first.
     // The calling thread collects GPU rows and handles the first cache hit.
@@ -559,7 +588,7 @@ mod tests {
             let mut result = vec![0.; 8192];
             g.read(y, &mut result);
             let mut expected = vec![0.; 1024];
-            project::<12, 8, true>(&data, &quant(&src), &mut expected);
+            project::<12, 8, _MM_HINT_T1>(&data, &quant(&src), &mut expected);
             for (i, &v) in result.iter().enumerate() {
                 assert_eq!(
                     v.to_bits(),
@@ -645,6 +674,14 @@ mod tests {
             let a = unsafe { dot::<K>(w.as_ptr(), &b) };
             let expected = scalar::<K>(&w, &b);
             assert_eq!(a.to_bits(), expected.to_bits(), "{K}: {a} vs {expected}");
+            let mut out = [0.; 1];
+            let input = std::slice::from_ref(&b);
+            project::<K, 1, 0>(&w, input, &mut out);
+            let baseline = out[0].to_bits();
+            project::<K, 1, _MM_HINT_T0>(&w, input, &mut out);
+            assert_eq!(out[0].to_bits(), baseline);
+            project::<K, 1, _MM_HINT_T1>(&w, input, &mut out);
+            assert_eq!(out[0].to_bits(), baseline);
         }
     }
     #[test]
