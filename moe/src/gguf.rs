@@ -64,6 +64,44 @@ impl Map {
             })
         }
     }
+    #[cfg(feature = "qwen4")]
+    pub(crate) fn fresh_view(&self) -> std::io::Result<Self> {
+        Self::map_readonly(self._file.try_clone()?)
+    }
+    pub(crate) fn warm_experts(&self, mut tensors: Vec<&Tensor>) {
+        tensors.sort_by_key(|t| t.start);
+        let total: usize = tensors.iter().map(|t| t.len).sum();
+        let mut info = [0u64; 8];
+        info[0] = 64;
+        // Avoid aggressively paging other applications out on busy machines.
+        let budget = if unsafe { GlobalMemoryStatusEx(info.as_mut_ptr()) } != 0 {
+            (info[2] as usize).saturating_sub(1536 << 20)
+        } else {
+            0
+        };
+        if budget < total {
+            eprintln!("Available RAM below preload target. Warming up to {} MiB and loading other experts on demand.",budget>>20);
+        }
+        eprintln!(
+            "Reading {} MiB of CPU expert weights into the Windows file cache",
+            total.min(budget) >> 20
+        );
+        let mut done = 0;
+        let mut last = 0;
+        for t in tensors {
+            if done + t.len > budget {
+                break;
+            }
+            for block in t.bytes(self).chunks(4096) {
+                std::hint::black_box(block[0]);
+            }
+            done += t.len;
+            if done - last >= 2 << 30 {
+                eprintln!("Read {} MiB", done >> 20);
+                last = done;
+            }
+        }
+    }
     pub fn bytes(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
@@ -285,44 +323,13 @@ impl Model {
         self.map = Arc::new(Map::from_file(self.map._file.try_clone().unwrap()));
     }
     pub fn warm(&self) {
-        let mut tensors: Vec<_> = self
+        let tensors: Vec<_> = self
             .ts
             .iter()
             .filter(|(name, t)| t.shape[2] == 256 && t.p == 0 && !name.starts_with("blk.40."))
             .map(|(_, t)| t)
             .collect();
-        tensors.sort_by_key(|t| t.start);
-        let total: usize = tensors.iter().map(|t| t.len).sum();
-        let mut info = [0u64; 8];
-        info[0] = 64;
-        // Avoid aggressively paging other applications out on busy machines.
-        let budget = if unsafe { GlobalMemoryStatusEx(info.as_mut_ptr()) } != 0 {
-            (info[2] as usize).saturating_sub(1536 << 20)
-        } else {
-            0
-        };
-        if budget < total {
-            eprintln!("Available RAM below preload target. Warming up to {} MiB and loading other experts on demand.",budget>>20);
-        }
-        eprintln!(
-            "Reading {} MiB of CPU expert weights into the Windows file cache",
-            total.min(budget) >> 20
-        );
-        let mut done = 0;
-        let mut last = 0;
-        for t in tensors {
-            if done + t.len > budget {
-                break;
-            }
-            for block in t.bytes(&self.map).chunks(4096) {
-                std::hint::black_box(block[0]);
-            }
-            done += t.len;
-            if done - last >= 2 << 30 {
-                eprintln!("Read {} MiB", done >> 20);
-                last = done;
-            }
-        }
+        self.map.warm_experts(tensors);
     }
     pub fn get(&self, name: &str, shape: [usize; 3], kind: usize) -> Tensor {
         let t = self.ts[name];

@@ -29,8 +29,7 @@ python -B research/qwen4/plan.py --variant huihui --folder $folder --table $tabl
 
 The Rust inspection path checks directory structure, dimensions, offsets and
 expert encodings. The optional Python verification reads both files to check
-the publisher hashes. A truncated shard should fail inspection. No new
-model is registered with the HTTP server until generation works.
+the publisher hashes. A truncated shard should fail inspection. The HTTP worker has its own model-specific state and remains on Cyber.
 
 ## Which variant to test next
 
@@ -76,17 +75,101 @@ and [GGML formats](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/gg
 
 The single-user-turn encoder matched the published [Qwen token example](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/README-tokenizer.md)
 with a literal thinking marker. Multi-turn formatting, Unicode parity and tool
-messages still need wider fixture coverage. In the moe folder, run
-python compile.py --qwen4 to compile the seven experimental kernels for
-sm_61 into target/qwen4.cubin using NVRTC. This leaves the normal embedded
-Cyber cubin untouched. The prototype includes stream normalization, low-rank
-activation, mixing, residual addition, lookup gating, a dilated convolution
-and tiled indexer scores. It has compiled but has never been launched.
+messages still need wider fixture coverage.
 
-Remaining work includes recurrent layout and gates, projections, rotary
-indexer pooling, top-k and selected-row attention, GPU quantization,
-graph wiring, state restore, logits and tool protocol.
-Tests so far use headers and synthetic inputs only. No generation is enabled.
+## Native short-context CLI
+
+From the repository root, build once and keep the terminal open to avoid
+repeated HDD loads. The launcher uses the split paths above. It builds on
+first use if the executable is missing.
+
+~~~powershell
+.\moe\build.bat qwen4
+.\start-pascal-qwen4.bat -n 256
+~~~
+
+Enter a single line per independent prompt. Type `/quit` to exit.
+For a multiline prompt, pass `--file prompt.txt`. For one benchmark run,
+use `-p "What is 17 + 25? Reply with just the number." -n 16`.
+Without the launcher, use `moe/target/release/warp-qwen4.exe --model BODY --qwen4 TABLE`.
+The default cap is 128 generated tokens. Input including control tokens plus
+all but the final output token must fit in 2,048 positions.
+
+- Eight CPU threads by default. Set `--threads` to 1 through 8. The loader
+  chooses the GPU expert count from free VRAM. Lower it with `--gpu-layers`
+  if other applications are competing for memory.
+- The loader releases the mapping used for GPU uploads and warms CPU expert
+  pages in file order, subject to a RAM budget. `--lazy` skips this step and
+  can be extremely slow on a mechanical disk.
+- Rust gathers the prompt's distinct IQ4_NL lookup rows in file order.
+  CUDA graphs run four-stream mixing, the layer-1 lookup convolution, 30
+  recurrent blocks with sigmoid output gates, ten attention blocks and
+  the Q6_K vocabulary projection. CPU workers evaluate routed experts
+  while the GPU handles shared experts. The first eight IQ4_XS layers
+  stay on the CPU.
+- At most 512 complete four-token pools fit in this window. All are visible
+  along with the causal tail. The indexer score kernel is tested separately.
+  Longer contexts require pooled keys, top-k selection and sparse attention.
+- Generation is greedy, with reasoning off. Each prompt resets recurrent
+  and convolution state. Prompt computation still advances one token at a
+  time. The browser, Pi and HTTP worker remain on Cyber. MTP is disabled.
+
+From `moe`, after building, run the local checks with the GPU free.
+
+~~~powershell
+$env:WARP_TEST_Q4_HEADER = $body
+cargo +stable-x86_64-pc-windows-gnu test --offline --features qwen4 -- --include-ignored --test-threads=1
+python -B research/qwen4/smoke.py --tokens 64
+~~~
+
+The header test uses the `$body` path defined above. The smoke script checks
+arithmetic, prompt lengths, a 64-token coding fixture and deterministic replay
+after independent resets. Use `--reference` with a llama.cpp completion JSON containing the greedy
+coding token IDs. It compares the emitted IDs without executing model output.
+
+## Initial P4000 results
+
+For the 43-token Python prompt in [smoke.py](smoke.py), the two engines
+produced the same 64 greedy IDs. Generation rates count the 63 steps
+after the first token. The native timings include console output. Prompt
+timing includes the first vocabulary projection. Startup is separate.
+
+| Engine | Prompt tok/s | Decode tok/s |
+|---|---:|---:|
+| llama.cpp Vulkan, one warmed completion | 13.23 | 9.10 |
+| WarpDrive61, median of four completions | 19.09 | 16.79 |
+
+The native build used eight CPU threads and nine GPU expert layers. Its
+four generation rates were 15.23, 16.17, 17.46 and 17.41 tok/s. The
+reference server used temperature zero, no prompt reuse and three token
+probabilities per step. The native CLI returned only the greedy ID.
+This compares local configurations on a single prompt. It does not establish
+general quality equivalence or a long-context speedup.
+
+The split files took 224 s to load in the first successful run and 447 s
+during the capped comparison with competing writes on F:. Keep the CLI
+open for repeated prompts. With a 96-token cap the first run completed
+both functions. The character finder passed ten examples, and the prime
+checker agreed with trial division on integers from −10 through 1,000.
+The 64-token timing cap deliberately cuts off the longer function.
+
+## Where to optimize next
+
+With the last nine expert layers on the GPU, the first 31 route eight
+experts each on the CPU. Each selected expert reads two gate/up matrices
+plus one down matrix. Each matrix contains 2,048 × 512 weights.
+At this quantization, the first eight layers read 1.75 MiB per selected
+expert and the next 23 read 1.8125 MiB. This gives **445.5 MiB per step**
+before cache reuse, or about **21.75 GiB/s at 50 tokens/s** for CPU routed
+weights alone. These are format-based estimates. No hardware traffic
+counters were used.
+
+Measure the critical path separately for CPU experts, shared GPU projections,
+lookup misses and the output projection. For prompt processing, the first
+candidate is grouping tokens by expert while preserving causal order in the
+recurrent blocks. Verify the token fixture after each scheduling change.
+For generation, time a fused Q6_K projection and argmax against the current
+two-pass head before testing MTP.
 
 ## Speculation experiment
 

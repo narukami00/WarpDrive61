@@ -71,6 +71,9 @@ pub struct Gpu {
 }
 impl Gpu {
     pub fn new() -> Self {
+        Self::from_cubin(include_bytes!("../moe.cubin"))
+    }
+    pub(crate) fn from_cubin(cubin: &'static [u8]) -> Self {
         unsafe {
             check(cuInit(0));
             let mut d = 0;
@@ -100,10 +103,7 @@ impl Gpu {
             let mut stream = 0;
             check(cuStreamCreate(&mut stream, 1));
             let mut module = 0;
-            check(cuModuleLoadData(
-                &mut module,
-                include_bytes!("../moe.cubin").as_ptr(),
-            ));
+            check(cuModuleLoadData(&mut module, cubin.as_ptr()));
             let mut staging = null_mut();
             check(cuMemHostAlloc(&mut staging, STAGING, 0));
             std::ptr::write_bytes(staging, 0, STAGING);

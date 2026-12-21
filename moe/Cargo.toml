@@ -3,6 +3,9 @@ name = "warp-moe"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+qwen4 = []
+
 [profile.release]
 opt-level = 3
 codegen-units = 1

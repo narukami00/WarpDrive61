@@ -23,7 +23,11 @@ fn main() {
     }
     let mut args = std::env::args().skip(1);
     let mut table: Option<PathBuf> = None;
-    let mut ctx: usize = 8192;
+    #[cfg(feature = "qwen4")]
+    let mut q4 = None;
+    #[cfg(feature = "qwen4")]
+    let mut q4_prompts = Vec::new();
+    let mut ctx: Option<usize> = None;
     let mut n = 128usize;
     let mut threads = vec![8usize];
     let mut gpu_layers = None;
@@ -39,6 +43,10 @@ fn main() {
     let mut worker = false;
     while let Some(a) = args.next() {
         match a.as_str() {
+            #[cfg(feature = "qwen4")]
+            "--qwen4" => q4 = Some(PathBuf::from(args.next().expect("missing lookup table"))),
+            #[cfg(feature = "qwen4")]
+            "--qwen4-prompt" => q4_prompts.push(args.next().expect("missing prompt")),
             "--inspect-qwen4" => table = Some(args.next().expect("missing table path").into()),
             "--worker" => worker = true,
             "--batch" => {
@@ -70,7 +78,7 @@ fn main() {
                     .collect()
             }
             "--model" => path = args.next().unwrap().into(),
-            "--ctx" => ctx = args.next().unwrap().parse().unwrap(),
+            "--ctx" => ctx = Some(args.next().unwrap().parse().unwrap()),
             "--gpu-layers" => gpu_layers = Some(args.next().unwrap().parse().unwrap()),
             "--threads" => {
                 threads = args
@@ -88,11 +96,31 @@ fn main() {
             "-p" | "--prompt" => prompt = args.next(),
             "--file" => prompt = Some(std::fs::read_to_string(args.next().unwrap()).unwrap()),
             _ => {
+                #[cfg(feature = "qwen4")]
+                println!("warp-qwen4 --model BODY --qwen4 TABLE [-p TEXT | --file PATH] [--qwen4-prompt TEXT] [-n 128] [--threads 8] [--gpu-layers COUNT] [--repeat N] [--lazy]");
                 println!("warp-moe [--model PATH] [--inspect-qwen4 TABLE] [--ctx 8192] [--batch N] [--profile] [--expert-cache | --compare-decode | --compare-experts | --compare-prefetch | --compare-pipeline] [--probe 30000,50000,75000] [--gpu-layers COUNT] [--threads 8] [-n 128] [-p TEXT | --file PATH] [--lazy] [--raw] [--repeat N] [--tokens]");
                 return;
             }
         }
     }
+    #[cfg(feature = "qwen4")]
+    {
+        assert!(
+            q4.is_some() || q4_prompts.is_empty(),
+            "--qwen4-prompt requires --qwen4"
+        );
+        if q4.is_some() {
+            assert!(
+                !inspect && table.is_none(),
+                "choose inspection or generation"
+            );
+            assert!(
+                ctx.unwrap_or(2048) == 2048,
+                "Qwen4 currently has a fixed 2048-position window"
+            );
+        }
+    }
+    let ctx = ctx.unwrap_or(8192);
     if let Some(table) = table {
         if let Err(e) = qwen4::inspect(&path, &table) {
             eprintln!("Qwen4 preflight failed: {e}");
@@ -115,6 +143,33 @@ fn main() {
                     .collect::<Vec<u8>>()
             );
         }
+        return;
+    }
+    #[cfg(feature = "qwen4")]
+    if let Some(t) = q4 {
+        assert!(
+            !worker
+                && !raw
+                && threads.len() == 1
+                && batches.is_empty()
+                && probes.is_empty()
+                && !profile
+                && mode == engine::DecodeMode::None,
+            "Qwen4 supports independent greedy prompts only"
+        );
+        if let Some(text) = prompt {
+            q4_prompts.insert(0, text);
+        }
+        qwen4::decode::run(
+            &path,
+            &t,
+            &q4_prompts,
+            n,
+            threads[0],
+            gpu_layers,
+            repeat,
+            warm,
+        );
         return;
     }
     let start = Instant::now();

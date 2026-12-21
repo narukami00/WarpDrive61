@@ -2,7 +2,7 @@
 
 An experimental Windows text runner for the 22,749,880,640-byte `Cyber-Tiel-Coder-35B-A3B-MTP-UD-Q4_K_XL.gguf` file. It uses Rust, AVX2 and custom CUDA kernels. No model weights or runtime binaries are distributed here. The GGUF identifies its architecture as `qwen35moe`.
 
-The experimental [Qwen4 port](research/qwen4/PORT.md) supports CPU-only directory inspection. Generation remains Cyber-Tiel only.
+The experimental [Qwen4 port](research/qwen4/PORT.md#native-short-context-cli) runs Huihui Qwen4-35B-A3B UD-Q4_K_S in a separate terminal. Use `.\start-pascal-qwen4.bat` from the repository root. It supports independent text prompts in a fixed 2,048-position window. The browser and API use Cyber-Tiel.
 
 ## Quick start
 

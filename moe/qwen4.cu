@@ -1,5 +1,5 @@
 // Qwen4 experimental kernels. Compiled after moe.cu, separate from Cyber's cubin.
-// Grid y is the token inside a contiguous chunk. All blocks have 256 threads.
+// Grid y is the token inside a contiguous chunk. Use 256 threads except for the warp-per-row projections.
 // x and gamma use stream-major order within a token.
 K q4_stream_norm(const float* x,const float* gamma,float* out){
     int base=Y*8192+B*2048; // grid.x = 4
@@ -106,4 +106,31 @@ K q4_index_score(const float* query,const float* pooled,float* scores,
     #pragma unroll
     for(int h=0;h<4;h++)score+=fmaxf(0.f,sum(dots[h]));
     if(!W)scores[Y*tile+col]=score*rsqrtf(128.f);
+}
+
+// One warp per BF16 projection row. PLE is only applied at layer 1.
+K q4_bf16(const u16* weights,const float* x,float* y){
+    int row=B*4+T/32;
+    float v=0;
+    for(int i=W;i<2048;i+=32)
+        v+=__uint_as_float(((unsigned)weights[row*2048+i])<<16)*x[i];
+    v=sum(v);
+    if(!W)y[row]=v;
+}
+K q4_head(const u8* weights,const float* x,float* y){
+    int row=B*4+T/32;
+    float v=matrow<14>(weights,x,2048,row);
+    if(!W)y[row]=v;
+}
+K q4_expand(const float* input,float* streams,float* pos){
+    int i=B*256+T;
+    streams[i]=input[i%2048];
+    if(!i)*pos=input[2048];
+}
+
+// Qwen4's recurrent output gate is sigmoid. Qwen3.5 uses SiLU here.
+K q4_gated_norm(float* x,const float* w,const float* gate){
+    int i=Y*4096+B*128+T;
+    float a=x[i];
+    x[i]=a*rsqrtf(red(a*a)/128.f+1e-6f)*w[T]*sig(gate[i]);
 }

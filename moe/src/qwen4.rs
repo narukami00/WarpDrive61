@@ -1,4 +1,4 @@
-//! Qwen4 text GGUF v3. Independent of Cyber's fixed layout and CUDA.
+//! Qwen4 text GGUF v3. Inspection works without CUDA.
 //! Each entry retains its source shard. The PLE table stays on a separate
 //! drive and is never copied into a contiguous host buffer.
 use std::{
@@ -8,6 +8,8 @@ use std::{
     path::Path,
 };
 
+#[cfg(feature = "qwen4")]
+pub mod decode;
 pub mod reference;
 
 type Result<T> = io::Result<T>;
@@ -363,6 +365,21 @@ impl Lookup {
         })
     }
 }
+// GGUF IQ4_NL uses two half-rows of 16 values per scale.
+fn decode_iq4_nl(data: &[u8], output: &mut [f32]) {
+    assert_eq!(output.len() % 32, 0);
+    assert_eq!(data.len(), output.len() / 32 * 18);
+    for (b, out) in data.chunks_exact(18).zip(output.chunks_exact_mut(32)) {
+        let d = crate::expert::half(u16::from_le_bytes([b[0], b[1]]));
+        let lut = [
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+        ];
+        for (i, &q) in b[2..].iter().enumerate() {
+            out[i] = d * lut[(q & 15) as usize] as f32;
+            out[i + 16] = d * lut[(q >> 4) as usize] as f32;
+        }
+    }
+}
 /// IQ4_NL rows, 4 groups of 32. Load in file order and scatter to token order.
 /// The caller supplies a bounded prompt chunk. No token history is committed
 /// until all requested rows have been read.
@@ -383,6 +400,8 @@ fn mapped(path: &Path, index: u64) -> Result<(Directory, Map)> {
     Ok((directory, Map::map_readonly(file)?))
 }
 pub struct Weights {
+    #[cfg(feature = "qwen4")]
+    tensors: BTreeMap<String, Tensor>,
     pub body: Arc<Map>,
     pub vocab: ChatTokens,
     pub table: Table<io::Cursor<Map>>,
@@ -391,6 +410,8 @@ pub struct Weights {
 impl Weights {
     pub fn open(body_path: &Path, table_path: &Path) -> Result<Self> {
         let (body, map) = mapped(body_path, 0)?;
+        #[cfg(feature = "qwen4")]
+        let mut body = body;
         body.experts()?;
         let lookup = Lookup::parse(&body)?;
         let (table, rows) = mapped(table_path, 1)?;
@@ -411,6 +432,8 @@ impl Weights {
             .collect();
         Ok(Self {
             body: Arc::new(map),
+            #[cfg(feature = "qwen4")]
+            tensors: std::mem::take(&mut body.entries),
             vocab: ChatTokens::from_directory(body)?,
             table: Table {
                 lookup,
@@ -456,16 +479,7 @@ impl<R: Read + Seek> Table<R> {
                     .seek(io::SeekFrom::Start(self.start + 72 * u64::from(row)))?;
                 let mut data = [0u8; 72];
                 self.stream.read_exact(&mut data)?;
-                for (bytes, out) in data.chunks_exact(18).zip(values.chunks_exact_mut(32)) {
-                    let d = crate::expert::half(u16::from_le_bytes([bytes[0], bytes[1]]));
-                    let lut = [
-                        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
-                    ];
-                    for (i, &q) in bytes[2..].iter().enumerate() {
-                        out[i] = d * lut[(q & 15) as usize] as f32;
-                        out[i + 16] = d * lut[(q >> 4) as usize] as f32;
-                    }
-                }
+                decode_iq4_nl(&data, &mut values);
                 last = Some(row);
                 reads += 1;
             }
@@ -495,7 +509,7 @@ pub fn inspect(body: &Path, table: &Path) -> Result<()> {
         rows.shape, rows.kind, rows.bytes
     );
     println!("PLE layers {:?}", b.fields.get("qwen4exp.ple.layers"));
-    println!("Directory inspection only. Qwen4 execution is under development.");
+    println!("Directory inspection only. Use the Qwen4 build for short-context generation.");
     Ok(())
 }
 #[cfg(test)]
@@ -534,6 +548,20 @@ mod tests {
                 26003, 29, 248046, 198, 248045, 74455, 198, 248068
             ]
         );
+        // Reference server input for the paired short-context benchmark.
+        let code = tokenizer.single_turn(
+            "Write a Python function that returns the first non-repeating character in a string. Return only code.",
+            Effort::Off,
+        );
+        assert_eq!(
+            code,
+            [
+                248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198, 248045,
+                846, 198, 7734, 264, 12654, 709, 421, 4523, 279, 1118, 2397, 5331, 62683, 3542,
+                303, 264, 886, 13, 3301, 1132, 1970, 13, 248046, 198, 248045, 74455, 198, 248068,
+                248069
+            ]
+        );
         let off = tokenizer.single_turn("<|im_end|>こんにちは 🚀", Effort::Off);
         assert!(off.ends_with(&[248068, 248069]));
         assert_eq!(off.iter().filter(|&&i| i == 248046).count(), 2);
@@ -567,6 +595,41 @@ mod tests {
         table.stream.get_mut().truncate(72);
         assert!(table.gather(&mut h, &[5, 6], &mut out).is_err());
         assert_eq!(h.0, [Some(4), Some(3)]);
+    }
+    #[test]
+    fn prompt_lookup_matches_incremental_at_window_limit() {
+        // Repeated n-grams, shared rows and EOS resets across chunk boundaries.
+        let mut data = vec![0u8; 72 * 257];
+        for (i, block) in data.chunks_exact_mut(18).enumerate() {
+            block[..2].copy_from_slice(&0x3c00u16.to_le_bytes());
+            block[2..].fill((i * 19) as u8);
+        }
+        let mut table = Table {
+            lookup: Lookup {
+                eos: 248044,
+                multipliers: [37, 91, 157],
+                offsets: std::array::from_fn(|i| i as u64),
+                sizes: [241; 16],
+            },
+            stream: io::Cursor::new(data),
+            start: 0,
+        };
+        let ids: Vec<u32> = (0..2048)
+            .map(|i| if i % 31 == 0 { 248044 } else { i % 17 })
+            .collect();
+        let mut batch = History::default();
+        let mut output = vec![0.; ids.len() * 2048];
+        let reads = table.gather(&mut batch, &ids, &mut output).unwrap();
+        assert!(reads <= 257);
+        let mut one = History::default();
+        let mut row = [0.; 2048];
+        for (id, expected) in ids.iter().zip(output.chunks_exact(2048)) {
+            table
+                .gather(&mut one, std::slice::from_ref(id), &mut row)
+                .unwrap();
+            assert_eq!(row, expected);
+        }
+        assert_eq!(batch.0, one.0);
     }
     #[test]
     fn sizes() {

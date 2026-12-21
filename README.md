@@ -6,6 +6,8 @@ Local inference, chat and coding on an **8 GiB NVIDIA Quadro P4000**. This `moe`
 
 ![WarpDrive61 local chat with the reasoning toggle and context meter](moe/docs/screenshots/chat.png)
 
+**Qwen4 preview** · [Run Huihui Qwen4-35B-A3B in the terminal](moe/research/qwen4/PORT.md#native-short-context-cli). The split UD-Q4_K_S build supports independent greedy prompts up to 2,048 positions. The server instructions below apply to Cyber-Tiel.
+
 ## Quick start
 
 1. Set up Python 3.11+, the stable GNU Rust toolchain, w64devkit and an NVIDIA driver for Pascal compute capability 6.1. See the [build guide](moe/README.md) for the exact model layout and toolchain. The first build installs NVRTC locally.
