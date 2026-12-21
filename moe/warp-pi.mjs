@@ -1,4 +1,5 @@
 // Loaded explicitly by the WarpDrive61 launcher. No npm dependencies.
+import {fileURLToPath} from "node:url";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -58,6 +59,21 @@ export default function warp(pi) {
     const max = Number(process.env.WARP_PI_STEPS || 32);
     const plan = process.env.WARP_PI_PLAN === "1";
     const browser = process.env.WARP_PI_BROWSER === "1";
+    const web = browser && !plan && process.env.WARP_PI_WEB;
+    if (web) pi.registerTool({
+        name:"browser_check", label:"Chrome check",
+        description:"Smoke-test the approved HTML draft in temporary Chrome. Reports startup errors and canvas key errors.",
+        parameters:{type:"object",properties:{},additionalProperties:false},
+        async execute(_id,_params,_signal,_update,ctx) {
+            const check = spawnSync(process.env.WARP_PI_PYTHON,
+                ["-P",fileURLToPath(new URL("./webcheck.py",import.meta.url)),"--check"],
+                {cwd:ctx.cwd,timeout:32000,windowsHide:true,encoding:"utf8"});
+            if (check.status !== 0) throw Error("Chrome check unavailable");
+            const report = JSON.parse(check.stdout);
+            const text = report.error || report.errors.join("\n") || "Passed: "+report.checks.join(", ");
+            return {content:[{type:"text",text:"[Warp] Chrome · "+text}],details:report};
+        },
+    });
     const allowed = JSON.parse(process.env.WARP_PI_ALLOWED || "[]");
     let count = 0, repeated = 0, last, archive, corrected;
     const saved = new Set();
@@ -82,7 +98,7 @@ export default function warp(pi) {
         if (corrected || event.outcome !== "completed" || event.toolResults.length ||
             event.message.role !== "assistant" || event.message.stopReason !== "stop") return;
         const text = event.message.content.filter(c => c.type === "text").map(c => c.text).join("");
-        if (!/<function=(read|ls|grep|find|write|edit)>[\s\S]*<\/function>\s*<\/tool_call>\s*$/.test(text)) return;
+        if (!/<function=(read|ls|grep|find|write|edit|browser_check)>[\s\S]*<\/function>\s*<\/tool_call>\s*$/.test(text)) return;
         corrected = true;
         process.stderr.write("[Warp] No tool ran. Requesting one corrected response.\n");
         return {
@@ -99,7 +115,7 @@ export default function warp(pi) {
     pi.on("tool_call", (event, ctx) => {
         const {toolName: name, input} = event;
         const writing = changes.has(name);
-        if (!readOnly.has(name) && !(writing && !plan)) return stop("Tool disabled for this profile.");
+        if (!(web && name === "browser_check") && !readOnly.has(name) && !(writing && !plan)) return stop("Tool disabled for this profile.");
         const signature = name + JSON.stringify(input);
         repeated = signature === last ? repeated + 1 : 1;
         last = signature;
@@ -153,19 +169,25 @@ export default function warp(pi) {
         }
     });
     pi.on("tool_result", (event, ctx) => {
+        let content = event.content;
         if (changes.has(event.toolName) && !event.isError) {
             let note;
             try {
                 const {file} = projectPath(ctx.cwd, event.input.path, true);
                 note = syntaxFeedback(file);
             } catch { note = "Syntax check unavailable."; }
-            if (note) return {content:[...event.content,{type:"text",text:"[Warp] "+note}]};
-            return;
+            if (note) content = [...content,{type:"text",text:"[Warp] "+note}];
+        } else if (readOnly.has(event.toolName) && !event.isError) {
+            const text = content.filter(p => p.type === "text").map(p => p.text).join("\n");
+            if (text.length > 9000 || content.some(p => p.type !== "text")) {
+                content = [{type:"text",text:text.slice(0,9000)+"\n[Warp: clipped or non-text result. Narrow the search or use read with offset and limit.]"}];
+            }
         }
-        if (!readOnly.has(event.toolName) || event.isError) return;
-        const text = event.content.filter(p => p.type === "text").map(p => p.text).join("\n");
-        if (text.length > 9000 || event.content.some(p => p.type !== "text")) {
-            return {content:[{type:"text",text:text.slice(0,9000)+"\n[Warp: clipped or non-text result. Narrow the search or use read with offset and limit.]"}]};
+        if (browser && count <= max && max - count <= 3) {
+            const note = max === count ? "No more calls. Summarize progress and outstanding work now." :
+                (max-count)+" calls left. Prioritize essential changes and finish.";
+            content = [...content,{type:"text",text:"[Warp] "+note}];
         }
+        if (content !== event.content) return {content};
     });
 }

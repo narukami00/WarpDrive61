@@ -8,7 +8,7 @@
  main.append($('workApp'))
  let project=null,mode=false,active=null,waiting=false,tab='files',preview=null,engine=null,enginePending=false
  let selected=localStorage.warpProject||'',lastRevision=-1,refreshTimer,requestID=0,sessionListKey='',viewID=0
- const defaults=()=>({mode:'plan',budget:'256',tokens:4096,steps:20,minutes:20,repair:true,allowed:[],requirements:[]})
+ const defaults=()=>({mode:'plan',budget:'256',tokens:4096,steps:48,minutes:45,webEntry:'',repair:true,allowed:[],requirements:[]})
  let config=defaults()
  const running=()=>!!active
  const ask=async(action,body={})=>{
@@ -301,7 +301,7 @@
    const live=t.state==='running'
    const {head,stats,details,summary,log,progress,label,actions}=row
    head.classList.toggle('live',live)
-   stats.textContent=t.state+' · '+(live?Math.max(0,Math.floor(Date.now()/1000-t.started)):t.seconds)+'s · '+t.tools+'/'+t.settings.steps+' calls'+(t.attempt>1?' · repair':'')
+   stats.textContent=(t.verification||t.state)+' · '+(live?Math.max(0,Math.floor(Date.now()/1000-t.started)):t.seconds)+'s · '+t.tools+'/'+t.settings.steps+' calls'+(t.attempt>1?' · repair':'')
    if(t.events.length>row.eventCount){
      if(details.hidden){
        details.hidden=false
@@ -469,6 +469,7 @@
  $('addRule').onclick=()=>addRule()
  $('taskSettings').onclick=()=>{
     for(const key of ['Budget','Tokens','Minutes','Steps'])$('pi'+key).value=config[key.toLowerCase()]
+    $('webEntry').value=config.webEntry||''
     $('piRepair').checked=config.repair
     $('piAllowed').value=config.allowed.join('\n')
     $('piRules').replaceChildren()
@@ -478,7 +479,7 @@
  $('piForm').onsubmit=e=>{
     e.preventDefault()
     config.requirements=[...$('piRules').children].map(row=>({path:row.children[0].value.trim().replaceAll('\\','/'),text:row.children[1].value}))
-    Object.assign(config,{budget:$('piBudget').value,tokens:+$('piTokens').value,steps:+$('piSteps').value,minutes:+$('piMinutes').value,repair:$('piRepair').checked,allowed:$('piAllowed').value.split('\n').map(s=>s.trim().replaceAll('\\','/')).filter(Boolean)})
+    Object.assign(config,{budget:$('piBudget').value,tokens:+$('piTokens').value,steps:+$('piSteps').value,minutes:+$('piMinutes').value,webEntry:$('webEntry').value.trim(),repair:$('piRepair').checked,allowed:$('piAllowed').value.split('\n').map(s=>s.trim().replaceAll('\\','/')).filter(Boolean)})
     saveOptions();$('piOptions').close()
  }
  document.querySelectorAll('[data-dismiss]').forEach(b=>b.onclick=()=>b.closest('dialog').close())
@@ -532,6 +533,10 @@
    const count=k=>project.changes.filter(c=>c.check===k).length
    const rules=project.requirements?.length
    $('checks').textContent=project.invalid||project.failures?.join('\n')||('Syntax · '+count('pass')+' passed · '+count('unchecked')+' unchecked. '+(rules?rules+' text check'+(rules===1?'':'s')+' passed. ':'')+'Tests not run.')
+   const lastBuild=project.turns.findLast(t=>t.settings.mode==='build')
+   if(lastBuild?.settings.webEntry){
+     $('checks').textContent=$('checks').textContent.replace('Tests not run.','')+' Last Build · '+(lastBuild.verification||lastBuild.state)
+   }
    $('fileQuery').value=''
    fileRows()
    if(tab==='changes'&&project.changes.length&&!running())openFile(project.changes[0].path)
@@ -549,6 +554,7 @@
       if(id!==selected||stamp!==viewID)return
       preview={path,...data}
       preview.type=({md:'markdown',html:'html',svg:'svg',csv:'csv',tsv:'tsv',json:'json'})[path.split('.').at(-1).toLowerCase()]
+      $('runBrowser').hidden=preview.type!=='html'
       $('previewFile').hidden=!preview.type
       $('filePreview').hidden=false
       $('fileName').textContent=path
@@ -557,6 +563,14 @@
       $('viewDiff').click()
       fileRows()
    }catch(e){failure(e)}
+ }
+ $('runBrowser').onclick=async()=>{
+   if(!preview||!confirm('Run this trusted draft including JavaScript in a temporary Chrome window?'))return
+   $('runBrowser').disabled=true
+   try{
+     const result=await ask('browser',{...currentRef(),path:preview.path})
+     toast(result.errors[0]||'Draft opened in Chrome')
+   }catch(e){failure(e)}finally{$('runBrowser').disabled=false}
  }
  function paint(diff){
    const node=$('fileText')

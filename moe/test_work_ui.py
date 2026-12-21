@@ -1,5 +1,5 @@
 """Offline browser integration using real Pi, a temporary project and scripted model replies.
-The native chooser is replaced with a test path. This never runs generated code.
+The native chooser is replaced with a test path. Chrome executes only the fixed test fixture.
 """
 
 import json
@@ -46,7 +46,49 @@ class Scripted(server.Handler):
         if scenario == "stop":
             time.sleep(8)
             return
-        if scenario == "build" and n in (0, 2):
+        if scenario == "long" and n < 25:
+            func = {
+                "name": "read",
+                "arguments": json.dumps(
+                    {"path": "model.py" if n % 2 else "index.html"}
+                ),
+            }
+            sse(
+                {
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "index": 0,
+                            "id": "call_" + str(n),
+                            "function": func,
+                        }
+                    ]
+                }
+            )
+            sse({}, "tool_calls")
+        elif scenario == "web" and n in (0, 1, 3):
+            if n == 1:
+                func = {"name": "browser_check", "arguments": "{}"}
+            else:
+                code = "throw Error('broken key')" if n == 0 else "document.title='ok'"
+                func = {
+                    "name": "write",
+                    "arguments": json.dumps({"path": "app.js", "content": code}),
+                }
+            sse(
+                {
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "index": 0,
+                            "id": "call_" + str(n),
+                            "function": func,
+                        }
+                    ]
+                }
+            )
+            sse({}, "tool_calls")
+        elif scenario == "build" and n in (0, 2):
             text = "if :" if n == 0 else "def value():\n    return 42\n"
             func = {
                 "name": "write",
@@ -82,7 +124,7 @@ def exercise(httpd, root):
         conn.request(
             "POST",
             "/control/state",
-            b"{}",
+            b"",
             {"Content-Type": "application/json", **headers},
         )
         assert conn.getresponse().status == 403
@@ -146,6 +188,25 @@ def exercise(httpd, root):
         click("undoApply")
         p.wait_for_selector("#workTurns article", state="detached")
         assert source.read_text() == "old"
+        httpd.scenario = "web"
+        httpd.calls = 0
+        p.select_option("#workKind", "build")
+        click("taskSettings")
+        p.fill("#webEntry", "index.html")
+        p.fill("#piAllowed", "app.js")
+        p.locator("#piRules button").first.click()
+        p.click("#piForm .primary")
+        p.fill("#workPrompt", "Update app.js and check in Chrome")
+        click("workSend")
+        p.wait_for_selector("#workTurns .live")
+        wait_end()
+        log = p.locator("#workTurns").text_content()
+        assert "Verified · Chrome smoke" in log and "broken key" in log, log
+        assert "browser_check" in str(httpd.inputs[-1]["tools"])
+        assert "broken key" in str(httpd.inputs[-3]["messages"])
+        assert not (root / "app.js").exists()
+        if p.is_visible("#inspector"):
+            click("closeInspector")
         p.set_viewport_size({"width": 390, "height": 844})
         p.reload()
         p.wait_for_selector("#workSession")
@@ -157,7 +218,20 @@ def exercise(httpd, root):
         p.wait_for_selector("#workTurns .live")
         wait_end()
         tools = [t["function"]["name"] for t in httpd.inputs[-1]["tools"]]
-        assert "write" not in tools and "edit" not in tools
+        assert (
+            "browser_check" not in tools
+            and "write" not in tools
+            and "edit" not in tools
+        )
+        httpd.scenario = "long"
+        httpd.calls = 0
+        p.fill("#workPrompt", "Inspect multiple files")
+        click("workSend")
+        p.wait_for_selector("#workTurns .live")
+        wait_end()
+        assert httpd.calls == 26
+        assert "25/48 calls" in p.inner_text("#workTurns")
+        assert "No more calls" not in str(httpd.inputs[-1]["messages"][-1])
         httpd.scenario = "stop"
         p.fill("#workPrompt", "Wait")
         click("workSend")
@@ -187,7 +261,9 @@ def main():
         root.mkdir()
         (root / "model.py").write_text("old")
         (root / "secret.txt").write_text("sensitive")
-        (root / "index.html").write_text("<h1>Example</h1>")
+        (root / "index.html").write_text(
+            '<h1>Example</h1><script type="module" src="./app.js"></script>'
+        )
         s.work = workbench.Workbench(s, d / "work")
         s.control = secrets.token_hex(32)
         s.runtime = SimpleNamespace(transition=False)

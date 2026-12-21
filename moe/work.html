@@ -49,7 +49,7 @@
 <div class="inspectBar"><button id="fileList">Files</button><button id="changeList">Changes</button><button id="closeInspector" title="Close file inspector" aria-label="Close file inspector">✕</button></div>
 <input id="fileQuery" placeholder="Filter files" aria-label="Filter files">
 <small id="fileCount"></small><div id="fileItems"></div>
-<div id="filePreview" hidden><div class="inspectBar"><b id="fileName"></b><button id="viewDiff">Diff</button><button id="viewFile">Source</button><button id="useFile">Mention</button><button id="previewFile">Preview</button></div><pre id="fileText"></pre></div>
+<div id="filePreview" hidden><div class="inspectBar"><b id="fileName"></b><button id="viewDiff">Diff</button><button id="viewFile">Source</button><button id="useFile">Mention</button><button id="runBrowser" hidden>Open in Chrome</button><button id="previewFile">Preview</button></div><pre id="fileText"></pre></div>
 <div id="reviewActions"><small id="checks"></small><div><button id="discardChanges">Discard</button><button id="applyChanges" class="primary">Apply changes</button></div></div>
 </div>
 </section>
@@ -72,6 +72,9 @@
 <div class="ruleHead">Required text checks<button id="addRule" type="button">＋ Add check</button></div>
 <div id="piRules"></div>
 <small>Build can verify exact text in up to eight files. Checks run on the draft before Apply. They do not run your code.</small>
+<label for="webEntry">Chrome smoke test after Build (optional)</label>
+<input id="webEntry" placeholder="index.html" maxlength="450">
+<small>Enter an HTML path only for trusted projects. Runs draft JavaScript in a temporary Chrome profile and tries start and canvas controls. Leave blank to disable.</small>
 <label class="switch"><input type="checkbox" id="piRepair">Retry once after a failed check or malformed tool call</label>
 <footer><button type="button" data-dismiss>Cancel</button><button class="primary">Save controls</button></footer></form></dialog>
 <dialog id="engineDialog"><form id="engineForm">

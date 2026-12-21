@@ -121,6 +121,53 @@ class ProjectChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 options(self.p, {**b, **extra})
 
+    def test_recovery_respects_total_budget(self):
+        opt = options(
+            self.p,
+            {
+                "prompt": "fix",
+                "steps": 12,
+                "tokens": 512,
+                "minutes": 1,
+                "mode": "build",
+                "repair": True,
+            },
+        )
+        turn = {
+            "settings": opt,
+            "prompt": "fix",
+            "state": "running",
+            "tools": 0,
+            "events": [],
+            "started": time.time(),
+        }
+        self.p.meta["turns"] = [turn]
+        self.w.server.server_port = 8787
+        self.w.active = self.p.meta["id"]
+        with (
+            patch("workbench.command", return_value=(["pi"], {})) as cmd,
+            patch("workbench.subprocess.Popen") as launch,
+        ):
+            proc = launch.return_value
+            proc.wait.return_value = 0
+            proc.stdout.__iter__.side_effect = [
+                iter(
+                    [b'{"type":"tool_execution_start"}'] * 10
+                    + [b"[Warp] Tool budget reached."]
+                ),
+                iter(
+                    [
+                        b'{"type":"tool_execution_start"}',
+                        b'{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Fixed"}]}}',
+                    ]
+                ),
+            ]
+            self.w.run(self.p, turn, 32768)
+        self.assertEqual([c.args[-1] for c in cmd.call_args_list], [9, 3])
+        self.assertEqual(turn["tools"], 10)
+        self.assertEqual(turn["state"], "done")
+        self.assertIn("Tool budget reached", cmd.call_args.args[2])
+
     def test_stale_revision_and_active_guards(self):
         b = {"id": self.p.meta["id"], "revision": 0}
         with self.assertRaisesRegex(ValueError, "another tab"):
