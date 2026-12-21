@@ -7,7 +7,7 @@
  side.append($('projects'))
  main.append($('workApp'))
  let project=null,mode=false,active=null,waiting=false,tab='files',preview=null,engine=null,enginePending=false
- let selected=localStorage.warpProject||'',lastRevision=-1,refreshTimer,requestID=0
+ let selected=localStorage.warpProject||'',lastRevision=-1,refreshTimer,requestID=0,sessionListKey='',viewID=0
  const defaults=()=>({mode:'plan',budget:'256',tokens:4096,steps:20,minutes:20,repair:true,allowed:[],requirements:[]})
  let config=defaults()
  const running=()=>!!active
@@ -31,7 +31,7 @@
    const node=el('button',text);node.onclick=fn;return node
  }
  const currentRef=()=>({id:selected,revision:project?.revision})
- const hidePanel=()=>{$('inspector').hidden=true}
+ const hidePanel=()=>{viewID++;$('inspector').hidden=true}
  function switchMode(work){
    if(work&&busy)return toast('Stop chat generation before opening Work')
    closeStudio()
@@ -71,51 +71,302 @@
      config.mode==='plan'?'Read-only · Pi can inspect the review copy without editing.':
      'Review before apply · '+(config.allowed.length?'Edits limited to '+config.allowed.length+' paths':'Supported text files')+' · No shell'
    $('reviewNotice').hidden=(!pending&&!project?.invalid)||running()
-   if(!$('reviewNotice').hidden)$('reviewNotice').replaceChildren(button(project.invalid||('Review '+pending+' changed file'+(pending===1?'':'s')+'  →'),()=>showPanel('changes')))
+   if(!$('reviewNotice').hidden){
+     const review=project.invalid||('Review '+pending+' changed file'+(pending===1?'':'s')+'  →')
+     if($('reviewNotice').textContent!==review)$('reviewNotice').replaceChildren(button(review,()=>showPanel('changes')))
+   }
    $('applyChanges').disabled=waiting||running()||!pending||!!project?.invalid||!!project?.failures?.length||project?.changes.some(c=>c.check==='error')
    $('inspectFiles').textContent=pending?'Changes · '+pending:'Files'
    $('workPrompt').disabled=waiting
    $('chatMode').title=running()?'Chat shares the worker with Pi':'Open chat'
  }
+ // Pi reports snapshots. Only commit whole units to the DOM, and retain their
+ // nodes until Pi rewrites a message (a new tool step or retry).
+ function cleanAnswer(raw){
+   // Only suppress protocol markup outside examples. An unfinished hidden
+   // block stays hidden even if the task is stopped halfway through it.
+   const input=raw.replace(/\r\n?/g,'\n')
+   if(!input.includes('<'))return input
+   const tags=/^ {0,3}(\x60{3,}|~{3,})[^\n]*|\x60[^\n\x60]*\x60|<(\/?)(think(?:ing)?|reasoning|tool_call|function)(?=[\s=>])[^>]*>/gim
+   let fence='',hidden='',from=0,out=''
+   for(const m of input.matchAll(tags)){
+     if(hidden){
+       if(m[2]&&m[3]?.toLowerCase()===hidden){from=m.index+m[0].length;hidden=''}
+     }else if(m[1]){
+       if(!fence)fence=m[1]
+       else if(m[1][0]===fence[0]&&m[1].length>=fence.length&&m[0].trim()===m[1])fence=''
+     }else if(!fence&&m[3]){
+       const tag=m[3].toLowerCase()
+       if(tag==='function'&&!/^<function=/i.test(m[0])&&!m[2])continue
+       out+=input.slice(from,m.index)
+       from=m.index+m[0].length
+       if(!m[2])hidden=tag
+     }
+   }
+   return out+(hidden?'':input.slice(from))
+ }
+
+ function proseParts(text,flush,parts){
+   let start=0,tick=false,bold=false,depth=0
+   const add=end=>{
+     if(end>start)parts.push({kind:'text',text:text.slice(start,end)})
+     start=end
+   }
+   for(let i=0;i<text.length;i++){
+     const c=text[i]
+     if(c==='\n'){
+       if(!depth&&!bold)add(i+1)
+       tick=false
+       continue
+     }
+     if(c==='\\'){i++;continue}
+     if(c==='\x60'){tick=!tick;continue}
+     if(tick)continue
+     if(text.startsWith('**',i)){bold=!bold;i++;continue}
+     if('([{'.includes(c))depth++
+     if(')]}'.includes(c)&&depth)depth--
+     if(depth||bold||!'.!?。！？'.includes(c))continue
+     if(c==='.'&&(/(?:\b(?:e\.g|i\.e|etc|vs|Mr|Mrs|Ms|Dr|Prof|Fig|No|[a-z]))$/i.test(text.slice(Math.max(start,i-7),i))||
+         /^\s*\d{1,6}$/.test(text.slice(start,i))))continue
+     let end=i+1
+     while(end<text.length&&'!?.”’"\''.includes(text[end]))end++
+     // Wait for a separator to distinguish a stop from file.py or 3.14.
+     if(/\s/.test(text[end]||'')||'。！？'.includes(c)){add(end);i=end-1}
+   }
+   if(flush)add(text.length)
+   return text.slice(start).trim().length>0
+ }
+
+ function codeParts(text,lang,flush){
+   // Bracket depth is a presentation hint, never a syntax check. Unknown
+   // languages and indentation-sensitive blocks wait for the closing fence.
+   const chunks=[]
+   let start=0
+   if(/^(?:js|jsx|javascript|ts|tsx|typescript|mjs|cjs|java|css|c|cpp|csharp|go|rust|rs|json)$/i.test(lang)){
+     const stack=[],pairs={')':'(',']':'[','}':'{'}
+     let quote='',comment=''
+     for(let i=0;i<text.length;i++){
+       const c=text[i],next=text[i+1]
+       if(comment==='block'){
+         if(c==='*'&&next==='/'){comment='';i++}
+         continue
+       }
+       if(comment==='line'){
+         if(c!=='\n')continue
+         comment=''
+       }
+       if(quote){
+         if(c==='\\')i++
+         else if(c===quote)quote=''
+         continue
+       }
+       if(c==='/'&&(next==='/'||next==='*')){comment=next==='/'?'line':'block';i++;continue}
+       if(c==='"'||c==="'"||c==='\x60'){quote=c;continue}
+       if('([{'.includes(c))stack.push(c)
+       if(pairs[c]&&stack.pop()!==pairs[c])break
+       if(c==='\n'&&!stack.length){
+         const line=text.slice(start,i+1)
+         if(/[;}\]]\s*$/.test(line)){
+           chunks.push(line)
+           start=i+1
+         }
+       }
+     }
+   }
+   if(flush&&text.length>start)chunks.push(text.slice(start))
+   return chunks
+ }
+
+ function splitAnswer(answer,live){
+   const text=cleanAnswer(answer).trimStart()
+   const parts=[]
+   let from=0,open=null,waiting=''
+   const fences=/^ {0,3}(\x60{3,}|~{3,})([^\n]*)(?:\n|$)/gm
+   function code(end,closed){
+     const chunks=codeParts(text.slice(open.start,end),open.lang,closed||!live)
+     if(chunks.length)parts.push({kind:'code',lang:open.lang,chunks,closed})
+     if(!closed)waiting=live?'Writing code':'Unclosed code block'
+   }
+   for(const m of text.matchAll(fences)){
+     if(!open){
+       proseParts(text.slice(from,m.index),true,parts)
+       open={fence:m[1],lang:m[2].trim().split(/\s+/)[0],start:m.index+m[0].length}
+     }else if(m[1][0]===open.fence[0]&&m[1].length>=open.fence.length&&!m[2].trim()){
+       code(m.index,true)
+       from=m.index+m[0].length
+       open=null
+     }
+   }
+   if(open)code(text.length,false)
+   else if(proseParts(text.slice(from),!live,parts))waiting='Writing'
+   return {parts,waiting}
+ }
+
+ function reveal(node,order){
+   if(order<0||reduce.matches||document.hidden||!mode)return
+   node.style.animationDelay=Math.min(order*65,260)+'ms'
+   node.classList.add('piArrive')
+   const finish=()=>{
+     node.classList.remove('piArrive')
+     node.removeEventListener('animationend',finish)
+     node.removeEventListener('animationcancel',finish)
+   }
+   node.addEventListener('animationend',finish)
+   node.addEventListener('animationcancel',finish)
+ }
+ function updateAnswer(row,t,live){
+   if(row.raw===t.answer&&row.live===live)return
+   const {parts,waiting}=splitAnswer(t.answer,live)
+   const animate=row.live===true||(row.live===undefined&&lastRevision>=0&&live)
+   row.raw=t.answer;row.live=live;row.waiting=waiting
+   let order=0
+   for(const [i,part] of parts.entries()){
+     const old=row.parts[i]
+     if(old?.kind===part.kind&&(part.kind==='text'?old.text===part.text:
+         old.lang===part.lang&&old.closed===part.closed&&old.chunks.length===part.chunks.length&&
+         old.chunks.every((s,j)=>s===part.chunks[j])))continue
+     let node=row.result.children[i]
+     if(part.kind==='text'){
+       const span=el('span',undefined,'piSentence')
+       span.innerHTML=inline(part.text).replace(/^#{1,6} (.*)$/gm,'<strong>$1</strong>')
+       if(node)node.replaceWith(span)
+       else row.result.append(span)
+       if(animate&&part.text.trim())reveal(span,order++)
+       continue
+     }
+     if(!node||old?.kind!=='code'||old.lang!==part.lang){
+       const tpl=document.createElement('template')
+       tpl.innerHTML=sourceBlock(part.lang,part.chunks[0])
+       const block=tpl.content.firstElementChild
+       block.querySelector('pre').replaceChildren()
+       if(node)node.replaceWith(block)
+       else row.result.append(block)
+       node=block
+     }
+     const pre=node.querySelector('pre')
+     let j=0
+     while(j<pre.childElementCount&&pre.children[j].textContent===part.chunks[j])j++
+     while(pre.childElementCount>j)pre.lastChild.remove()
+     for(const chunk of part.chunks.slice(j)){
+       const span=el('span',chunk)
+       pre.append(span)
+       if(animate)reveal(span,order++)
+     }
+     node.querySelectorAll('button').forEach(b=>b.disabled=live&&!part.closed)
+   }
+   while(row.result.childElementCount>parts.length)row.result.lastChild.remove()
+   row.parts=parts
+   row.result.hidden=!parts.length
+ }
+
+ const rows=new Map(),feed=$('workFeed'),container=$('workTurns')
+ function endReveals(root){
+   // Chrome can keep animations scheduled inside collapsed <details>,
+   // even after the CSS class is gone. Do not replay them when reopened.
+   for(const animation of root.getAnimations({subtree:true})){
+     if(animation.animationName==='piReveal')animation.cancel()
+   }
+   root.querySelectorAll('.piArrive').forEach(node=>node.classList.remove('piArrive'))
+ }
+ reduce.addEventListener('change',()=>{
+   if(reduce.matches)endReveals(container)
+ })
+ const atEnd=node=>node.scrollHeight-node.scrollTop-node.clientHeight<48
+ const latest=button('↓ Latest',()=>{
+   feed.scrollTo({top:feed.scrollHeight,behavior:reduce.matches?'instant':'smooth'})
+ })
+ latest.id='workLatest';latest.hidden=true
+ $('workDock').prepend(latest)
+ function updateJump(){latest.hidden=atEnd(feed)||!project?.turns.length}
+ feed.addEventListener('scroll',updateJump,{passive:true})
+ new ResizeObserver(updateJump).observe(feed)
+ function makeTurn(t,key){
+   const article=el('article'),head=el('div','Pi · '+(t.settings.mode==='plan'?'Plan':'Build'),'byline')
+   const stats=el('small'),result=el('div',undefined,'result'),progress=el('div',undefined,'piProgress')
+   const details=el('details'),summary=el('summary'),log=el('pre'),actions=el('div','', 'piActions')
+   head.append(stats);details.append(summary,log);details.hidden=true
+   const label=el('span')
+   progress.append(label,el('i'),el('i'),el('i'))
+   article.append(el('div',t.prompt,'user'),head,details,result,progress,actions)
+   const row={article,head,stats,details,summary,log,result,progress,label,actions,parts:[],eventCount:0}
+   details.ontoggle=()=>{
+      try{sessionStorage.setItem('piActivity-'+key,details.open?'open':'closed')}catch{}
+      if(!details.open)endReveals(log)
+      if(details.open&&row.live&&row.followLog)log.scrollTop=log.scrollHeight
+   }
+   container.append(article)
+   return row
+ }
+ function updateTurn(row,t,key){
+   const live=t.state==='running'
+   const {head,stats,details,summary,log,progress,label,actions}=row
+   head.classList.toggle('live',live)
+   stats.textContent=t.state+' · '+(live?Math.max(0,Math.floor(Date.now()/1000-t.started)):t.seconds)+'s · '+t.tools+'/'+t.settings.steps+' calls'+(t.attempt>1?' · repair':'')
+   if(t.events.length>row.eventCount){
+     if(details.hidden){
+       details.hidden=false
+       const saved=sessionStorage.getItem('piActivity-'+key)
+       details.open=saved?saved==='open':live
+       row.followLog=true
+     }else if(details.open)row.followLog=atEnd(log)
+     summary.textContent='Activity · '+t.events.length
+     for(const event of t.events.slice(row.eventCount)){
+       const line=el('span',event+'\n')
+       log.append(line)
+       if(row.eventCount&&details.open&&live)reveal(line,0)
+     }
+     row.eventCount=t.events.length
+     if(details.open&&row.followLog)log.scrollTop=log.scrollHeight
+   }
+   updateAnswer(row,t,live)
+   progress.hidden=!live
+   if(live){
+     const phase=$('runInfo').hidden?'':$('runInfo').querySelector('b').textContent.replace(/^Agent /,'')
+     label.textContent=row.waiting||(phase?phase[0].toUpperCase()+phase.slice(1):t.attempt>1?'Checking edits':'Working')
+   }else if(!row.finished){
+     row.finished=true
+     if(t.error||row.waiting)actions.before(el('p',[t.error,row.waiting].filter(Boolean).join(' · '),'workError'))
+     actions.append(button('Reuse prompt',()=>{
+       $('workPrompt').value=t.prompt
+       $('workPrompt').dispatchEvent(new Event('input'))
+       $('workPrompt').focus()
+     }))
+     const answer=cleanAnswer(t.answer).trim()
+     if(answer)actions.append(button('Copy',()=>navigator.clipboard.writeText(answer).then(()=>toast('Answer copied')).catch(failure)))
+   }
+ }
+ container.addEventListener('click',async e=>{
+   const b=e.target.closest('.block button')
+   if(!b||b.disabled)return
+   const block=b.closest('.block'),text=block.querySelector('pre').textContent
+   const type=block.querySelector('div span').textContent
+   if(b.classList.contains('preview')){hidePanel();openStudio(type,text)}
+   else if(b.classList.contains('saveCode'))download(fileName(type),text)
+   else try{await navigator.clipboard.writeText(text);toast('Code copied')}catch(err){failure(err)}
+ })
  function renderTurns(){
-   const feed=$('workFeed'),container=$('workTurns')
-   const pin=feed.scrollHeight-feed.scrollTop-feed.clientHeight<65
-   const opened=new Set([...container.querySelectorAll('details[open]')].map(x=>x.dataset.key))
-   container.replaceChildren()
+   const selection=window.getSelection()
+   const pin=atEnd(feed)&&(selection?.isCollapsed!==false||!feed.contains(selection.anchorNode))
+   const keys=project.turns.map(t=>project.id+'-'+t.started)
+   const retained=new Set(keys)
+   for(const [key,row] of rows)if(!retained.has(key)){row.article.remove();rows.delete(key)}
    if(!project.turns.length){
+     if(container.querySelector('.welcomeWork'))return
      const welcome=el('div',undefined,'welcomeWork')
      welcome.append(el('h2','What should Pi work on?'),el('p','Plan reads your project. Build stages edits here for review. You can keep working on a draft before applying it.'))
      for(const [k,text] of [['plan','Map the project and explain its entry points'],['plan','Review the code for bugs and missing tests'],['build','Build a self-contained HTML prototype']]){
-        welcome.append(button(text,()=>{config.mode=k;$('workPrompt').value=text+'. ';saveOptions();$('workPrompt').focus()}))
+        welcome.append(button(text,()=>{config.mode=k;$('workPrompt').value=text+'. ';$('workPrompt').dispatchEvent(new Event('input'));saveOptions();$('workPrompt').focus()}))
      }
      container.append(welcome)
-   }
+   }else container.querySelector('.welcomeWork')?.remove()
    for(const [i,t] of project.turns.entries()){
-      const article=el('article'),live=t.state==='running',head=el('div','Pi · '+(t.settings.mode==='plan'?'Plan':'Build'),'byline'+(live?' live':''))
-      head.append(el('small',t.state+' · '+(live?Math.max(0,Math.floor(Date.now()/1000-t.started)):t.seconds)+'s · '+t.tools+'/'+t.settings.steps+' calls'+(t.attempt>1?' · repair':'')))
-      article.append(el('div',t.prompt,'user'),head)
-      if(t.events.length){
-        const d=el('details')
-        d.dataset.key=String(i)
-        d.open=opened.has(String(i))||live
-        d.append(el('summary','Activity · '+t.events.length),el('pre',t.events.join('\n')))
-        article.append(d)
-      }
-      if(t.answer||live){
-        const result=el('div',undefined,'result')
-        const parts=(t.answer.trim()||'Waiting for the local model…').split(/(`[^`\n]+`)/g)
-        for(const [j,s] of parts.entries())result.append(j%2?el('code',s.slice(1,-1)):document.createTextNode(s))
-        article.append(result)
-      }
-      if(t.error)article.append(el('p',t.error,'workError'))
-      if(!live){
-        article.append(button('Reuse prompt',()=>{$('workPrompt').value=t.prompt;$('workPrompt').focus();controls()}))
-        if(t.answer)article.append(button('Copy',()=>navigator.clipboard.writeText(t.answer).then(()=>toast('Answer copied'))))
-      }
-      container.append(article)
+      const key=keys[i]
+      if(!rows.has(key))rows.set(key,makeTurn(t,key))
+      const row=rows.get(key)
+      if(!row.finished)updateTurn(row,t,key)
    }
    if(pin||lastRevision<0)feed.scrollTop=feed.scrollHeight
-   feed.querySelectorAll('.byline.live + details pre').forEach(n=>n.scrollTop=n.scrollHeight)
+   updateJump()
  }
  function show(data){
    if(data.cancelled)return
@@ -133,13 +384,17 @@
       hidePanel()
    }
    $('piVersion').textContent=data.pi?'Pi '+data.pi:'Pi missing · Check installation'
-   $('sessionList').replaceChildren()
-   for(const s of data.projects.slice().reverse()){
-      const b=button('',()=>{if(waiting)return;selected=s.id;lastRevision=-1;refresh();if(mobile())document.body.classList.add('hide')})
-      b.append(el('b',s.name),el('small',s.id===active?'● Working':(s.pending?s.pending+' pending · ':'')+s.id.slice(0,6)))
-      b.title=s.root
-      b.classList.toggle('chosen',s.id===selected)
-      $('sessionList').append(b)
+   const listKey=JSON.stringify([active,selected,data.projects.map(s=>[s.id,s.name,s.pending])])
+   if(listKey!==sessionListKey){
+     sessionListKey=listKey
+     $('sessionList').replaceChildren()
+     for(const s of data.projects.slice().reverse()){
+        const b=button('',()=>{if(waiting)return;refresh(s.id);if(mobile())document.body.classList.add('hide')})
+        b.append(el('b',s.name),el('small',s.id===active?'● Working':(s.pending?s.pending+' pending · ':'')+s.id.slice(0,6)))
+        b.title=s.root
+        b.classList.toggle('chosen',s.id===selected)
+        $('sessionList').append(b)
+     }
    }
    $('landing').hidden=!!project
    $('workSession').hidden=!project
@@ -149,7 +404,7 @@
       $('projectRoot').title=project.root
       if(lastRevision!==project.revision||active||was){
         renderTurns()
-        if(!active&&was&&project.changes.length&&!mobile())showPanel('changes')
+        if(!active&&was===selected&&project.changes.length&&!mobile())showPanel('changes')
         else if(!$('inspector').hidden&&lastRevision!==project.revision)showPanel(tab)
         lastRevision=project.revision
       }
@@ -158,14 +413,15 @@
    clearTimeout(refreshTimer)
    if(active)refreshTimer=setTimeout(refresh,850)
  }
- async function refresh(){
+ async function refresh(id=selected){
    if(waiting)return
+   clearTimeout(refreshTimer)
    const stamp=++requestID
    try{
-     let data=await ask('state',{id:selected})
+     let data=await ask('state',{id})
      if(!data.project&&data.projects.length)data=await ask('state',{id:data.projects.at(-1).id})
      if(stamp===requestID)show(data)
-   }catch(e){failure(e);if(active)refreshTimer=setTimeout(refresh,2000)}
+   }catch(e){if(stamp!==requestID)return;failure(e);if(active)refreshTimer=setTimeout(refresh,2000)}
  }
  async function mutate(action,extra={}){
    if(waiting)return
@@ -242,7 +498,7 @@
     if(message&&!confirm(message))return
     $('sessionActions').close();mutate(action)
  }
- $('exportWork').onclick=()=>download('pi-session.json',JSON.stringify({name:project.name,turns:project.turns},null,2))
+ $('exportWork').onclick=()=>download('pi-session.json',JSON.stringify({name:project.name,turns:project.turns.map(t=>({...t,answer:cleanAnswer(t.answer)}))},null,2))
  $('renameSession').onclick=()=>{
     const name=window.prompt('Name this work session',project.name)
     if(name?.trim()){$('sessionActions').close();mutate('rename',{name})}
@@ -265,6 +521,7 @@
    }
  }
  function showPanel(which){
+   viewID++
    tab=which;preview=null
    $('filePreview').hidden=true
    $('inspector').hidden=false
@@ -286,10 +543,10 @@
  $('fileQuery').oninput=fileRows
  async function openFile(path){
    if(running())return toast('File preview resumes once Pi stops')
-   const id=selected
+   const id=selected,stamp=++viewID
    try{
       const data=await ask('view',{id,path})
-      if(id!==selected)return
+      if(id!==selected||stamp!==viewID)return
       preview={path,...data}
       preview.type=({md:'markdown',html:'html',svg:'svg',csv:'csv',tsv:'tsv',json:'json'})[path.split('.').at(-1).toLowerCase()]
       $('previewFile').hidden=!preview.type

@@ -108,4 +108,25 @@ label.switch{display:flex;align-items:center;gap:9px}
 #checks{white-space:pre-wrap;overflow-wrap:anywhere;max-height:120px;overflow:auto}
 #engineForm label[for=engineCtx] small{display:inline}
 #workApp .result{tab-size:4}
+#workTurns .result .block pre{max-height:48vh;margin:0;padding:14px 16px;background:#0c1015;white-space:pre;overflow-wrap:normal;scrollbar-width:thin;font-size:13px;color:#d3deeb}
+#workTurns .result .block{white-space:normal;min-width:0}
+#workTurns .result .block button{padding:6px 8px;border:0;font-size:12px}
+#workTurns .result .block button svg{width:14px;height:14px}
+#workTurns .piActions{display:flex;gap:7px}
+#workTurns .piActions:empty{display:none}
+#workTurns summary{width:fit-content;max-width:100%;padding:4px 8px 4px 0;user-select:none;transition:color .16s}
+#workTurns summary:hover{color:var(--accent)}
+#workTurns details pre{overscroll-behavior:contain;scrollbar-width:thin}
+#workTurns .piProgress{display:flex;align-items:center;gap:4px;margin:12px 0 14px;color:#a7b7c6;font-size:13px}
+#workTurns .piProgress span{margin-right:3px}
+#workTurns .piProgress i{width:4px;height:4px;border-radius:50%;background:var(--accent);animation:piDots 1.25s ease-in-out infinite}
+#workTurns .piProgress i:nth-child(3){animation-delay:.14s}
+#workTurns .piProgress i:nth-child(4){animation-delay:.28s}
+#workTurns .piArrive{animation:piReveal .34s cubic-bezier(.22,.72,.22,1) backwards}
+@keyframes piReveal{from{opacity:0;filter:blur(2px)}to{opacity:1;filter:none}}
+@keyframes piDots{0%,60%,100%{opacity:.38;transform:translateY(0)}30%{opacity:1;transform:translateY(-3px)}}
+#workDock{position:relative}
+#workLatest{position:absolute;bottom:calc(100% + 6px);left:50%;transform:translateX(-50%);border:1px solid #36474d;border-radius:20px;padding:7px 14px;background:#1a252b;color:var(--accent);font-size:12px;box-shadow:0 4px 14px #03090b66;z-index:1}
+@media(max-width:580px){#workTurns .result .block>div{padding:6px;flex-wrap:wrap}#workTurns .result .block button{padding:6px;gap:3px}#workTurns .result .block button svg{display:none}#workTurns .byline{gap:6px;flex-wrap:wrap}}
+@media(prefers-reduced-motion:reduce){#workTurns .piArrive,#workTurns .piProgress i{animation:none}}
 @media(max-width:760px){body.working.canvas #workApp{display:none}body.working.canvas main{display:none}body.working.canvas #studio{width:100vw}}
