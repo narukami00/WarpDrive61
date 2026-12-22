@@ -24,7 +24,7 @@ import runtime
 import server
 
 
-def edit_checks(worker):
+def edit_checks(worker, vision=False):
     def request(messages, limit=224, *, cancel=False, stop=None):
         done = threading.Event()
         body = {
@@ -94,6 +94,42 @@ def edit_checks(worker):
         "Live continuation, cold replay, length and stop-sequence checks passed",
         flush=True,
     )
+    if vision:
+        import base64
+        import io
+
+        from PIL import Image
+
+        assert worker.native_vision, "requires the native Qwen4 vision encoder"
+        # Identical text with different image hashes must not reuse the old
+        # visual prefix. Each swatch spans multiple ordinary prefill chunks.
+        for index, color in enumerate(("red", "blue")):
+            data = io.BytesIO()
+            Image.new("RGB", (512, 512), color).save(data, "PNG")
+            url = "data:image/png;base64," + base64.b64encode(data.getvalue()).decode()
+            prompt = [
+                user(
+                    [
+                        {"type": "image_url", "image_url": {"url": url}},
+                        {
+                            "type": "text",
+                            "text": "Name the solid color in this image. Reply in English with one word.",
+                        },
+                    ]
+                )
+            ]
+            first, count, cached, _ = request(prompt, 16)
+            assert count > 128 and cached < count - 128, (count, cached)
+            assert color in first.lower(), (index, first)
+            replay, length, reused, _ = request(prompt, 16)
+            assert first == replay and count == length and reused > 128, (
+                replay,
+                reused,
+            )
+            print(
+                f"Native vision {color} and retry passed ({reused}/{count} reused)",
+                flush=True,
+            )
 
 
 def main():
@@ -103,6 +139,7 @@ def main():
     )
     parser.add_argument("--browser", action="store_true")
     parser.add_argument("--recovery", action="store_true")
+    parser.add_argument("--vision", action="store_true")
     parser.add_argument("--rows", type=int, default=24, choices=range(8, 33))
     args = parser.parse_args()
     shard = Path.home() / ".lmstudio/models" / REL / (BASE + "2-of-00002.gguf")
@@ -135,7 +172,7 @@ def main():
             while httpd.worker.status == "loading" and time.monotonic() < deadline:
                 time.sleep(0.2)
             assert httpd.worker.status == "ready"
-            edit_checks(httpd.worker)
+            edit_checks(httpd.worker, args.vision)
             assert any(
                 re.search(r"prompt-copy .*accepted=[1-9]", line)
                 for line in list(httpd.runtime.log.copy())

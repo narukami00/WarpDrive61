@@ -29,6 +29,15 @@ python -B research/qwen4/sweep.py --audit --ctx 32768 --gpu 1 --log "$run/ple8.l
 
 The next useful measurements are a paired benchmark at 50K and 100K with the final kernel, a longer varied-source test of the cache policy at the same slot count, and a profile of the serialized GPU work before CPU routing. Run the long control and candidate with identical context reservations, layer counts and background load. Keep the grouped and tuned decode graphs optional until they win across depths.
 
+### Installed build checks
+
+The local launcher binary was replaced with the verified PLE and worker cache build after the isolated server checks. The previous executable was preserved in the local run directory. No model files, UI state or executables are shipped in Git. To rebuild from source on Windows, run `moe\build.bat qwen4` from the repository root with the inference worker stopped. The launcher only builds a missing binary automatically.
+
+* 19 Qwen4 and 16 default backend unit tests, 12 selected Pascal/parity tests and nine planner/benchmark tests passed. The final sparse edit audit matched every logit across 197 verifier rows.
+* The development checkout passed 71 API and Work tests, six Pi tests, and the Chat, streaming and Work browser suites. The temporary HTTP server passed the 2,637-token recall check, retained 2,639 tokens on follow-up, streamed in Chrome, and respected stop strings, output limits and the reasoning budget.
+* With local native vision support and the companion projector installed, add `--vision` to the worker smoke test. It submits the same caption with a red and then a blue 512 × 512 image. Both image changes required fresh input and both retries reused 288/296 tokens, with the correct color on each request. Only the optional vision check needs the development vision integration.
+* In this isolated worker, experimental `WARP_Q4_WORK_COPY=24` reproduced the edited 205-token file at 76.02 and 79.18 tok/s on retries. The first retry reused 257/265 prompt tokens after cancellation. The default launcher still uses ordinary generation. Generated text with little overlap can lose time to rejected drafts.
+
 ## 22 December, cache and projection experiments
 
 **Web worker finding.** Each HTTP step supplied at most one batch to the runner. The CLI's internal multi-chunk upload hook never ran for intermediate HTTP chunks. On an empty cache this left experts on the CPU for almost the entire prompt. The text and multimodal workers now service uploads between chunks. Once an asynchronous upload is complete, the compute stream can use it at the next existing routing readback. A pending transfer never blocks that readback.
