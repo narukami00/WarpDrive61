@@ -37,6 +37,7 @@ The local launcher binary was replaced with the verified PLE and worker cache bu
 * The development checkout passed 71 API and Work tests, six Pi tests, and the Chat, streaming and Work browser suites. The temporary HTTP server passed the 2,637-token recall check, retained 2,639 tokens on follow-up, streamed in Chrome, and respected stop strings, output limits and the reasoning budget.
 * With local native vision support and the companion projector installed, add `--vision` to the worker smoke test. It submits the same caption with a red and then a blue 512 × 512 image. Both image changes required fresh input and both retries reused 288/296 tokens, with the correct color on each request. Only the optional vision check needs the development vision integration.
 * In this isolated worker, experimental `WARP_Q4_WORK_COPY=24` reproduced the edited 205-token file at 76.02 and 79.18 tok/s on retries. The first retry reused 257/265 prompt tokens after cancellation. The default launcher still uses ordinary generation. Generated text with little overlap can lose time to rejected drafts.
+* A final isolated replay using the installed build and `recovery_smoke.py --rows 150` passed both branch tests. A late edit reused 1,917 of 2,160 input positions. Prefill took 1.75 s versus 12.91 s on a fresh prompt with the same answer. The fresh pass processed 167.3 tok/s. The time saved on rewind comes from skipping previously processed tokens. See `preflight-recovery.log`.
 
 ## 22 December, cache and projection experiments
 
