@@ -942,6 +942,8 @@ pub struct Pool {
     wide: bool,
     #[cfg(feature = "qwen4")]
     pub(crate) direct_misses: bool,
+    #[cfg(all(test, feature = "qwen4"))]
+    adjacent_groups: bool,
     shared: Arc<Shared>,
     epoch: Cell<u64>,
     scratch: UnsafeCell<BatchScratch>,
@@ -1067,6 +1069,8 @@ impl Pool {
             prefetch: _MM_HINT_T0,
             #[cfg(feature = "qwen4")]
             direct_misses: std::env::var_os("WARP_Q4_DIRECT_MISSES").is_some(),
+            #[cfg(all(test, feature = "qwen4"))]
+            adjacent_groups: false,
             #[cfg(feature = "qwen4")]
             wide: std::env::var("WARP_Q4_WIDE").as_deref() == Ok("1"),
         }
@@ -1190,7 +1194,19 @@ impl Pool {
             }
         }
         let bytes = sc.tasks.len() * weights.iter().map(|t| t.len / 256).sum::<usize>();
-        sc.tasks.sort_by_key(|&(_, _, len)| std::cmp::Reverse(len));
+        // Compare scheduling by total demand per expert against the normal
+        // longest-group-first order. The stable sort keeps remainders close.
+        #[cfg(test)]
+        let adjacent = self.adjacent_groups;
+        #[cfg(not(test))]
+        let adjacent = false;
+        sc.tasks.sort_by_key(|&(expert, _, len)| {
+            std::cmp::Reverse(if adjacent {
+                sc.counts[expert as usize]
+            } else {
+                len as u32
+            })
+        });
         quant_into(x, &mut sc.input);
         let need_out = if self.direct_misses { miss_slots } else { total_slots } * 2048;
         if sc.out.len() < need_out {
@@ -2298,6 +2314,68 @@ mod tests {
                 work_max as f64 / d,
                 wake_sum as f64 / ((threads - 1) as f64 * calls as f64 * 1e3),
                 wake_max as f64 / (calls as f64 * 1e3),
+            );
+        }
+    }
+
+    #[cfg(feature = "qwen4")]
+    #[test]
+    #[ignore = "requires WARP_TEST_Q4_HEADER and WARP_TEST_Q4_TABLE"]
+    fn bench_adjacent_groups() {
+        let body = std::path::PathBuf::from(std::env::var_os("WARP_TEST_Q4_HEADER").unwrap());
+        let table = std::path::PathBuf::from(std::env::var_os("WARP_TEST_Q4_TABLE").unwrap());
+        let weights = crate::qwen4::Weights::open(&body, &table).unwrap();
+        let mut pool = Pool::new(weights.body.clone(), 8);
+        for n in [128usize, 256] {
+            let x: Vec<_> = (0..n * 2048).map(|i| (0.0021 * i as f32).cos()).collect();
+            let mut ids = vec![0.; n * 16];
+            for (row, choices) in ids.chunks_exact_mut(16).enumerate() {
+                // Four frequent, two medium, two infrequent ranks per row.
+                for rank in 0..8 {
+                    choices[rank] = match rank {
+                        0..=3 => (row * 7 + rank) % 32,
+                        4..=5 => 32 + (row * 11 + rank) % 64,
+                        _ => 96 + (row * 13 + rank) % 160,
+                    } as f32;
+                }
+            }
+            let present: [u64; 256] = std::array::from_fn(|i| u64::from(i < 18 || i % 15 == 0));
+            let mut times = [Vec::new(), Vec::new()];
+            let mut wins = 0;
+            for pair in 0..10 {
+                let mut ms = [0.; 2];
+                for layer in [0, 8, 16, 24] {
+                    let mut reference = None;
+                    for pass in 0..2 {
+                        let side = (pass + pair) % 2;
+                        pool.adjacent_groups = side == 1;
+                        let start = Instant::now();
+                        let (_, _, _, y) = pool.batch_masked_ranks(
+                            weights.experts[layer],
+                            &x,
+                            &ids,
+                            &present,
+                            None,
+                        );
+                        ms[side] += start.elapsed().as_secs_f64() * 250.;
+                        let bits = y.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                        assert!(reference.get_or_insert_with(|| bits.clone()) == &bits);
+                    }
+                }
+                if pair >= 2 {
+                    wins += usize::from(ms[1] < ms[0]);
+                    for i in 0..2 {
+                        times[i].push(ms[i]);
+                    }
+                }
+            }
+            let med = times.map(|mut a| {
+                a.sort_by(f64::total_cmp);
+                (a[3] + a[4]) * 0.5
+            });
+            println!(
+                "n={n} median ms/layer size {:.3} adjacent {:.3} wins {wins}/8",
+                med[0], med[1]
             );
         }
     }

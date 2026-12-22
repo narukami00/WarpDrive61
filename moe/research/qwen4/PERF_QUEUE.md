@@ -2,6 +2,33 @@
 
 Run from the repository's `moe` directory on the `moe` branch. Keep generated logs and local models out of Git. The UI server and test worker share the GPU. Run only one inference worker at a time.
 
+## 22 December, deployment notes
+
+The ordinary generation target is 50 tok/s and the prompt target is 200 tok/s. The table covers greedy inference with the Huihui Q4_K_S shards at 80,000 allocated positions, two GPU expert layers, batch 128 and automatic hot cache. Input lengths are actual processed positions. Timing excludes load, repeated branch tests and checkpoint overhead. The initial generation column uses the original projection graph. The last two columns pool 192 ordinary steps per side from two warm paired branches, excluding the first pair. Faster repeated generations benefit from hot experts.
+
+| Actual depth | Prompt seconds | Prompt tok/s | First reply tok/s | Warm original | Warm tuned |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8,192 | 78.987 | 103.71 | 22.54 | 26.09 | 27.13 |
+| 30,000 | 343.066 | 87.45 | 21.73 | 25.59 | 25.18 |
+
+Both depths recalled amber falcon. All 248,320 finite logits matched on a serial replay of the final 50 input tokens. Branch IDs and live state matched. The tuned projection graph won 2/2 warm pairs at 8K and 1/2 at 30K. Keep `WARP_Q4_TUNED_MV=1` experimental. Earlier archive runs reserved 102,400 positions, so the 30K rate here cannot isolate a kernel gain against those results. No new 50K or 100K run was made.
+
+The archive run used the initial 1-output × 8-token PLE kernel. A follow-up 8-output × 8-token tile preserves each warp's accumulation order and improved 128-row key projection time from 30.18 to 3.71 ms against the original scalar kernel. The smallest tested valid tile (8 inputs) took 0.238 vs 1.835 ms. The new kernel is used from eight inputs and supports partial final tiles. Both PLE revisions leave the single-token path unchanged. See `mv-depth.log` and `ple8-gpu.log` in `target/perf-20261222-2010`.
+
+CPU scheduling experiment (`bench_adjacent_groups`, synthetic routes on actual layers 0/8/16/24, two warmups plus eight measured pairs) kept remainders adjacent to other tasks for the same expert. Results matched bit for bit but median layer time rose from 24.681 to 24.926 ms at batch 128 and 42.589 to 43.432 ms at 256. Keep longest-group-first in production.
+
+### Final short-prompt check
+
+The second PLE tile was compared with the original single-token projection in the same process at 32,768 allocated positions, one GPU expert layer and batch 128. Six measured pairs on a repeated 265-token edit pooled at **133.00 → 142.43 prompt tok/s**. Four of six pairs improved. Individual prompt rates varied widely. This effect includes system noise and cache differences. The 8× isolated projection speedup applies to one operation only.
+
+The worker comparison then reset the expert cache for each side. Across two measured pairs on the same input, intermediate uploads and early publication improved prefill **71.21 → 83.64 tok/s** and ordinary generation **22.79 → 27.38 tok/s** (47 steps per pass). Estimated CPU expert reads fell from 191.80 to 150.22 MiB/token. Both sides used the new PLE tile. Do not add the percentages from these experiments. The larger edit-specific speculative result below is a different workload.
+
+```powershell
+python -B research/qwen4/sweep.py --audit --ctx 32768 --gpu 1 --log "$run/ple8.log" edit:ple:7:3:128 edit:rapid:3:48:128 code:mv:3:64:128 novel:mv:3:64:128 sparse:copy32:1:224:128
+```
+
+The next useful measurements are a paired benchmark at 50K and 100K with the final kernel, a longer varied-source test of the cache policy at the same slot count, and a profile of the serialized GPU work before CPU routing. Run the long control and candidate with identical context reservations, layer counts and background load. Keep the grouped and tuned decode graphs optional until they win across depths.
+
 ## 22 December, cache and projection experiments
 
 **Web worker finding.** Each HTTP step supplied at most one batch to the runner. The CLI's internal multi-chunk upload hook never ran for intermediate HTTP chunks. On an empty cache this left experts on the CPU for almost the entire prompt. The text and multimodal workers now service uploads between chunks. Once an asynchronous upload is complete, the compute stream can use it at the next existing routing readback. A pending transfer never blocks that readback.
@@ -17,7 +44,7 @@ First screen on the P4000 with 80,000 positions allocated, two GPU expert layers
 
 The CPU estimate counts scheduled weight bytes, including repeated expert tasks. It does not measure DRAM bus traffic. A 512-slot budget alone slowed the short CLI edit from 79.00 to 72.98 prompt tok/s. Publishing completed copies earlier was important. With the same 512 budget in both worker paths, early publication increased short-edit prefill from 77.20 to 87.97 tok/s with generation unchanged. See `paired-worker.log` and `fill.log` in the local run directory below.
 
-**Kernel screen.** The 8192 × 260 Q8 projection parallelizes the integer work across a warp per row, then accumulates the scaled terms in the original eight-lane order. A second kernel shortens the unroll on larger matrices. The PLE key/value projections now reuse each BF16 weight across eight input tokens on batches of at least 16. `WARP_Q4_PLE_TILES=0` restores single-row PLE. In `tuned_projection_parity`, the 260-output projection took 23.56 → 15.15 µs, the 4096 × 2048 projection 65.44 → 59.41 µs, and the 128-token PLE key projection 29.45 → 17.07 ms. Outputs were bit-identical. These are isolated kernel measurements.
+**Initial kernel screen.** The 8192 × 260 Q8 projection parallelizes the integer work across a warp per row, then accumulates the scaled terms in the original eight-lane order. A second kernel shortens the unroll on larger matrices. The first PLE experiment reused each BF16 weight across eight input tokens on batches of at least 16. `WARP_Q4_PLE_TILES=0` restores single-row PLE. In `tuned_projection_parity`, the 260-output projection took 23.56 → 15.15 µs, the 4096 × 2048 projection 65.44 → 59.41 µs, and the 128-token PLE key projection 29.45 → 17.07 ms. Outputs were bit-identical. These are isolated kernel measurements.
 
 **Full-model screen.** At a real 8,192 positions, the initial 96-step reply ran at 22.54 tok/s after 103.71 tok/s prefill and recalled the phrase. A 50-token serial replay matched all 248,320 logits. With warm experts, the two alternating 96-step repeats per side improved from 26.09 to 27.13 tok/s with the tuned graph. The short CODE and BFS screens each improved in three of four pairs, but overlapped UI tests. The isolated PLE change lost both short edit pairs (106.83 → 103.88 prompt tok/s), so repeat on a quiet system before promoting that path.
 

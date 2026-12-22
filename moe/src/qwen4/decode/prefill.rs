@@ -302,11 +302,11 @@ impl Runner {
             if i == 1 {
                 // Reuse scratch that is dead until the attention mixer.
                 let (key, value, kn, qn, gated) = (fused, out, gate, xn, qkv);
-                for (rows, name, dst) in [(2048, "ple_key.weight", key), (512, "ple_value.weight", value)] {
-                    if self.ple_tiles && b >= 16 {
-                        launch!("q4_bf16_rows", rows, b.div_ceil(8), 128, w(name), ple_input, dst, b as u64);
+                for (rows, name, dst) in [(8192, "ple_key.weight", key), (2048, "ple_value.weight", value)] {
+                    if self.ple_tiles && b >= 8 {
+                        launch!("q4_bf16_rows", rows / 32, b.div_ceil(8), 128, w(name), ple_input, dst, b as u64);
                     } else {
-                        launch!("q4_bf16", rows, b, 128, w(name), ple_input, dst);
+                        launch!("q4_bf16", rows / 4, b, 128, w(name), ple_input, dst);
                     }
                 }
                 launch!(
@@ -795,7 +795,11 @@ impl Runner {
         check("recurrent", self.recurrent, STATE);
         check("ple", self.ple_state, 9 * 8192);
         for i in 0..10 {
-            check("kv", self.kv + ((i * self.ctx + from) * 2048) as u64, (self.at - from) * 512);
+            check(
+                "kv",
+                self.kv + ((i * self.ctx + from) * 2048) as u64,
+                (self.at - from) * 512,
+            );
         }
         if let Some(s) = &self.sparse {
             check("raw tail", s.tail, 10 * 384);
@@ -828,11 +832,19 @@ fn tuned_projection_parity() {
     let packed = g.alloc(8192 * 5 / 4);
     let y = g.alloc(8192 * 128 * 4);
     let weight = g.alloc(40 << 20);
-    let x = (0..2048 * 128).map(|_| next() as f32 * 0.012 - 1.5).collect::<Vec<_>>();
+    let x = (0..2048 * 128)
+        .map(|_| next() as f32 * 0.012 - 1.5)
+        .collect::<Vec<_>>();
     g.floats(input, &x);
     let ev = (g.event(), g.event());
-    let bench = |g: &mut Gpu, count: usize, reference: &mut Vec<u32>, name: &str,
-                     blocks: u32, rows: u32, threads: u32, args: &mut [u64]| {
+    let bench = |g: &mut Gpu,
+                 count: usize,
+                 reference: &mut Vec<u32>,
+                 name: &str,
+                 blocks: u32,
+                 rows: u32,
+                 threads: u32,
+                 args: &mut [u64]| {
         g.clear(y, count);
         g.launch(name, blocks, rows, threads, args);
         let mut values = vec![0.; count];
@@ -851,15 +863,30 @@ fn tuned_projection_parity() {
         }
         g.record(&ev.1);
         g.sync();
-        eprintln!("{name} {count} outputs {:.2} us", g.elapsed_ms(&ev.0, &ev.1) * 1e3 / iters as f32);
+        eprintln!(
+            "{name} {count} outputs {:.2} us",
+            g.elapsed_ms(&ev.0, &ev.1) * 1e3 / iters as f32
+        );
     };
-    for (n, m) in [(8192usize, 260usize), (8192, 256), (2048, 12288), (4096, 2048), (2048, 8192)] {
-        let mut w = (0..n*m).map(|_| next()).collect::<Vec<_>>();
-        for _ in 0..n*m/32 {
+    for (n, m) in [
+        (8192usize, 260usize),
+        (8192, 256),
+        (2048, 12288),
+        (4096, 2048),
+        (2048, 8192),
+    ] {
+        let mut w = (0..n * m).map(|_| next()).collect::<Vec<_>>();
+        for _ in 0..n * m / 32 {
             w.extend([next(), 0x20 + (next() & 7)]);
         }
         g.upload(weight, &w);
-        g.launch("qact", (n/256) as u32, 1, 256, &mut [input, packed, n as u64]);
+        g.launch(
+            "qact",
+            (n / 256) as u32,
+            1,
+            256,
+            &mut [input, packed, n as u64],
+        );
         let mut reference = Vec::new();
         for tuned in [false, true] {
             let (name, blocks, threads) = if !tuned {
@@ -869,16 +896,44 @@ fn tuned_projection_parity() {
             } else {
                 ("q4_mv8_pair", m.div_ceil(16), 128)
             };
-            bench(&mut g, m, &mut reference, name, blocks as u32, 1, threads,
-                  &mut [weight, packed, y, n as u64, m as u64]);
+            bench(
+                &mut g,
+                m,
+                &mut reference,
+                name,
+                blocks as u32,
+                1,
+                threads,
+                &mut [weight, packed, y, n as u64, m as u64],
+            );
         }
     }
-    let w = (0..8192*2048).flat_map(|_| [next(), 0x3c + (next() & 3)]).collect::<Vec<_>>();
+    let w = (0..8192 * 2048)
+        .flat_map(|_| [next(), 0x3c + (next() & 3)])
+        .collect::<Vec<_>>();
     g.upload(weight, &w);
     for n in [1, 8, 17, 128] {
         let mut reference = Vec::new();
-        bench(&mut g, n*8192, &mut reference, "q4_bf16", 2048, n as u32, 128, &mut [weight, input, y]);
-        bench(&mut g, n*8192, &mut reference, "q4_bf16_rows", 2048, n.div_ceil(8) as u32, 128, &mut [weight, input, y, n as u64]);
+        bench(
+            &mut g,
+            n * 8192,
+            &mut reference,
+            "q4_bf16",
+            2048,
+            n as u32,
+            128,
+            &mut [weight, input, y],
+        );
+        bench(
+            &mut g,
+            n * 8192,
+            &mut reference,
+            "q4_bf16_rows",
+            256,
+            n.div_ceil(8) as u32,
+            128,
+            &mut [weight, input, y, n as u64],
+        );
     }
 }
 

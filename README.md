@@ -1,12 +1,14 @@
 # WarpDrive61
 
-Local inference, chat and coding on an **8 GiB NVIDIA Quadro P4000**. This `moe` branch runs Cyber-Tiel-Coder 35B A3B on a Windows laptop with an i7-7820HQ and 32 GiB of RAM. Rust reads GGUF weights directly, AVX2 workers evaluate CPU experts and custom CUDA kernels handle the GPU work. The runtime is independent of llama.cpp.
+Local inference, chat and coding on an **8 GiB NVIDIA Quadro P4000**. This `moe` branch runs Qwen4-35B-A3B and Cyber-Tiel-Coder 35B A3B on a Windows laptop with an i7-7820HQ and 32 GiB of RAM. Rust reads GGUF weights directly, AVX2 workers evaluate CPU experts and custom CUDA kernels handle the GPU work. The runtime is independent of llama.cpp.
 
 [Quick start](#quick-start) · [Work with Pi](#work-with-pi) · [Measurements](#inference-pipeline) · [API and terminal](moe/SERVER.md) · [Gemma](#gemma-4-e4b)
 
 ![WarpDrive61 local chat with the reasoning toggle and context meter](moe/docs/screenshots/chat.png)
 
-**Qwen4** · Start [Huihui Qwen4-35B-A3B UD-Q4_K_S](moe/research/qwen4/PORT.md#browser-and-api) with `.\start-pascal-qwen4-server.bat` for Chat, Work and the local API. This build uses native sparse attention. The browser starts at 32,768 tokens and remembers its own engine settings. See the [context benchmark](moe/research/qwen4/PORT.md#long-context-probes) before choosing a larger window. The Cyber-Tiel launcher remains separate.
+**Qwen4** · Run [start-pascal-qwen4-server.bat](start-pascal-qwen4-server.bat) for Chat, Work and the local API with [Huihui Qwen4-35B-A3B UD-Q4_K_S](moe/research/qwen4/PORT.md#browser-and-api). Open [127.0.0.1:8787](http://127.0.0.1:8787/) if the browser is already running. The server starts at 32,768 positions on first use and remembers its engine settings.
+
+The Qwen4 worker uses native sparse attention and fills its GPU expert cache during long prompts. On this P4000, an actual 30,000-token archive processed at 87.45 prompt tokens/s. The first 96 decode steps ran at 21.73 tokens/s. The [measurement notes and reproduction commands](moe/research/qwen4/PERF_QUEUE.md) separate first replies, warmed generations and speculative file edits. See the [long-context probes](moe/research/qwen4/PORT.md#long-context-probes) before choosing a larger window.
 
 ## Quick start
 

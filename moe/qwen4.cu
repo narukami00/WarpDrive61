@@ -342,23 +342,33 @@ K q4_bf16(const u16* weights,const float* x,float* y){
     v=sum(v);
     if(!W)y[row]=v;
 }
-// PLE key and value weights are shared by all input tokens. Amortize
-// their 40 MiB read across a tile without reordering any warp dot.
+// A warp produces an 8-token by 8-output tile. Each input is reused
+// for eight outputs and each BF16 weight for eight tokens. PLE has
+// exactly 8192 or 2048 output rows, both divisible by 32.
 K q4_bf16_rows(const u16* __restrict__ weights,const float* __restrict__ x,
               float* y,int count){
-    constexpr int A=8;
-    int row=B*4+T/32,first=Y*A;
-    float a[A]={};
-    #pragma unroll 2
+    constexpr int A=8,R=8;
+    int row=(B*4+T/32)*R,first=Y*A;
+    float a[A][R]={};
+    #pragma unroll 1
     for(int i=W;i<2048;i+=32){
-        float v=__uint_as_float(((unsigned)weights[row*2048+i])<<16);
+        float v[R];
         #pragma unroll
-        for(int j=0;j<A;j++)a[j]+=v*x[min(first+j,count-1)*2048+i];
+        for(int r=0;r<R;r++)v[r]=__uint_as_float(((unsigned)weights[(row+r)*2048+i])<<16);
+        #pragma unroll
+        for(int j=0;j<A;j++){
+            float xi=x[min(first+j,count-1)*2048+i];
+            #pragma unroll
+            for(int r=0;r<R;r++)a[j][r]+=v[r]*xi;
+        }
     }
     #pragma unroll
     for(int j=0;j<A;j++){
-        float v=sum(a[j]);
-        if(!W && first+j<count)y[(first+j)*gridDim.x*4+row]=v;
+        #pragma unroll
+        for(int r=0;r<R;r++){
+            float v=sum(a[j][r]);
+            if(!W && first+j<count)y[(first+j)*gridDim.x*4*R+row+r]=v;
+        }
     }
 }
 K q4_head(const u8* weights,const float* x,float* y){
