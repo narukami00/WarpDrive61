@@ -1,5 +1,43 @@
 # Qwen4 port and experiment log
 
+## Exact prompt-copy and sparse kernels on Pascal
+
+Use `moe` as the working directory. Logs are local in `target`. The experiment scripts refuse to overwrite their log or output files. Choose new names or use `--analyze` for an existing run.
+
+### What changed
+
+* Sparse prefill tiles four consecutive queries and four pooled keys per warp. Each query sees the same causal groups, four indexer heads and chronological 512-group selection. The last partially visible tile checks each row's position independently. Smaller batches and decode use the original score kernel. A warp now finds each radix threshold in parallel and compacts selected groups with ballots, retaining the lower-ID tie break. Set `WARP_Q4_PLAIN_SCORE=1` or `WARP_Q4_SERIAL_SELECT=1` to isolate either change.
+* Hot-cache decode uploads the contiguous span covering the CPU miss ranks, keeping original rank offsets. Zero misses skip the transfer. GPU hits within the span ignore the corresponding CPU slot. `WARP_Q4_FULL_RANK_COPY=1` restores the captured full 64 KiB upload.
+* Prompt-copy indexes matching token sequences in the prompt. The target model evaluates the last confirmed ID and up to 31 candidate IDs together. The vocabulary projection reads tiled Q6_K weights for four rows at a time. Accepted IDs, the first correction, and the bonus prediction come from the same target argmax. Control IDs cannot be drafted. A rejected block restores the recurrent and PLE state, lookup history, sparse tail and cursor, then replays only the confirmed inputs. Causal masking hides abandoned KV rows. This uses slack in the existing prefill arena and leaves the expert cache size unchanged.
+* For CLI prompts use `WARP_Q4_COPY=24` and `--batch 128`. Unset it for ordinary decoding. The interactive REPL, long probe and worker use separate paths. Set `WARP_Q4_COPY_SERIAL=1` for individual head projections. The full audit additionally computes each projection serially and checks every FP32 vocabulary logit, including rejected positions.
+* For the HTTP worker use `WARP_Q4_WORK_COPY=24` before starting the server. It is opt-in. The worker needs a match of eight IDs, avoids drafting during reasoning, backs off after poor acceptance, and considers only the last 32 KiB of text for copying. This limits the suggestion index only. The full conversation still enters the model. The worker can send tokens in bursts and cancellation can wait for an in-flight block. Insufficient workspace falls back to regular decoding.
+
+### Paired measurements
+
+```powershell
+python -B research/qwen4/copy_bench.py --rows 24 --tasks edit novel code --rounds 3 --tokens 224 --log target/q4-copy24.log --output target/q4-copy24.txt
+python -B research/qwen4/copy_bench.py --rows 32 --tasks sparse echo --rounds 1 --tokens 224 --audit --log target/q4-copy-audit.log
+python -B research/qwen4/copy_bench.py --dma --tasks code --rounds 7 --tokens 64 --log target/q4-copy-dma.log
+python -B research/qwen4/copy_bench.py --grouped --tasks code --rounds 7 --tokens 64 --log target/q4-copy-grouped.log
+```
+
+The ordinary and candidate runs share one loaded checkpoint per command. Order reverses between rounds. Exclude one warm-up pair and pool elapsed time over subsequent steps. Report decode separately from prompt processing, loading and verification readback. The first ID comes from prefill. Drafting and replay cost count in the timed decode. `WARP_Q4_VERIFY=1` compares the initial and final live states, logits, positions, history and greedy IDs in each pair. The coding fixture also checks 64 pinned greedy IDs. The edit fixture changes one default in a 205-step Python rewrite. The negative control asks for a new graph traversal.
+
+| Workload at 32K allocation | Ordinary tok/s | Candidate tok/s | Observations |
+| --- | ---: | ---: | --- |
+| Rewrite with one change | 26.04 | 65.54 | 186/196 proposed IDs accepted, two replays per reply |
+| New Python traversal | 24.05 | 23.93 | 0/14 accepted per reply |
+| First non-repeating character | 26.15 | 26.32 | No drafts, noise control |
+| Short ordinary coding, range upload | 28.81 | 29.71 | Six warm pairs, 39 CPU layers, one GPU layer |
+
+The three copy rows used a 40-CPU-layer allocation and full uploads. All six edit outputs matched the requested file. The separate audit used a 2,939-token prompt crossing the sparse threshold, then an echo. It checked 197 + 202 rows of 248,320 logits each. Exclude the audit timings from speed comparisons. Default hot-cache placement depends on available RAM at startup.
+
+### NextN inventory and next decision
+
+Run `python -B research/qwen4/plan.py --variant huihui --folder <shard-directory>` to inspect the actual headers without running inference. The pinned body declares 41 blocks and one NextN predictor. Block 40 has 30 tensors taking 593,886,208 bytes, including 553,648,128 bytes of Q5_K routed weights. The remaining 40,238,080 bytes include the projection, attention, shared expert, hyper-connections, BF16 indexer and F32 parameters. Shard two contains the lookup table. The engine still runs the 40 target blocks. There is no MTP implementation in this measurement.
+
+Before reserving VRAM for MTP, time the two-row verifier on a highly copyable prompt. Compare the cost of verification plus drafting and expected rejection replay against the time to generate 1 + acceptance tokens ordinarily. A two-row verifier that cannot win at near-total acceptance needs a faster small-batch path first. Validate the predictor separately against a trusted reference before enabling it. Keep target precision, expert count, causal selection, and the existing rollback checks.
+
 ## Selected model
 
 [Huihui UD-Q4_K_S](https://huggingface.co/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF/tree/main/unsloth/UD-Q4_K_S)

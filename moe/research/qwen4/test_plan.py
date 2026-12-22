@@ -62,6 +62,19 @@ class Preflight(unittest.TestCase):
         self.assertAlmostEqual(speculation.threshold(2, 1.5), 0.5)
         self.assertIsNone(speculation.threshold(3, 3))
 
+    def test_prediction_inventory(self):
+        meta = {"qwen4exp.nextn_predict_layers": 1, "qwen4exp.block_count": 41}
+        tensors = {
+            "blk.4.attn_k.weight": ((2048, 512), 13),
+            "blk.40.ffn_gate_exps.weight": ((2048, 512, 256), 13),
+            "blk.40.indexer.k_proj.weight": ((2048, 128), 30),
+        }
+        sizes = plan.prediction_blocks(meta, tensors)[40]
+        self.assertEqual(sizes["tensors"], 2)
+        self.assertEqual(sizes["routed"], 2048 * 512 * 176)
+        self.assertEqual(sizes["other"], 2048 * 128 * 2)
+        self.assertFalse(plan.prediction_blocks({}, tensors))
+
     def test_truncated(self):
         with self.assertRaises(ValueError):
             plan.header(io.BytesIO(fixture(0)[:-1]))

@@ -1,0 +1,158 @@
+# Qwen4 performance queue
+
+Run from the repository's `moe` directory on the `moe` branch. Keep generated logs and local models out of Git. The UI server and test worker share the GPU. Run only one inference worker at a time.
+
+## 22 December follow-up, fast iteration on the P4000
+
+Use the separate Cargo candidate from step 2. The launcher executable and user server are unchanged. Local evidence lives in `target/perf-20261222-2010`. The older queue below is retained for reproduction. Recheck GPU ownership before starting another load. The web server can be listening with an offline worker.
+
+After preflight, run several small tests in **one** process. Each job is `fixture:variant:pairs:output-cap:batch`. Use a fresh log name. Add `--analyze` with the same arguments to re-read the saved log and sibling `.out` without running the GPU.
+
+```powershell
+python -B research/qwen4/sweep.py --log "$run/screen.log" edit:direct:3:3:128 edit:batch:3:3:256 code:dma:3:64:128 novel:grouped:3:64:128 edit:copy24:3:224:128
+python -B research/qwen4/sweep.py --log "$run/confirm.log" source:batch:3:4:256 source:fill512:3:32:128
+python -B research/qwen4/sweep.py --audit --log "$run/heads.log" sparse:copy32:1:224:128 echo:copy32:1:224:128
+```
+
+* Default reservation is 32,768 tokens with 39 CPU expert layers, one GPU layer and automatic hot cache. Actual prompt length is printed separately. The largest batch in the plan determines the workspace and hence the slot count. Compare within a job. Pair zero warms up, then the order alternates. One pair checks correctness only. Decode timings with caps below 32 are suppressed. Each pass resets inference state, without a reused prompt prefix.
+* `direct` skips serial CPU rank compaction. `wide` tests groups up to eight instead of four. `tiles` bounds GPU grids by routed work. `batch` compares against 128. `dma` compares selective rank transfers with full transfers. `grouped` compares grouped projections with split projections. `copyN` compares exact speculative lookup with ordinary greedy. `fillN` empties the expert cache on **both** sides before each pass and compares the initial upload budget with 128. Other jobs keep resident experts across passes.
+* Verification checks IDs, history and live bit patterns after prefill and generation, including recurrent state, keys, pooled keys and logits. The CODE fixture adds a pinned ID check. Full edit and echo jobs also check literal output. Audit includes a serial comparison of every proposal row. Exclude audit timings from performance claims.
+* The original eight-job `fast.log` used one 62.3 s load. That prototype enabled direct packing and tighter grids on both sides except when comparing those options. The current driver isolates each variant against source defaults. `audit.log` already uses those isolated defaults.
+
+| Test | Control → candidate, tok/s | Decision |
+| --- | ---: | --- |
+| CODE ordinary, six warm pairs, 63 steps each | 31.11 → 31.73 | Grouped improved CODE, regressed on fresh BFS (29.81 → 29.41). Keep optional. |
+| CODE ordinary, three warm pairs | 29.37 → 30.77 | Keep the existing selective rank uploads in candidate source. |
+| 265-token edit prefill | 127.55 → 127.67 direct, 123.89 → 119.26 wide | Keep direct packing experimental. No case for wider groups. |
+| Smaller GPU launch grids | 149.15 → 146.35 edit, 108.36 → 109.32 profiled source | Preserve as opt-in `WARP_Q4_TIGHT_TILES`. |
+| Batch 128 → 256 prefill | 120.89 → 125.65 edit, 103.86 → 110.82 source | Both warm source pairs won at 1,689 tokens. Slot count held at 1,818 for both. Check lost cache capacity at real serving context before changing defaults. |
+| Copy24, one warm pair | 28.57 → 80.52 edit, 29.72 → 27.41 fresh BFS | Accepted 186/196 vs 0/14 proposals. All four edit outputs matched. Keep optional. |
+| Two-row echo | 28.93 → 33.46 | Even perfect pair acceptance (29/29) falls short of 50 on this sample. Budget checkpoint and target verification costs before adding a draft model. |
+
+Profile interpretation changed. Worker time and wake means now use the same per-dispatch weighting as maxima, including hit-only layers. Ignore negative tails in older logs. The source profile spent about 9.4 of 14.7 s in CPU batch work, including about 0.24 s of final compaction. For decode, 50 tok/s requires the **whole** step to fit 20 ms. The serialized GPU stage alone took about 21 ms here. Target it and the output head as well as CPU misses.
+
+Validation passed for 19 Qwen4 tests, 16 default backend tests, 11 selected Pascal/parity tests and 7 model planner tests. The serial head audit matched all logits on 197 sparse and 202 echo rows. The temporary HTTP worker got 257/265 cached tokens on retry after cancellation. Cold replay, stop/length, browser streaming, reasoning cap and late-edit rewind matched the expected behavior. These tests used the development harness checkout and a fresh temporary Work home.
+
+## Completed before the pause
+
+All rates below are tokens per second. Both runs processed a real growing archive with `--ctx 102400 --batch 128 --probe 30000,50000,100000 -n 97`. The baseline auto-selected 38 CPU and two GPU layers. The second run pinned that same split with `--gpu-layers 2`. Both used `WARP_Q4_HOT_MIB=auto` with 832 full hot slots. Each point recalled amber falcon, generated 96 decode steps and replayed a 50-token suffix with zero differences among 248,320 finite final logits.
+
+| Context | Baseline PP | Tiled PP | Baseline decode | Tiled decode |
+| ---: | ---: | ---: | ---: | ---: |
+| 30K | 79.83 | 81.89 | 17.19 | 20.28 |
+| 50K | 75.43 | 78.56 | 19.80 | 18.56 |
+| 100K | 68.64 | 76.68 | 18.69 | 18.74 |
+
+At 100K the prompt took 1,304.166 s versus 1,456.865 s (152.699 s saved). The directional change at 50K means ordinary long decode still needs a longer paired control. Background CPU activity differed during these single runs. Loading time is excluded. The long candidate contained the new selector and tiled scores but still used full CPU rank uploads.
+
+| Local log in `target` | Scope and decision |
+| --- | --- |
+| `q4-7a202e1-100k-auto.log` | Baseline binary still in `target/release/warp-qwen4.exe`. |
+| `q4-tile-100k-auto.log` | Sparse candidate preserved as `target/warp-q4-tile.exe`. |
+| `q4-pass-gpu2.log` | Ten Pascal checks passed. At 100K × 128 the score kernel fell from 25.7546 to 5.0186 ms per layer, selector from 729.22 to 491.20 µs. These are kernel times. |
+| `q4-copy24.log`, `q4-copy24.txt` | Exact CLI edit 26.04 ordinary vs 65.54 speculative, 186/196 accepted. Six literal edits matched. Fresh traversal 24.05 vs 23.93, no accepted drafts. |
+| `q4-copy-audit.log` | Sparse and echo, all 399 proposal rows checked against the serial head. Exclude audit overhead from performance claims. |
+| `q4-copy-dma.log` | Selective upload 29.71 vs full 28.81 ordinary on CODE. Six warm paired wins, 39 CPU layers and one GPU layer. |
+
+## Historical queue and reproduction commands
+
+The original process waiting on the long probe was stopped before compiling. The follow-up above supersedes that status. Source includes experimental worker prompt-copy, range copies enabled for hot-cache decode, grouped Q8 projections, fused convolution/L2 and shared packing. Check the build used for each result before comparing it with the installed binary.
+
+Open a fresh PowerShell window. Run the sections below in order in that same shell. Stop on errors, keep the logs, and check GPU availability with the user if needed. Never terminate a server you did not start.
+
+### 1. Preflight
+
+```powershell
+Set-Location -LiteralPath (Join-Path (git rev-parse --show-toplevel) 'moe')
+git status --short --branch
+git log -5 --oneline
+if ((git branch --show-current) -ne 'moe') { throw 'Wrong branch' }
+if (Get-Process warp-qwen4,warp-moe,warp-q4-tile -ErrorAction SilentlyContinue) { throw 'A worker is active' }
+if (Get-NetTCPConnection -State Listen -LocalPort 8787 -ErrorAction SilentlyContinue) { throw 'Check the running server' }
+nvidia-smi
+if (Get-ChildItem Env:WARP_Q4_*) { throw 'Inspect inherited experiment flags. Use a fresh session.' }
+$dir=Join-Path $env:USERPROFILE '.lmstudio\models\huihui-ai\Huihui-Qwen4-35B-A3B-abliterated-GGUF'
+$env:WARP_TEST_Q4_HEADER=Join-Path $dir 'Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf'
+$env:WARP_TEST_Q4_TABLE=Join-Path $dir 'Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf'
+$env:WARP_Q4_VERIFY='1'
+$env:WARP_Q4_HOT_MIB='auto'
+if (!(Test-Path -LiteralPath $env:WARP_TEST_Q4_HEADER) -or !(Test-Path -LiteralPath $env:WARP_TEST_Q4_TABLE)) { throw 'Missing shard' }
+$run = 'target/resume-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
+New-Item -ItemType Directory -Path $run -ErrorAction Stop
+$toolchain = '+stable-x86_64-pc-windows-gnu'
+$flags = @('--release','--offline','--features','qwen4','--target-dir','target/qwen4-build')
+function Assert-WarpSuccess { if ($LASTEXITCODE -ne 0) { throw "Failure $LASTEXITCODE. Inspect $run before continuing." } }
+```
+
+### 2. Rebuild the candidate only and test both backends
+
+```powershell
+python -B compile.py --qwen4 *> "$run/cuda.log"
+Assert-WarpSuccess
+cargo $toolchain build @flags *> "$run/build.log"
+Assert-WarpSuccess
+cargo $toolchain test @flags -- --test-threads=1 *> "$run/qwen-cpu.log"
+Assert-WarpSuccess
+cargo $toolchain test --offline *> "$run/cyber.log"
+Assert-WarpSuccess
+$checks = @('grouped_decode_parity','grouped_expert_parity','pascal_parity','fused_decode_parity','batched_projection_parity','sparse_pool_boundaries','sparse_selection_and_attention','pascal_hot_expert_parity','compare_sparse_scores','compare_sparse_selector','pascal_head_benchmark')
+cargo $toolchain test @flags -- --ignored --test-threads=1 --nocapture @checks *> "$run/gpu.log"
+Assert-WarpSuccess
+Get-Content "$run/gpu.log" -Tail 22
+```
+
+Expected 11 selected Pascal tests. Require zero mismatches. Do not use the install batch until the candidate passes. Keep old graphs for comparison.
+
+### 3. Test grouped launches in the same resident process
+
+```powershell
+python -B -u research/qwen4/copy_bench.py --grouped --tasks code --rounds 7 --tokens 64 --log "$run/grouped.log"
+Assert-WarpSuccess
+```
+
+This was the next timed experiment. It uses two fused graphs with the same rank-upload strategy, discards one warm-up pair and alternates six warm pairs. Compare pooled ordinary tok/s and the pinned 64 IDs. Keep `WARP_Q4_GROUPED` unset unless the new path passes and improves multiple workloads. If it regresses, isolate QKV + beta/alpha, convolution + L2 and shared gate + packing independently. Check whether CPU misses mask launch savings.
+
+### 4. Test the new server worker in isolation
+
+```powershell
+python -B -u research/qwen4/copy_worker_smoke.py --browser --recovery *> "$run/worker.log"
+Assert-WarpSuccess
+Get-Content "$run/worker.log" -Tail 16
+```
+
+This script uses the separate Cargo candidate, a temporary Work home, loopback ephemeral port, and `WARP_Q4_WORK_COPY=24`. Check actual accepted drafts, cancel mid-block, retry exact edit, reused prefix, length and stop sequences, continuation vs cold replay, reasoning cutoff, HTTP/browser streaming, rejection rewind and late edit. Confirm the worker exits. A failed smoke means keep the installed binary untouched.
+
+### 5. Additional validation before promotion
+
+```powershell
+python -B -u research/qwen4/copy_bench.py --dma --tasks code --rounds 7 --tokens 64 --log "$run/dma.log"
+Assert-WarpSuccess
+python -B -u research/qwen4/copy_bench.py --rows 24 --tasks edit novel code --rounds 3 --tokens 224 --log "$run/copy.log" --output "$run/copy.txt"
+Assert-WarpSuccess
+python -B -u research/qwen4/copy_bench.py --rows 32 --tasks sparse echo --rounds 1 --tokens 224 --audit --log "$run/audit.log"
+Assert-WarpSuccess
+python -B -m unittest test_chat test_workbench test_goal_contracts test_visual_review test_work_isolation
+Assert-WarpSuccess
+node --test test_pi.mjs
+Assert-WarpSuccess
+foreach ($suite in 'test_ui.py','test_work_stream.py','test_work_ui.py') {
+    python -B $suite
+    Assert-WarpSuccess
+}
+```
+
+For a long confirmation, budget roughly 23–27 minutes on the P4000. Verify each prompt rate, recall, replay and 96-step answer separately. Consider adding repeated decode branches from one checkpoint to reduce noise. Compare longer samples before drawing conclusions about 50K decode.
+
+```powershell
+& .\target\qwen4-build\release\warp-moe.exe --model $env:WARP_TEST_Q4_HEADER --qwen4 $env:WARP_TEST_Q4_TABLE --ctx 102400 --gpu-layers 2 --batch 128 --probe '30000,50000,100000' -n 97 *> "$run/long.log"
+Assert-WarpSuccess
+if ((Select-String 'recall=true' "$run/long.log").Count -ne 3 -or (Select-String 'different logits 0, finite=true' "$run/long.log").Count -ne 3) { throw 'Long parity failed' }
+```
+
+Only after review and all checks, preserve the old launcher executable in the new run directory and install the verified candidate. No automatic installation or Git operation is part of this queue.
+
+## After that
+
+* Profile `WARP_Q4_PROFILE=1` on a fixed layer split and compare with full rank uploads (`WARP_Q4_FULL_RANK_COPY=1`). Disable profiling for headline rates. The toggles `WARP_Q4_PLAIN_SCORE=1` and `WARP_Q4_SERIAL_SELECT=1` isolate the sparse kernels.
+* Measure `copy_bench.py --rows 2 --tasks echo edit --rounds 3 --tokens 224 --log "$run/pair-cost.log"` as a near-perfect-copy control before spending VRAM on MTP. It includes checkpoint costs. Profile two-row verification and rejection separately. Block 40 has 30 tensors, 593,886,208 bytes, 553,648,128 routed. See [PORT.md](PORT.md). Native MTP is unimplemented.
+* Keep ordinary, edit-specific speculative and prompt rates separate. Preserve every target expert, quant, greedy ID, state check and context position. No speculative output before target validation. Abort on any changed IDs or state. Worker stdout remains protocol-only.

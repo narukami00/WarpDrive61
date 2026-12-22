@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import math
 import re
 import struct
 from collections import Counter
@@ -96,6 +97,32 @@ def header(f):
     return meta, tensors
 
 
+def prediction_blocks(meta, tensors):
+    """Inventory only the trailing NextN blocks declared by this GGUF."""
+    n = meta.get("qwen4exp.nextn_predict_layers", 0)
+    end = meta.get("qwen4exp.block_count", 0)
+    if not 0 <= n <= end or n > 64:
+        raise ValueError("inconsistent prediction layer count")
+    result = {}
+    for i in range(end - n, end):
+        sizes = Counter()
+        for key, (shape, kind) in tensors.items():
+            if not key.startswith(f"blk.{i}."):
+                continue
+            sizes["tensors"] += 1
+            if kind not in TYPES:
+                sizes["unknown"] += 1
+                continue
+            name, block, width = TYPES[kind]
+            if shape[0] % block:
+                raise ValueError(f"invalid block width for {key}")
+            size = math.prod(shape) // block * width
+            sizes[name] += size
+            sizes["routed" if "_exps." in key else "other"] += size
+        result[i] = sizes
+    return result
+
+
 def inspect(folder, quant, verify, table=None, variant="standard"):
     pair = shards(quant)
     if variant != "standard":
@@ -120,6 +147,8 @@ def inspect(folder, quant, verify, table=None, variant="standard"):
             raise ValueError("unexpected split metadata")
         if index == 0 and meta.get("general.architecture") != "qwen4exp":
             raise ValueError("unexpected architecture")
+        if index == 0:
+            model = meta
         if tensors.keys() & part.keys():
             raise ValueError("duplicate tensor across shards")
         tensors.update(part)
@@ -136,7 +165,10 @@ def inspect(folder, quant, verify, table=None, variant="standard"):
         expected = (512, 2048, 256) if role == "down" else (2048, 512, 256)
         reuse = k in (12, 13, 14, 23) and shape == expected and role != "gate_up"
         print(n, role, shape, label, "CPU candidate for reuse" if reuse else "needs review")
-    print("Inventory only. Qwen4 execution is not implemented.")
+    for layer, sizes in prediction_blocks(model, tensors).items():
+        print(f"NextN blk.{layer} (excluded from ordinary decode): {dict(sizes)}")
+        if not sizes["unknown"]:
+            print(f"Serialized prediction weights: {sizes['routed'] + sizes['other']:,} bytes")
 
 
 if __name__ == "__main__":
