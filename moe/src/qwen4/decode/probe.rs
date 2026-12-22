@@ -47,6 +47,11 @@ impl Checkpoint {
     }
 }
 pub(super) fn run(r: &mut Runner, probes: &[usize], batch: usize, n: usize) {
+    let pairs = std::env::var("WARP_Q4_PROBE_MV").ok().map(|v| {
+        let pairs = v.parse::<usize>().expect("number of warm pairs");
+        assert!((1..=20).contains(&pairs) && n >= 2);
+        pairs
+    });
     let v = &r.weights.vocab;
     let mut corpus = v.single_turn("", Effort::Off);
     let closing = corpus.split_off(corpus.len() - 7);
@@ -135,6 +140,76 @@ pub(super) fn run(r: &mut Runner, probes: &[usize], batch: usize, n: usize) {
             first == single && diff == 0 && check.iter().chain(&logits).all(|x| x.is_finite()),
             "sparse suffix parity failed at {total}"
         );
+        if let Some(pairs) = pairs {
+            compare_mv(r, &cp, &suffix, batch, n, pairs);
+        }
         cp.restore(r);
     }
+}
+
+// Alternate the two decode graphs at a real context depth without
+// repeating the archive prefill. The suffix recreates the final streams
+// and logits, which are intentionally not part of the rewind checkpoint.
+fn compare_mv(
+    r: &mut Runner,
+    cp: &Checkpoint,
+    suffix: &[u32],
+    batch: usize,
+    n: usize,
+    pairs: usize,
+) {
+    let mut other = r.lab_graphs.pop().expect("tuned projection graph");
+    let mut active = 0;
+    let mut expected = None;
+    let mut seconds = [0.; 2];
+    let mut steps = [0; 2];
+    for pair in 0..=pairs {
+        let mut reference = Vec::new();
+        for k in 0..2 {
+            let side = (pair + k) % 2;
+            if side != active {
+                std::mem::swap(&mut r.plan, &mut other);
+                active = side;
+            }
+            cp.restore(r);
+            let (mut id, _) = r.extend(suffix, batch);
+            let mut ids = Vec::with_capacity(n);
+            ids.push(id);
+            let start = Instant::now();
+            while ids.len() < n && !matches!(id, 248044 | 248046) {
+                id = r.advance(id);
+                ids.push(id);
+            }
+            let elapsed = start.elapsed().as_secs_f64();
+            let total = cp.at + suffix.len();
+            let count = ids.len() - 1;
+            assert!(count > 0);
+            let state = (ids, r.history.0, r.at, r.mpos, r.tail_pos3);
+            assert_eq!(
+                expected.get_or_insert_with(|| state.clone()),
+                &state,
+                "branch mismatch"
+            );
+            r.verify_suffix(cp.at, &mut reference);
+            if pair > 0 {
+                steps[side] += count;
+                seconds[side] += elapsed;
+            }
+            eprintln!(
+                "mv depth={total} pair={pair} tuned={} steps={count} time={elapsed:.4}s",
+                side == 1
+            );
+        }
+    }
+    if active != 0 {
+        std::mem::swap(&mut r.plan, &mut other);
+    }
+    r.lab_graphs.push(other);
+    eprintln!(
+        "mv depth={} steps/side={} split {:.2} tuned {:.2} tok/s, verified",
+        cp.at + suffix.len(),
+        steps[0],
+        steps[0] as f64 / seconds[0],
+        steps[1] as f64 / seconds[1]
+    );
 }

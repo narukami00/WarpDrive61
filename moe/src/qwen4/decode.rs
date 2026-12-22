@@ -48,6 +48,7 @@ struct Runner {
     pool: Pool,
     plan: Graphs,
     lab_graphs: Vec<Graphs>,
+    worker_sweep: Option<bool>,
     alternate: Option<Graphs>,
     recurrent: u64,
     ple_state: u64,
@@ -60,6 +61,7 @@ struct Runner {
     trace: Option<RouteTrace>,
     ple_prefetch: bool,
     tight_tiles: bool,
+    ple_tiles: bool,
     copier: Option<copy::Copier>,
 }
 
@@ -300,7 +302,8 @@ fn build(
         "compare one optimization at a time"
     );
     let groups = std::env::var_os("WARP_Q4_GROUPED").is_some();
-    let mut capture = |fused: bool, selective: bool, groups: bool| {
+    let tuned = !sweep && std::env::var_os("WARP_Q4_TUNED_MV").is_some();
+    let mut capture = |fused: bool, selective: bool, groups: bool, tune_mv: bool| {
         let grouped = fused && groups;
         let merged_shared = fused && !split_shared;
         let ple_in_shared0 = fused && cpu > 0;
@@ -316,19 +319,26 @@ fn build(
             };
         }
         macro_rules! proj {
-            ($name:expr,$dst:expr,$n:expr,$m:expr) => {
+            ($name:expr,$dst:expr,$n:expr,$m:expr) => {{
+                let (kernel, blocks, threads) = if tune_mv && $n == 8192 && matches!($m, 256 | 260) {
+                    ("q4_hc_down8", ($m + 7) / 8, 256)
+                } else if tune_mv && $n >= 2048 && $m >= 2048 {
+                    ("q4_mv8_pair", ($m + 15) / 16, 128)
+                } else {
+                    ("mv8", ($m + 15) / 16, 128)
+                };
                 launch!(
-                    "mv8",
-                    ($m + 15) / 16,
+                    kernel,
+                    blocks,
                     1,
-                    128,
+                    threads,
                     wt($name, 8, &[$n, $m]),
                     packed,
                     $dst,
                     $n,
                     $m
                 )
-            };
+            }};
         }
         macro_rules! hc {
             ($base:expr,$last:expr) => {{
@@ -835,15 +845,20 @@ fn build(
             || (!compare && std::env::var_os("WARP_Q4_UNFUSED").is_none()),
         !compare_copy && range_copy,
         !compare_groups && groups,
+        tuned,
     );
     let lab_graphs = if sweep {
         assert!(plan.fused && !plan.grouped && plan.rank_copy.is_some());
-        vec![capture(true, false, false), capture(true, true, true)]
+        vec![
+            capture(true, false, false, false),
+            capture(true, true, true, false),
+            capture(true, true, false, true),
+        ]
     } else {
         Vec::new()
     };
     let alternate =
-        compare.then(|| capture(true, compare_copy || range_copy, compare_groups || groups));
+        compare.then(|| capture(true, compare_copy || range_copy, compare_groups || groups, tuned));
     let enable_profile = enable_profile || std::env::var_os("WARP_Q4_PROFILE").is_some();
     let profile = enable_profile.then(|| Profile::new(&g, cpu));
     let trace =
@@ -868,6 +883,7 @@ fn build(
         pool,
         plan,
         lab_graphs,
+        worker_sweep: None,
         alternate,
         recurrent,
         ple_state,
@@ -880,6 +896,7 @@ fn build(
         trace,
         ple_prefetch,
         tight_tiles: std::env::var_os("WARP_Q4_TIGHT_TILES").is_some(),
+        ple_tiles: std::env::var("WARP_Q4_PLE_TILES").as_deref() != Ok("0"),
         copier: None,
     }
 }
@@ -903,6 +920,23 @@ impl Runner {
     fn embedding(&self, id: u32, dst: &mut [f32]) {
         let offset = self.weights.tensors["token_embd.weight"].offset as usize + id as usize * 1152;
         decode_iq4_nl(&self.weights.body.bytes()[offset..offset + 1152], dst);
+    }
+    // Worker requests arrive one chunk per call. The inner prompt loop
+    // cannot tell that more chunks are coming, so service the cache here.
+    // Never project the vocabulary or touch the token history between chunks.
+    fn finish_worker_chunk(&mut self, last: bool) -> u32 {
+        if last {
+            let id = self.predict();
+            if let Some(hot) = self.hot.as_mut() {
+                hot.pump_uploads(&self.g, &self.weights.experts, true);
+            }
+            id
+        } else {
+            if let Some(hot) = self.hot.as_mut() {
+                hot.between_chunks(&self.g, &self.weights.experts);
+            }
+            0
+        }
     }
     fn step(&mut self, id: u32, ple: &[f32], predict: bool) -> Option<u32> {
         assert!(self.at < self.ctx && id < 248320);
@@ -1373,16 +1407,7 @@ impl crate::worker::Backend for Runner {
     fn ingest(&mut self, ids: &[u32], pos: usize, last: bool) -> u32 {
         assert_eq!(pos, self.at);
         self.ingest_prompt(ids, self.workspace.capacity);
-        // No vocabulary projection is needed for intermediate HTTP chunks.
-        if last {
-            let tok = self.predict();
-            if let Some(hot) = self.hot.as_mut() {
-                hot.pump_uploads(&self.g, &self.weights.experts, true);
-            }
-            tok
-        } else {
-            0
-        }
+        self.finish_worker_chunk(last)
     }
     fn ingest_mm(
         &mut self,
@@ -1395,15 +1420,7 @@ impl crate::worker::Backend for Runner {
     ) -> u32 {
         assert_eq!(pos, self.at);
         self.ingest_prompt_mm(ids, pos3, embds, mpos_after, self.workspace.capacity);
-        if last {
-            let tok = self.predict();
-            if let Some(hot) = self.hot.as_mut() {
-                hot.pump_uploads(&self.g, &self.weights.experts, true);
-            }
-            tok
-        } else {
-            0
-        }
+        self.finish_worker_chunk(last)
     }
     fn next_token(&mut self, id: u32, pos: usize) -> u32 {
         assert_eq!(pos, self.at);
@@ -1465,13 +1482,14 @@ pub fn run(
     warm: bool,
 ) {
     assert!((1..=8).contains(&threads), "choose 1 to 8 CPU threads");
+    let sweep = std::env::var("WARP_Q4_SWEEP").ok();
     assert!(
         (1..=131072).contains(&ctx) && (1..=ctx).contains(&n),
         "choose --ctx 1..131072 and output within context"
     );
     assert!(
         probes.is_empty()
-            || (prompts.is_empty()
+            || ((prompts.is_empty() || sweep.is_some())
                 && probes.windows(2).all(|p| p[0] < p[1])
                 && probes[0] >= 256
                 && probes.last().unwrap() <= &(ctx - n)),
@@ -1518,7 +1536,11 @@ pub fn run(
         .collect();
     let checking = std::env::var_os("WARP_Q4_VERIFY").is_some();
     let verify = checking && (batches.len() > 1 || compare);
-    let sweep = std::env::var("WARP_Q4_SWEEP").ok();
+    let probe_mv = std::env::var_os("WARP_Q4_PROBE_MV").is_some();
+    if probe_mv {
+        assert!(checking && !worker && !compare && !probes.is_empty(),
+                "WARP_Q4_PROBE_MV requires --probe and WARP_Q4_VERIFY");
+    }
     if sweep.is_some() {
         assert!(checking && !worker && !compare && !sequences.is_empty());
     }
@@ -1531,7 +1553,7 @@ pub fn run(
         *batches.iter().max().unwrap(),
         compare,
         profile,
-        sweep.is_some(),
+        sweep.is_some() || probe_mv,
     );
     if batches.len() > 1 {
         assert!(
@@ -1541,7 +1563,11 @@ pub fn run(
     }
     eprintln!("Loaded in {:.2}s", start.elapsed().as_secs_f64());
     if let Some(spec) = sweep {
-        return sweep::run(&mut runner, &sequences, &spec);
+        sweep::run(&mut runner, &sequences, &spec);
+        if probes.is_empty() {
+            return;
+        }
+        eprintln!("end sweep");
     }
     if worker {
         return crate::worker::serve(runner);
@@ -1666,7 +1692,10 @@ fn generate(
         hot.reset_stats();
     }
     let begin = Instant::now();
-    let (mut id, bytes) = runner.extend(ids, batch);
+    let (mut id, bytes) = match runner.worker_sweep {
+        Some(pump) => sweep::worker_prompt(runner, ids, batch, pump),
+        None => runner.extend(ids, batch),
+    };
     let pp = begin.elapsed().as_secs_f64();
     if let Some(reference) = check {
         runner.verify_prompt(reference);

@@ -43,7 +43,8 @@ pub(super) struct HotCache {
     step_misses: Vec<usize>,
     max_uploads: usize,
     evict_uploads: usize,
-    burst_uploads: usize,
+    pub(super) burst_uploads: usize,
+    pub(super) publish_early: bool,
     min_admit: u32,
     pending: Vec<(usize, usize, u64)>,
     upload_done: Arc<AtomicBool>,
@@ -148,6 +149,7 @@ impl HotCache {
             max_uploads,
             evict_uploads,
             burst_uploads,
+            publish_early: std::env::var("WARP_Q4_EARLY_HOT").as_deref() != Ok("0"),
             min_admit,
             pending: Vec::new(),
             upload_done,
@@ -258,6 +260,22 @@ impl HotCache {
     /// Publishes completed async uploads, evicts cold slots cleanly, and kicks off the next
     /// bounded background DMA batch.
     pub(super) fn pump_uploads(&mut self, g: &Gpu, experts: &[[Tensor; 3]], burst: bool) {
+        self.schedule(g, experts, burst, self.burst_uploads);
+    }
+
+    // The following prompt chunk can hide a larger initial transfer.
+    // Keep the final batch, decoding, and already-full cache budgets intact.
+    pub(super) fn between_chunks(&mut self, g: &Gpu, experts: &[[Tensor; 3]]) {
+        g.sync();
+        let burst = if self.publish_early && std::env::var_os("WARP_Q4_HOT_BURST").is_none() {
+            512
+        } else {
+            self.burst_uploads
+        };
+        self.schedule(g, experts, true, burst);
+    }
+
+    fn schedule(&mut self, g: &Gpu, experts: &[[Tensor; 3]], burst: bool, fill: usize) {
         let mut table_dirty = false;
         if !self.pending.is_empty() && self.upload_done.load(Ordering::Acquire) {
             for (key, slot, ptr) in self.pending.drain(..) {
@@ -275,7 +293,7 @@ impl HotCache {
                 .sort_unstable_by_key(|&k| std::cmp::Reverse((self.freq[k], self.last_seen[k])));
             let budget = if burst {
                 if self.next_free < self.cap {
-                    self.burst_uploads
+                    fill.min(self.cap - self.next_free)
                 } else {
                     self.evict_uploads * 2
                 }
@@ -362,6 +380,18 @@ impl HotCache {
             for f in &mut self.freq {
                 *f >>= 1;
             }
+        }
+    }
+
+    /// Called at an existing route readback barrier. The background stream
+    /// writes only unowned slots and publishes its completion with Release.
+    /// Never wait here for an unfinished batch.
+    pub(super) fn publish_ready(&mut self, g: &Gpu) {
+        if self.publish_early
+            && !self.pending.is_empty()
+            && self.upload_done.load(Ordering::Acquire)
+        {
+            self.drain(g);
         }
     }
 

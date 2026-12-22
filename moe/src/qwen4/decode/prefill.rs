@@ -97,8 +97,7 @@ impl Runner {
             }
             if idx + 1 < total_chunks {
                 if let Some(hot) = self.hot.as_mut() {
-                    self.g.sync();
-                    hot.pump_uploads(&self.g, &self.weights.experts, true);
+                    hot.between_chunks(&self.g, &self.weights.experts);
                 }
             }
         }
@@ -130,8 +129,7 @@ impl Runner {
             );
             if idx + 1 < total_chunks {
                 if let Some(hot) = self.hot.as_mut() {
-                    self.g.sync();
-                    hot.pump_uploads(&self.g, &self.weights.experts, true);
+                    hot.between_chunks(&self.g, &self.weights.experts);
                 }
             }
         }
@@ -304,16 +302,13 @@ impl Runner {
             if i == 1 {
                 // Reuse scratch that is dead until the attention mixer.
                 let (key, value, kn, qn, gated) = (fused, out, gate, xn, qkv);
-                launch!("q4_bf16", 2048, b, 128, w("ple_key.weight"), ple_input, key);
-                launch!(
-                    "q4_bf16",
-                    512,
-                    b,
-                    128,
-                    w("ple_value.weight"),
-                    ple_input,
-                    value
-                );
+                for (rows, name, dst) in [(2048, "ple_key.weight", key), (512, "ple_value.weight", value)] {
+                    if self.ple_tiles && b >= 16 {
+                        launch!("q4_bf16_rows", rows, b.div_ceil(8), 128, w(name), ple_input, dst, b as u64);
+                    } else {
+                        launch!("q4_bf16", rows, b, 128, w(name), ple_input, dst);
+                    }
+                }
                 launch!(
                     "q4_stream_norm",
                     4,
@@ -461,6 +456,9 @@ impl Runner {
                     g.record(&p.pp_b);
                 }
                 g.read(norm, &mut host);
+                if let Some(hot) = self.hot.as_mut() {
+                    hot.publish_ready(g);
+                }
                 if let Some(p) = self.profile.as_mut() {
                     p.pp_pre_cpu_ns += t_pre.take().unwrap().elapsed().as_nanos() as u64;
                     p.pp_pre_gpu_ms += g.elapsed_ms(&p.pp_a, &p.pp_b) as f64;
@@ -766,6 +764,13 @@ impl Runner {
     // Only for explicit A/B sweeps. Compare live state, not unused cache
     // capacity. Treat packed FP16 cache data as bits, including NaN patterns.
     pub(super) fn verify_prompt(&self, reference: &mut Vec<u32>) {
+        self.verify_suffix(0, reference)
+    }
+
+    // A probe branches after a common immutable prefix. Compare only the
+    // appended KV data and completed pools to bound host memory at 100K.
+    pub(super) fn verify_suffix(&self, from: usize, reference: &mut Vec<u32>) {
+        assert!(from < self.at);
         let store = reference.is_empty();
         let mut cursor = 0;
         let mut mismatches = 0;
@@ -790,15 +795,15 @@ impl Runner {
         check("recurrent", self.recurrent, STATE);
         check("ple", self.ple_state, 9 * 8192);
         for i in 0..10 {
-            check("kv", self.kv + (i * self.ctx * 2048) as u64, self.at * 512);
+            check("kv", self.kv + ((i * self.ctx + from) * 2048) as u64, (self.at - from) * 512);
         }
         if let Some(s) = &self.sparse {
             check("raw tail", s.tail, 10 * 384);
             for i in 0..10 {
                 check(
                     "pooled keys",
-                    s.pooled + (i * s.groups * 128 * 4) as u64,
-                    self.at / 4 * 128,
+                    s.pooled + ((i * s.groups + from / 4) * 128 * 4) as u64,
+                    (self.at / 4 - from / 4) * 128,
                 );
             }
         }
@@ -807,6 +812,73 @@ impl Runner {
         assert_eq!(cursor, reference.len(), "live state length changed");
         assert_eq!(mismatches, 0, "inference state changed");
         eprintln!("Checked {cursor} prompt state words");
+    }
+}
+
+#[test]
+#[ignore = "requires Pascal GPU"]
+fn tuned_projection_parity() {
+    let mut g = Gpu::from_cubin(include_bytes!("../../../target/qwen4.cubin"));
+    let mut state = 719u32;
+    let mut next = || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (state >> 24) as u8
+    };
+    let input = g.alloc(2048 * 128 * 4);
+    let packed = g.alloc(8192 * 5 / 4);
+    let y = g.alloc(8192 * 128 * 4);
+    let weight = g.alloc(40 << 20);
+    let x = (0..2048 * 128).map(|_| next() as f32 * 0.012 - 1.5).collect::<Vec<_>>();
+    g.floats(input, &x);
+    let ev = (g.event(), g.event());
+    let bench = |g: &mut Gpu, count: usize, reference: &mut Vec<u32>, name: &str,
+                     blocks: u32, rows: u32, threads: u32, args: &mut [u64]| {
+        g.clear(y, count);
+        g.launch(name, blocks, rows, threads, args);
+        let mut values = vec![0.; count];
+        g.read(y, &mut values);
+        assert!(values.iter().all(|v| v.is_finite()));
+        let bits = values.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        if reference.is_empty() {
+            *reference = bits;
+        } else {
+            assert!(bits == *reference, "projection mismatch in {name}");
+        }
+        let iters = if count > 65536 { 3 } else { 50 };
+        g.record(&ev.0);
+        for _ in 0..iters {
+            g.launch(name, blocks, rows, threads, args);
+        }
+        g.record(&ev.1);
+        g.sync();
+        eprintln!("{name} {count} outputs {:.2} us", g.elapsed_ms(&ev.0, &ev.1) * 1e3 / iters as f32);
+    };
+    for (n, m) in [(8192usize, 260usize), (8192, 256), (2048, 12288), (4096, 2048), (2048, 8192)] {
+        let mut w = (0..n*m).map(|_| next()).collect::<Vec<_>>();
+        for _ in 0..n*m/32 {
+            w.extend([next(), 0x20 + (next() & 7)]);
+        }
+        g.upload(weight, &w);
+        g.launch("qact", (n/256) as u32, 1, 256, &mut [input, packed, n as u64]);
+        let mut reference = Vec::new();
+        for tuned in [false, true] {
+            let (name, blocks, threads) = if !tuned {
+                ("mv8", m.div_ceil(16), 128)
+            } else if n == 8192 {
+                ("q4_hc_down8", m.div_ceil(8), 256)
+            } else {
+                ("q4_mv8_pair", m.div_ceil(16), 128)
+            };
+            bench(&mut g, m, &mut reference, name, blocks as u32, 1, threads,
+                  &mut [weight, packed, y, n as u64, m as u64]);
+        }
+    }
+    let w = (0..8192*2048).flat_map(|_| [next(), 0x3c + (next() & 3)]).collect::<Vec<_>>();
+    g.upload(weight, &w);
+    for n in [1, 8, 17, 128] {
+        let mut reference = Vec::new();
+        bench(&mut g, n*8192, &mut reference, "q4_bf16", 2048, n as u32, 128, &mut [weight, input, y]);
+        bench(&mut g, n*8192, &mut reference, "q4_bf16_rows", 2048, n.div_ceil(8) as u32, 128, &mut [weight, input, y, n as u64]);
     }
 }
 

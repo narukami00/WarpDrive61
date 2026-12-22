@@ -2,6 +2,32 @@
 
 Run from the repository's `moe` directory on the `moe` branch. Keep generated logs and local models out of Git. The UI server and test worker share the GPU. Run only one inference worker at a time.
 
+## 22 December, cache and projection experiments
+
+**Web worker finding.** Each HTTP step supplied at most one batch to the runner. The CLI's internal multi-chunk upload hook never ran for intermediate HTTP chunks. On an empty cache this left experts on the CPU for almost the entire prompt. The text and multimodal workers now service uploads between chunks. Once an asynchronous upload is complete, the compute stream can use it at the next existing routing readback. A pending transfer never blocks that readback.
+
+The new schedule admits at most 512 experts into **empty slots** between chunks. It keeps the old budgets after the final batch and when the cache is full. An explicit `WARP_Q4_HOT_BURST` still overrides the initial batch size. Set `WARP_Q4_EARLY_HOT=0` to defer publication and use the old burst size. The worker will still pump between chunks. Neither schedule changes expert ranking, weights or quantization.
+
+First screen on the P4000 with 80,000 positions allocated, two GPU expert layers, 38 CPU layers, 1,090 slots and batch 128. Each side started with empty slots. Timings include prompt lookup and inference with the worker's balanced chunks and eight-token retry suffix. HTTP and snapshot overhead are excluded. Each row pools two measured pairs after one discarded pair. The compiler overlapped the start of the first measured source candidate, so use these as directional measurements.
+
+| Actual input | Prompt tok/s, old → rapid | Ordinary tok/s, old → rapid | Estimated CPU expert MiB/token |
+| --- | ---: | ---: | ---: |
+| 265-token edit | 75.08 → 85.46 | 23.35 → 25.02 | 186.93 → 146.49 |
+| 1,689-token Python source | 77.41 → 92.88 | 23.25 → 23.24 | 174.06 → 124.36 |
+
+The CPU estimate counts scheduled weight bytes, including repeated expert tasks. It does not measure DRAM bus traffic. A 512-slot budget alone slowed the short CLI edit from 79.00 to 72.98 prompt tok/s. Publishing completed copies earlier was important. With the same 512 budget in both worker paths, early publication increased short-edit prefill from 77.20 to 87.97 tok/s with generation unchanged. See `paired-worker.log` and `fill.log` in the local run directory below.
+
+**Kernel screen.** The 8192 × 260 Q8 projection parallelizes the integer work across a warp per row, then accumulates the scaled terms in the original eight-lane order. A second kernel shortens the unroll on larger matrices. The PLE key/value projections now reuse each BF16 weight across eight input tokens on batches of at least 16. `WARP_Q4_PLE_TILES=0` restores single-row PLE. In `tuned_projection_parity`, the 260-output projection took 23.56 → 15.15 µs, the 4096 × 2048 projection 65.44 → 59.41 µs, and the 128-token PLE key projection 29.45 → 17.07 ms. Outputs were bit-identical. These are isolated kernel measurements.
+
+**Full-model screen.** At a real 8,192 positions, the initial 96-step reply ran at 22.54 tok/s after 103.71 tok/s prefill and recalled the phrase. A 50-token serial replay matched all 248,320 logits. With warm experts, the two alternating 96-step repeats per side improved from 26.09 to 27.13 tok/s with the tuned graph. The short CODE and BFS screens each improved in three of four pairs, but overlapped UI tests. The isolated PLE change lost both short edit pairs (106.83 → 103.88 prompt tok/s), so repeat on a quiet system before promoting that path.
+
+**Reproduction.** Use the build and preflight below. The `rapid` job compares the previous worker with the new inter-chunk schedule. `worker` tests the hook alone. `early` isolates the publication barrier. `mv` compares the new projection graph with the original one. `ple` compares batched BF16 with scalar PLE. `--probe` optionally follows the short jobs with one growing archive, starting from an empty expert cache. A repeated branch restores the checkpoint, replays the suffix, then times ordinary generation. Verification covers greedy IDs, position and history, all newly appended keys, recurrent state, sparse pools and final logits. Each depth discards one warm-up pair and alternates order. Deep comparisons reuse the common prefix and bound host verification memory by the branch size.
+
+```powershell
+python -B research/qwen4/sweep.py --ctx 80000 --gpu 2 --log "$run/worker-pairs.log" edit:worker:3:48:128 edit:rapid:3:48:128 source:rapid:3:40:128 edit:early:3:32:128
+python -B research/qwen4/sweep.py --ctx 80000 --gpu 2 --probe 8192,30000 --probe-pairs 2 --log "$run/depth.log" edit:rapid:3:48:128 code:mv:5:64:128 novel:mv:5:80:128 edit:ple:3:3:128
+```
+
 ## 22 December follow-up, fast iteration on the P4000
 
 Use the separate Cargo candidate from step 2. The launcher executable and user server are unchanged. Local evidence lives in `target/perf-20261222-2010`. The older queue below is retained for reproduction. Recheck GPU ownership before starting another load. The web server can be listening with an offline worker.
@@ -95,13 +121,13 @@ cargo $toolchain test @flags -- --test-threads=1 *> "$run/qwen-cpu.log"
 Assert-WarpSuccess
 cargo $toolchain test --offline *> "$run/cyber.log"
 Assert-WarpSuccess
-$checks = @('grouped_decode_parity','grouped_expert_parity','pascal_parity','fused_decode_parity','batched_projection_parity','sparse_pool_boundaries','sparse_selection_and_attention','pascal_hot_expert_parity','compare_sparse_scores','compare_sparse_selector','pascal_head_benchmark')
+$checks = @('grouped_decode_parity','grouped_expert_parity','pascal_parity','fused_decode_parity','batched_projection_parity','tuned_projection_parity','sparse_pool_boundaries','sparse_selection_and_attention','pascal_hot_expert_parity','compare_sparse_scores','compare_sparse_selector','pascal_head_benchmark')
 cargo $toolchain test @flags -- --ignored --test-threads=1 --nocapture @checks *> "$run/gpu.log"
 Assert-WarpSuccess
 Get-Content "$run/gpu.log" -Tail 22
 ```
 
-Expected 11 selected Pascal tests. Require zero mismatches. Do not use the install batch until the candidate passes. Keep old graphs for comparison.
+Expected 12 selected Pascal tests. Require zero mismatches. Do not use the install batch until the candidate passes. Keep old graphs for comparison.
 
 ### 3. Test grouped launches in the same resident process
 

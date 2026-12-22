@@ -25,6 +25,59 @@ D void q4_store_q8(signed char* packed,int n,int i,float v){
     if(!W)((float*)(packed+n))[i/32]=d;
 }
 
+// For the narrow 8192 -> 260/256 hyper-connection, mv8 has barely
+// one CTA per SM. Compute the integer products with a warp per row,
+// then combine them in the original eight-lane floating-point order.
+// One 256-thread block processes eight rows. The last four rows in
+// the 260-row projection still take part in the barrier.
+K q4_hc_down8(const int4* __restrict__ w,const int4* __restrict__ x,
+              float* y,int n,int m){
+    __shared__ float partial[8][256];
+    int row=B*8+T/32;
+    const float* scale=(const float*)(x+512);
+    const u16* d=(const u16*)(w+512*m);
+    if(row<m){
+        #pragma unroll
+        for(int i=W;i<256;i+=32){
+            int p=row*256+i;
+            int4 a=w[p*2],b=w[p*2+1],c=x[i*2],e=x[i*2+1];
+            int s=dp(a.x,c.x,0);s=dp(a.y,c.y,s);s=dp(a.z,c.z,s);s=dp(a.w,c.w,s);
+            s=dp(b.x,e.x,s);s=dp(b.y,e.y,s);s=dp(b.z,e.z,s);s=dp(b.w,e.w,s);
+            partial[T/32][i]=s*fp(d[p]);
+        }
+    }
+    __syncthreads();
+    int r=B*8+T/8,l=T%8;
+    if(T<64 && r<m){
+        float v=0;
+        #pragma unroll
+        for(int i=l;i<256;i+=8)v+=partial[T/8][i]*scale[i];
+        #pragma unroll
+        for(int i=4;i;i/=2)v+=__shfl_xor_sync(FULL,v,i,8);
+        if(!l)y[r]=v;
+    }
+}
+
+// Shorter unroll for bandwidth-bound, large Q8 projections on sm_61.
+K q4_mv8_pair(const int4* __restrict__ w,const int4* __restrict__ x,float* y,int n,int m){
+    int row=(B*128+T)/8,l=T%8;
+    if(row>=m)return;
+    const float* scale=(const float*)(x+n/16);
+    const u16* d=(const u16*)(w+n*m/16);
+    float v=0;
+    #pragma unroll 2
+    for(int i=l;i<n/32;i+=8){
+        int p=row*(n/32)+i;
+        int4 a=w[p*2],b=w[p*2+1],c=x[i*2],e=x[i*2+1];
+        int s=dp(a.x,c.x,0);s=dp(a.y,c.y,s);s=dp(a.z,c.z,s);s=dp(a.w,c.w,s);
+        s=dp(b.x,e.x,s);s=dp(b.y,e.y,s);s=dp(b.z,e.z,s);s=dp(b.w,e.w,s);
+        v+=s*fp(d[p])*scale[i];
+    }
+    #pragma unroll
+    for(int i=4;i;i/=2)v+=__shfl_xor_sync(FULL,v,i,8);
+    if(!l)y[row]=v;
+}
+
 // A shared activation feeds two or three independent Q8_0 projections.
 // Each CTA belongs to exactly one matrix. Rows, eight-lane reductions and
 // half scales retain the mv8 layout. No weight concatenation or repacking.
@@ -288,6 +341,25 @@ K q4_bf16(const u16* weights,const float* x,float* y){
         v+=__uint_as_float(((unsigned)weights[row*2048+i])<<16)*x[i];
     v=sum(v);
     if(!W)y[row]=v;
+}
+// PLE key and value weights are shared by all input tokens. Amortize
+// their 40 MiB read across a tile without reordering any warp dot.
+K q4_bf16_rows(const u16* __restrict__ weights,const float* __restrict__ x,
+              float* y,int count){
+    constexpr int A=8;
+    int row=B*4+T/32,first=Y*A;
+    float a[A]={};
+    #pragma unroll 2
+    for(int i=W;i<2048;i+=32){
+        float v=__uint_as_float(((unsigned)weights[row*2048+i])<<16);
+        #pragma unroll
+        for(int j=0;j<A;j++)a[j]+=v*x[min(first+j,count-1)*2048+i];
+    }
+    #pragma unroll
+    for(int j=0;j<A;j++){
+        float v=sum(a[j]);
+        if(!W && first+j<count)y[(first+j)*gridDim.x*4+row]=v;
+    }
 }
 K q4_head(const u8* weights,const float* x,float* y){
     int row=B*4+T/32;
