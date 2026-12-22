@@ -555,13 +555,20 @@ fn batch_mv<const N: usize, const L: usize, const M: usize>(
         _ => unreachable!(),
     }
 }
+// The input row and output rank need not coincide. Hot-cache hits
+// leave holes in the routes but never in the CPU-to-GPU transfer.
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    row: u32,
+    dst: u32,
+}
 struct GroupJob {
     weights: [Tensor; 3],
     input: Vec<Block>,
     optimized: bool,
     // Each task is (expert_id, offset_in_slot_pool, len)
     tasks: Vec<(u16, u32, u8)>,
-    slot_pool: Vec<u32>,
+    slot_pool: Vec<Slot>,
     cursor: AtomicUsize,
     // Flat output buffer: slot * 2048 .. (slot + 1) * 2048. Every slot is unique.
     out_ptr: *mut f32,
@@ -571,8 +578,8 @@ struct GroupJob {
 unsafe impl Send for GroupJob {}
 unsafe impl Sync for GroupJob {}
 
-fn apply<const L: usize>(job: &GroupJob, map: &Map, id: usize, slots: &[u32]) {
-    let x = std::array::from_fn(|i| &job.input[slots[i] as usize / 8 * 8..][..8]);
+fn apply<const L: usize>(job: &GroupJob, map: &Map, id: usize, slots: &[Slot]) {
+    let x = std::array::from_fn(|i| &job.input[slots[i].row as usize * 8..][..8]);
     let mut gate = [[0.; 512]; L];
     let mut up = [[0.; 512]; L];
     if L == 1 && job.optimized {
@@ -609,7 +616,7 @@ fn apply<const L: usize>(job: &GroupJob, map: &Map, id: usize, slots: &[u32]) {
         );
     }
     for (&slot, v) in slots.iter().zip(&down) {
-        let off = slot as usize * 2048;
+        let off = slot.dst as usize * 2048;
         debug_assert!(off + 2048 <= job.out_len);
         unsafe {
             std::ptr::copy_nonoverlapping(v.as_ptr(), job.out_ptr.add(off), 2048);
@@ -907,7 +914,7 @@ struct BatchScratch {
     counts: [u32; 256],
     offsets: [u32; 257],
     cursor: [u32; 256],
-    slot_pool: Vec<u32>,
+    slot_pool: Vec<Slot>,
     tasks: Vec<(u16, u32, u8)>,
     out: Vec<f32>,
     #[cfg(feature = "qwen4")]
@@ -933,6 +940,8 @@ pub struct Pool {
     pub prefetch: i32,
     #[cfg(feature = "qwen4")]
     wide: bool,
+    #[cfg(feature = "qwen4")]
+    pub(crate) direct_misses: bool,
     shared: Arc<Shared>,
     epoch: Cell<u64>,
     scratch: UnsafeCell<BatchScratch>,
@@ -951,6 +960,11 @@ impl Drop for Pool {
     }
 }
 impl Pool {
+    #[cfg(feature = "qwen4")]
+    pub(crate) fn set_bench_width(&mut self, wide: bool) {
+        self.wide = wide;
+    }
+
     pub fn new(map: Arc<Map>, n: usize) -> Self {
         assert!((1..=8).contains(&n));
         let spin_us = std::env::var("WARP_Q4_SPIN_US")
@@ -1052,6 +1066,8 @@ impl Pool {
             handles,
             prefetch: _MM_HINT_T0,
             #[cfg(feature = "qwen4")]
+            direct_misses: std::env::var_os("WARP_Q4_DIRECT_MISSES").is_some(),
+            #[cfg(feature = "qwen4")]
             wide: std::env::var("WARP_Q4_WIDE").as_deref() == Ok("1"),
         }
     }
@@ -1138,7 +1154,7 @@ impl Pool {
             acc += sc.counts[e];
         }
         sc.offsets[256] = acc;
-        sc.slot_pool.resize(miss_slots, 0);
+        sc.slot_pool.resize(miss_slots, Slot::default());
         for (row, v) in rows.iter().enumerate() {
             for i in 0..8 {
                 let slot = row * 8 + i;
@@ -1146,14 +1162,10 @@ impl Pool {
                 if m >= 0 {
                     let e = v[i] as usize;
                     let pos = sc.cursor[e] as usize;
-                    // Encode (row << 3) | (miss_idx) -> wait: apply needs BOTH token row AND output slot!
-                    // Use sc.slot_pool to store original slot = row*8+i and write to sc.out[slot*2048], OR
-                    // pass a tiny remap. Even simpler: pack (row, miss_idx) is impossible in apply unchanged,
-                    // so encode dense miss_idx only if apply knows token row. Wait: apply uses `slot / 8` for
-                    // input `x` and `slot * 2048` for `out`! Let's check: store `slot = row*8+i` in `slot_pool`,
-                    // and after workers finish, compact ONLY the `miss_slots` rows into `sc.out[0..miss_slots*2048]`
-                    // (wait: `miss_slots` <= `total_slots`, and `m <= slot` ALWAYS so in-place compaction is 100% safe!).
-                    sc.slot_pool[pos] = slot as u32;
+                    sc.slot_pool[pos] = Slot {
+                        row: row as u32,
+                        dst: if self.direct_misses { m as u32 } else { slot as u32 },
+                    };
                     sc.cursor[e] = (pos + 1) as u32;
                 }
             }
@@ -1180,7 +1192,7 @@ impl Pool {
         let bytes = sc.tasks.len() * weights.iter().map(|t| t.len / 256).sum::<usize>();
         sc.tasks.sort_by_key(|&(_, _, len)| std::cmp::Reverse(len));
         quant_into(x, &mut sc.input);
-        let need_out = total_slots * 2048;
+        let need_out = if self.direct_misses { miss_slots } else { total_slots } * 2048;
         if sc.out.len() < need_out {
             sc.out.resize(need_out, 0.);
         }
@@ -1229,13 +1241,15 @@ impl Pool {
             s.recv_wait_ns = tr.elapsed().as_nanos() as u64;
         }
         let t_merge = sample.as_ref().map(|_| Instant::now());
-        // Compact miss slots in-place (m <= slot monotonically, so copy_within is overlap-safe).
-        for slot in 0..total_slots {
-            let m = sc.slot_map[slot];
-            if m >= 0 {
-                let dst = m as usize;
-                if dst != slot {
-                    sc.out.copy_within(slot * 2048..(slot + 1) * 2048, dst * 2048);
+        if !self.direct_misses {
+            // Compact miss slots in-place (m <= slot monotonically, so copy_within is overlap-safe).
+            for slot in 0..total_slots {
+                let m = sc.slot_map[slot];
+                if m >= 0 {
+                    let dst = m as usize;
+                    if dst != slot {
+                        sc.out.copy_within(slot * 2048..(slot + 1) * 2048, dst * 2048);
+                    }
                 }
             }
         }
@@ -1305,12 +1319,12 @@ impl Pool {
             acc += sc.counts[e];
         }
         sc.offsets[256] = acc;
-        sc.slot_pool.resize(total_slots, 0);
+        sc.slot_pool.resize(total_slots, Slot::default());
         for (row, v) in rows.iter().enumerate() {
             for i in 0..8 {
                 let e = v[i] as usize;
                 let pos = sc.cursor[e] as usize;
-                sc.slot_pool[pos] = (row * 8 + i) as u32;
+                sc.slot_pool[pos] = Slot { row: row as u32, dst: (row * 8 + i) as u32 };
                 sc.cursor[e] = (pos + 1) as u32;
             }
         }

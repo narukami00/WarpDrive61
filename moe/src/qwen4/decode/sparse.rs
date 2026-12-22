@@ -11,6 +11,8 @@ pub(super) struct Sparse {
     selected: u64,
     pub(super) groups: usize,
     weights: [[u64; 4]; 10],
+    serial: bool,
+    tiled: bool,
 }
 impl Sparse {
     pub(super) fn bytes(ctx: usize, b: usize) -> usize {
@@ -50,6 +52,8 @@ impl Sparse {
             query: g.alloc(b * 512 * 4),
             selected: g.alloc(b * 512 * 4),
             scores: g.alloc(b * groups * 4),
+            serial: std::env::var_os("WARP_Q4_SERIAL_SELECT").is_some(),
+            tiled: std::env::var_os("WARP_Q4_PLAIN_SCORE").is_none(),
         }
     }
 }
@@ -63,6 +67,7 @@ pub(super) fn attend(
     b: u32,
     end: usize,
     pos: u64,
+    mrope: Option<(u64, u64)>,
     norm: u64,
     temp: u64,
     cache: u64,
@@ -76,21 +81,55 @@ pub(super) fn attend(
         let pooled = s.pooled + (layer * s.groups * 128 * 4) as u64;
         let tail = s.tail + (layer * 384 * 4) as u64;
         g.launch("q4_bf16", 32, b, 128, &mut [kw, norm, s.raw]);
-        g.launch("qsa_pool", 1, b, 128, &mut [pos, s.raw, tail, kn, pooled]);
+        if let Some((pos3, tail_pos3)) = mrope {
+            g.launch(
+                "qsa_pool_mrope",
+                1,
+                b,
+                128,
+                &mut [pos, pos3, tail_pos3, s.raw, tail, kn, pooled],
+            );
+        } else {
+            g.launch(
+                "qsa_pool_decode",
+                1,
+                b,
+                128,
+                &mut [pos, s.raw, tail, kn, pooled],
+            );
+        }
         g.launch("qsa_tail", 1, 1, 128, &mut [pos, s.raw, tail, b as u64]);
         if end >= 2052 {
             let stride = end.div_ceil(4) as u32;
             g.launch("q4_bf16", 128, b, 128, &mut [qw, norm, s.query]);
-            g.launch("qsa_query", 4, b, 128, &mut [pos, s.query, qn]);
+            if let Some((pos3, _)) = mrope {
+                g.launch("qsa_query_mrope", 4, b, 128, &mut [pos3, s.query, qn]);
+            } else {
+                g.launch("qsa_query", 4, b, 128, &mut [pos + 4, s.query, qn]);
+            }
+            if b >= 4 && s.tiled {
+                g.launch(
+                    "qsa_score_tile",
+                    stride.div_ceil(32),
+                    b.div_ceil(4),
+                    256,
+                    &mut [pos, s.query, pooled, s.scores, stride as u64, b as u64],
+                );
+            } else {
+                g.launch(
+                    "qsa_score",
+                    stride.div_ceil(8),
+                    b,
+                    256,
+                    &mut [pos, s.query, pooled, s.scores, stride as u64],
+                );
+            }
             g.launch(
-                "qsa_score",
-                stride.div_ceil(8),
-                b,
-                256,
-                &mut [pos, s.query, pooled, s.scores, stride as u64],
-            );
-            g.launch(
-                "qsa_choose",
+                if !s.serial {
+                    "qsa_choose_parallel"
+                } else {
+                    "qsa_choose"
+                },
                 b,
                 1,
                 512,
@@ -218,6 +257,143 @@ mod tests {
 
     #[test]
     #[ignore = "requires Pascal GPU"]
+    fn compare_sparse_scores() {
+        let mut g = gpu();
+        let pos = g.alloc(4);
+        let start = g.event();
+        let stop = g.event();
+        let data = |n: usize, scale| {
+            (0..n)
+                .map(|i| (((i * 3127 + i / 33 * 13) % 789) as f32 - 391.) * scale)
+                .collect::<Vec<f32>>()
+        };
+        let query = upload(&g, &data(128 * 512, 0.01317));
+        let keys = upload(&g, &data(32768 * 128, 0.0092));
+        for (end, batch) in [
+            (2055usize, 8usize),
+            (12003, 3),
+            (30000, 128),
+            (50000, 128),
+            (100000, 128),
+            (131071, 127),
+        ] {
+            let groups = end.div_ceil(4);
+            let mut host = [vec![-1.; batch * groups], vec![-1.; batch * groups]];
+            let out = [upload(&g, &host[0]), upload(&g, &host[1])];
+            g.floats(pos, &[(end - batch) as f32]);
+            let mut times = [Vec::new(), Vec::new()];
+            for rep in 0..8 {
+                for i in [rep % 2, 1 - rep % 2] {
+                    g.record(&start);
+                    if i == 0 {
+                        g.launch(
+                            "qsa_score",
+                            groups.div_ceil(8) as u32,
+                            batch as u32,
+                            256,
+                            &mut [pos, query, keys, out[i], groups as u64],
+                        );
+                    } else {
+                        g.launch(
+                            "qsa_score_tile",
+                            groups.div_ceil(32) as u32,
+                            batch.div_ceil(4) as u32,
+                            256,
+                            &mut [pos, query, keys, out[i], groups as u64, batch as u64],
+                        );
+                    }
+                    g.record(&stop);
+                    g.sync();
+                    if rep > 0 {
+                        times[i].push(g.elapsed_ms(&start, &stop));
+                    }
+                }
+            }
+            for i in 0..2 {
+                times[i].sort_by(f32::total_cmp);
+                g.read(out[i], &mut host[i]);
+            }
+            println!(
+                "scores {end} x{batch}: plain {:.4} ms tile {:.4} ms",
+                times[0][3], times[1][3]
+            );
+            assert!(host[0]
+                .iter()
+                .zip(&host[1])
+                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Pascal GPU"]
+    fn compare_sparse_selector() {
+        let mut g = gpu();
+        let pos = g.alloc(4);
+        let names = ["qsa_choose", "qsa_choose_parallel"];
+        let start = g.event();
+        let end = g.event();
+        let max = 32768;
+        let scores = g.alloc(max * 128 * 4);
+        let ids = g.alloc(512 * 128 * 4);
+        for (groups, count) in [
+            (513usize, 1usize),
+            (7500, 1),
+            (12500, 1),
+            (25000, 1),
+            (32768, 1),
+            (25000, 128),
+        ] {
+            let input: Vec<f32> = (0..groups * count)
+                .map(|i| {
+                    if i / groups % 7 == 3 {
+                        0.0
+                    } else {
+                        ((i * 197 + i / 13 * 3) % 1129) as f32 * 0.007
+                    }
+                })
+                .collect();
+            g.floats(scores, &input);
+            g.floats(pos, &[(groups * 4 - count) as f32]);
+            let mut results = [vec![0.; 512 * count], vec![0.; 512 * count]];
+            let mut times = [Vec::new(), Vec::new()];
+            let repeat = if count == 1 { 128 } else { 12 };
+            for rep in 0..10 {
+                for i in [rep % 2, 1 - rep % 2] {
+                    g.record(&start);
+                    for _ in 0..repeat {
+                        g.launch(
+                            names[i],
+                            count as u32,
+                            1,
+                            512,
+                            &mut [pos, scores, groups as u64, ids],
+                        );
+                    }
+                    g.record(&end);
+                    g.read(ids, &mut results[i]);
+                    if rep > 0 {
+                        times[i].push(g.elapsed_ms(&start, &end) * 1000. / repeat as f32);
+                    }
+                }
+                assert!(results[0]
+                    .iter()
+                    .zip(&results[1])
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+            for v in &mut times {
+                v.sort_by(f32::total_cmp);
+            }
+            println!(
+                "selector {} positions x{count}: serial {:.2} us parallel {:.2} us",
+                groups * 4,
+                times[0][4],
+                times[1][4]
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Pascal GPU"]
     fn sparse_selection_and_attention() {
         let mut g = gpu();
         const MAX: usize = 131072;
@@ -276,7 +452,7 @@ mod tests {
                 &mut [pos, query, keys, scores, stride as u64],
             );
             g.launch(
-                "qsa_choose",
+                "qsa_choose_parallel",
                 B as u32,
                 1,
                 512,

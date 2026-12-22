@@ -169,6 +169,26 @@ impl HotCache {
         self.next_free
     }
 
+    /// Offline sweep only. Test admission with empty slots, without re-reading
+    /// all CPU weights or recapturing the CUDA graphs. Keep the same pointers.
+    pub(super) fn reset_for_sweep(&mut self, g: &Gpu, burst: usize) {
+        g.sync();
+        self.drain(g);
+        self.present.fill(0);
+        self.slot_owner.fill(None);
+        self.slot_in_flight.fill(false);
+        self.freq.fill(0);
+        self.last_seen.fill(0);
+        self.used_step.fill(0);
+        self.step = 1;
+        self.clock = 0;
+        self.next_free = 0;
+        self.step_misses.clear();
+        self.burst_uploads = burst;
+        g.clear(self.device_table, TOTAL_KEYS * 2);
+        g.sync();
+    }
+
     pub(super) fn reset_stats(&mut self) {
         self.hits = 0;
         self.misses = 0;

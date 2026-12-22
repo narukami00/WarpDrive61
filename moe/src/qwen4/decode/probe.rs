@@ -4,6 +4,8 @@ use super::*;
 pub(super) struct Checkpoint {
     history: History,
     at: usize,
+    mpos: usize,
+    tail_pos3: [[i32; 3]; 3],
     buffers: Vec<(u64, Vec<f32>)>,
 }
 impl Checkpoint {
@@ -25,6 +27,8 @@ impl Checkpoint {
         Self {
             history: r.history,
             at: r.at,
+            mpos: r.mpos,
+            tail_pos3: r.tail_pos3,
             buffers,
         }
     }
@@ -36,6 +40,8 @@ impl Checkpoint {
             r.g.floats(*ptr, buf)
         }
         r.at = self.at;
+        r.mpos = self.mpos;
+        r.tail_pos3 = self.tail_pos3;
         r.history = self.history;
         r.g.sync();
     }

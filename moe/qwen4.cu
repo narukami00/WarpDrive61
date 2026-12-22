@@ -25,6 +25,69 @@ D void q4_store_q8(signed char* packed,int n,int i,float v){
     if(!W)((float*)(packed+n))[i/32]=d;
 }
 
+// A shared activation feeds two or three independent Q8_0 projections.
+// Each CTA belongs to exactly one matrix. Rows, eight-lane reductions and
+// half scales retain the mv8 layout. No weight concatenation or repacking.
+K q4_multi_mv8(const int4* x,
+               const int4* a,float* ya,int ma,
+               const int4* b,float* yb,int mb,
+               const int4* c,float* yc,int mc){
+    int row=B*16+T/8, lane=T%8;
+    const int4* w=a;
+    float* y=ya;
+    int rows=ma;
+    if(row>=ma){
+        row-=ma;
+        w=b;y=yb;rows=mb;
+        if(row>=mb){row-=mb;w=c;y=yc;rows=mc;}
+    }
+    if(row>=rows)return;
+    const float* scale=(const float*)(x+128);
+    const u16* d=(const u16*)(w+rows*128);
+    float v=0.f;
+    #pragma unroll 4
+    for(int i=lane;i<64;i+=8){
+        int p=row*64+i;
+        int4 l=w[p*2],r=w[p*2+1],u=x[i*2],t=x[i*2+1];
+        int s=dp(l.x,u.x,0);s=dp(l.y,u.y,s);s=dp(l.z,u.z,s);s=dp(l.w,u.w,s);
+        s=dp(r.x,t.x,s);s=dp(r.y,t.y,s);s=dp(r.z,t.z,s);s=dp(r.w,t.w,s);
+        v+=s*fp(d[p])*scale[i];
+    }
+    #pragma unroll
+    for(int i=4;i;i/=2)v+=__shfl_xor_sync(FULL,v,i,8);
+    if(!lane)y[row]=v;
+}
+
+// Each 128-thread block owns one complete head, retaining the original
+// L2 reduction order for Q and K. V only needs the depthwise convolution.
+K q4_conv_l2(float* qkv,const float4* w,float* history){
+    int i=B*128+T;
+    float a=history[i],b=history[i+8192],c=history[i+16384],d=qkv[i];
+    history[i]=b;history[i+8192]=c;history[i+16384]=d;
+    float4 f=w[i];
+    float v=silu(f.x*a+f.y*b+f.z*c+f.w*d);
+    if(B<32){
+        float s=rsqrtf(red(v*v)+1e-6f);
+        v=v*s*(B<16?0.08838834764831845f:1.f);
+    }
+    qkv[i]=v;
+}
+
+// Compute the gate scalar in a separate CTA of the same launch. The
+// other two CTAs pack the activated rows for the shared down projection.
+K q4_shared_pack(const float* w,const float* x,float* share,
+                 const float* eg,const float* eu,signed char* packed){
+    if(B==2){
+        float v=0.f;
+        #pragma unroll
+        for(int i=T;i<2048;i+=256)v+=w[i]*x[i];
+        v=red(v);if(!T)share[0]=v;
+    }else{
+        int i=B*256+T;
+        q4_store_q8(packed,512,i,silu(eg[i])*eu[i]);
+    }
+}
+
 // Fused stream RMSNorm + Q8_0 activation packing for decode (grid.x = 4, 256 threads).
 // Preserves exact q4_stream_norm output and qact warp quantization.
 K q4_stream_norm_packed(const float* __restrict__ x,const float* __restrict__ gamma,
@@ -174,6 +237,42 @@ K qsa_score(const float* pos,const float* q,const float* k,float* scores,int str
     if(n<=512 || B*8+T/32>=n)return;
     q4_scores(q,k,scores,(int)*pos,0,stride);
 }
+// Prefill only. Each warp reuses 4 pooled keys for up to 4 queries.
+// Keep the original per-lane FMA sequence, warp sum and head order.
+K qsa_score_tile(const float* pos,const float* q,const float* k,float* scores,int stride,int count){
+    int col=(B*8+T/32)*4, row=Y*4;
+    int first=(int)*pos;
+    int last=(first+min(row+4,count))/4;
+    if(last<=512 || col>=last)return;
+    float key[4][4];
+    #pragma unroll
+    for(int c=0;c<4;c++){
+        #pragma unroll
+        for(int j=0;j<4;j++)
+            key[c][j]=col+c<last?k[(col+c)*128+W+32*j]:0.f;
+    }
+    #pragma unroll 1
+    for(int r=row;r<min(row+4,count);r++){
+        int visible=(first+r+1)/4;
+        if(visible<=512 || col>=visible)continue;
+        float value[4]={};
+        #pragma unroll
+        for(int h=0;h<4;h++){
+            float dots[4]={};
+            #pragma unroll
+            for(int j=0;j<4;j++){
+                float x=q[r*512+h*128+W+32*j];
+                #pragma unroll
+                for(int c=0;c<4;c++)dots[c]+=key[c][j]*x;
+            }
+            #pragma unroll
+            for(int c=0;c<4;c++)value[c]+=fmaxf(0.f,sum(dots[c]));
+        }
+        #pragma unroll
+        for(int c=0;c<4;c++)
+            if(!W && col+c<visible)scores[r*stride+col+c]=value[c]*rsqrtf(128.f);
+    }
+}
 K qsa_attention(const float* pos,const float* q,const u16* kv,float* partial,const int* ids){
     attn_impl<true>(ids,pos,q,kv,partial);
 }
@@ -198,7 +297,7 @@ K q4_head(const u8* weights,const float* x,float* y){
 K q4_expand(const float* input,float* streams,float* pos){
     int i=B*256+T;
     streams[i]=input[i%2048];
-    if(!i)*pos=input[2048];
+    if(!i){pos[0]=input[2048];pos[1]=input[2049];}
 }
 
 // Qwen4's recurrent output gate is sigmoid. Qwen3.5 uses SiLU here.
@@ -404,7 +503,8 @@ K qsa_tail(const float* pos,const float* raw,float* tail,int count){
 // Scores are nonnegative floats. Find the exact 512th highest bit
 // pattern by radix selection, then compact in chronological order.
 // Resolve ties by lower pool number. One 512-thread block per query.
-K qsa_choose(const float* pos,const unsigned* scores,int stride,int* selected){
+template<bool Parallel>
+D void choose_sparse(const float* pos,const unsigned* scores,int stride,int* selected){
     int n=((int)*pos+B+1)/4;
     if(n<=512)return;
     scores+=B*stride;selected+=B*512;
@@ -423,7 +523,36 @@ K qsa_choose(const float* pos,const unsigned* scores,int stride,int* selected){
             if((a&mask)==key)atomicAdd(&hist[(a>>shift)&255],1);
         }
         __syncthreads();
-        if(!T){
+        if(Parallel){
+            // One lane owns eight descending bins. Prefix sums find the
+            // owning lane, whose local rank preserves the lower-ID tie rule.
+            if(T<32){
+                int bins[8],nlocal=0;
+                #pragma unroll
+                for(int j=0;j<8;j++){
+                    bins[j]=hist[255-W*8-j];
+                    nlocal+=bins[j];
+                }
+                int total=nlocal,goal=rank;
+                #pragma unroll
+                for(int j=1;j<32;j*=2){
+                    int v=__shfl_up_sync(FULL,total,j);
+                    if(W>=j)total+=v;
+                }
+                int r=goal-(total-nlocal);
+                if(r>0 && goal<=total){
+                    #pragma unroll
+                    for(int j=0;j<8;j++){
+                        if(r<=bins[j]){
+                            prefix=key|((unsigned)(255-W*8-j)<<shift);
+                            rank=r;
+                            break;
+                        }
+                        r-=bins[j];
+                    }
+                }
+            }
+        }else if(!T){
             int r=rank;
             for(int j=255;j>=0;j--){
                 if(r<=hist[j]){prefix|=(unsigned)j<<shift;break;}
@@ -439,7 +568,16 @@ K qsa_choose(const float* pos,const unsigned* scores,int stride,int* selected){
     // Each thread reads one or two stripes of 32. Vectorize the scan
     // across the block with warp ballots and prefix sums of warp counts.
     __shared__ int groups[32],ties[32];
-    for(int i=T;i<words;i+=512){
+    if(Parallel){
+        // One warp reads a contiguous word instead of striding by 32.
+        for(int i=T/32;i<words;i+=16){
+            int j=i*32+W;
+            unsigned x=j<n?scores[j]:0;
+            unsigned a=__ballot_sync(FULL,j<n && x>threshold);
+            unsigned e=__ballot_sync(FULL,j<n && x==threshold);
+            if(!W){above[i]=a;equal[i]=e;}
+        }
+    }else for(int i=T;i<words;i+=512){
         unsigned a=0,e=0;
         for(int j=0;j<32 && i*32+j<n;j++){
             unsigned x=scores[i*32+j];
@@ -487,6 +625,13 @@ K qsa_choose(const float* pos,const unsigned* scores,int stride,int* selected){
             while(hits){selected[slot++]=i*32+__ffs(hits)-1;hits&=hits-1;}
         }
     }
+}
+
+K qsa_choose(const float* pos,const unsigned* scores,int stride,int* selected){
+    choose_sparse<false>(pos,scores,stride,selected);
+}
+K qsa_choose_parallel(const float* pos,const unsigned* scores,int stride,int* selected){
+    choose_sparse<true>(pos,scores,stride,selected);
 }
 
 // Vectorized FP32 Q4_K (Kind=12, 144B) and Q5_K (Kind=13, 176B) routed experts.
@@ -842,10 +987,12 @@ D int bfe_s8(int word,int pos){
 }
 // Shared-memory activation cache + tile-local planes + hardware BFE.S32.
 // Grid: 248320 / 8 blocks, 256 threads (8 warps per block). Exact bit parity with q4_head.
-K q4_six_head_v2(const u8* __restrict__ tiled,const float* __restrict__ x,float* __restrict__ out,int blocks){
-    __shared__ float xs[2048];
+template<int N>
+D void q4_tiled_heads(const u8* __restrict__ tiled,const float* __restrict__ x,float* __restrict__ out,int blocks,int count){
+    __shared__ float xs[N*2048];
+    int first=Y*N;
     #pragma unroll
-    for(int i=T;i<2048;i+=256)xs[i]=__ldg(x+i);
+    for(int i=T;i<N*2048;i+=256)xs[i]=(first+i/2048<count)?__ldg(x+first*2048+i):0.f;
     __syncthreads();
     int row=B*8+T/32;
     int r0=row*8;
@@ -857,7 +1004,7 @@ K q4_six_head_v2(const u8* __restrict__ tiled,const float* __restrict__ x,float*
     const u16* p_hi=(const u16*)(base+tlen*128);
     const int2* p_sc=(const int2*)(base+tlen*192);
     const u16* p_d=(const u16*)(base+tlen*208);
-    float v=0;
+    float v[N]={};
     #pragma unroll 2
     for(int b=0;b<8;b++){
         int loc=loc0+b;
@@ -871,11 +1018,23 @@ K q4_six_head_v2(const u8* __restrict__ tiled,const float* __restrict__ x,float*
             unsigned bits=j<5?a:tail;
             int q=bfe_s6(bits,6*(j%5));
             int s=bfe_s8(j<4?sc.x:sc.y,(j%4)*8);
-            v+=xs[b*256+j*32+W]*((d*s)*q);
+            float weight=(d*s)*q;
+            #pragma unroll
+            for(int t=0;t<N;t++)v[t]+=xs[t*2048+b*256+j*32+W]*weight;
         }
     }
-    v=sum(v);
-    if(!W)out[row]=v;
+    #pragma unroll
+    for(int t=0;t<N;t++){
+        v[t]=sum(v[t]);
+        if(!W && first+t<count)out[(first+t)*248320+row]=v[t];
+    }
+}
+
+K q4_six_head_v2(const u8* tiled,const float* x,float* out,int blocks){
+    q4_tiled_heads<1>(tiled,x,out,blocks,1);
+}
+K q4_copy_head4(const u8* tiled,const float* x,float* out,int blocks,int count){
+    q4_tiled_heads<4>(tiled,x,out,blocks,count);
 }
 
 // GQA-grouped single-token sparse/dense attention: reads each KV tile ONCE for all 8 query heads.
@@ -1463,4 +1622,87 @@ K q4_merge_hot_prefill(float* __restrict__ sum,const float* __restrict__ cpu_mis
         v=__fadd_rn(v,__fmul_rn(raw,row_ids[h+8]));
     }
     sum[(size_t)Y*2048+i]=v;
+}
+
+// Qwen4 3D interleaved M-RoPE (sections = [11, 11, 10, 0] across 32 rotary pairs).
+// Matches llama.cpp GGML_ROPE_TYPE_IMROPE: when pt == ph == pw (every text token),
+// every pair selects the identical scalar position (0 differing bits vs text-only).
+D int q4_imrope_pos(int pair,int pt,int ph,int pw){
+    if(pair%3==1 && pair<33)return ph;
+    if(pair%3==2 && pair<30)return pw;
+    return pt;
+}
+K q4_heads_decode(const float* pos,const float* qw,const float* kw,
+                  const float* qg,const float* k,const float* v,float* q,u16* cache){
+    int slot=(int)pos[0]+Y,t=(int)pos[1]+Y,h=B<16?B:B-16;
+    qg+=Y*8192;k+=Y*512;v+=Y*512;q+=Y*4096;
+    float a=(B<16?qg[h*512+T]:k[h*256+T]);
+    a*=rsqrtf(red(a*a)/256.f+1e-6f)*(B<16?qw[T]:kw[T]);
+    __shared__ float tile[64];
+    if(T<64)tile[T]=a;
+    __syncthreads();
+    if(T<64){
+        float s,c;__sincosf(t*__powf(1e7f,-(T%32)/32.f),&s,&c);
+        a=a*c+(T<32?-s:s)*tile[T^32];
+    }
+    if(B<16)q[h*256+T]=a;
+    else{int i=slot*1024+h*256+T;cache[i]=hf(a);cache[i+512]=hf(v[h*256+T]);}
+}
+K q4_heads_mrope(const float* pos,const int* pos3,const float* qw,const float* kw,
+                 const float* qg,const float* k,const float* v,float* q,u16* cache){
+    int slot=(int)pos[0]+Y,h=B<16?B:B-16;
+    qg+=Y*8192;k+=Y*512;v+=Y*512;q+=Y*4096;
+    float a=(B<16?qg[h*512+T]:k[h*256+T]);
+    a*=rsqrtf(red(a*a)/256.f+1e-6f)*(B<16?qw[T]:kw[T]);
+    __shared__ float tile[64];
+    if(T<64)tile[T]=a;
+    __syncthreads();
+    if(T<64){
+        int p=q4_imrope_pos(T%32,pos3[Y*3],pos3[Y*3+1],pos3[Y*3+2]);
+        float s,c;__sincosf(p*__powf(1e7f,-(T%32)/32.f),&s,&c);
+        a=a*c+(T<32?-s:s)*tile[T^32];
+    }
+    if(B<16)q[h*256+T]=a;
+    else{int i=slot*1024+h*256+T;cache[i]=hf(a);cache[i+512]=hf(v[h*256+T]);}
+}
+D float qsa_norm_mrope(float x,const float* gamma,int pt,int ph,int pw){
+    x*=rsqrtf(red(x*x)/128.f+1e-6f)*gamma[T];
+    __shared__ float pair[64];
+    if(T<64)pair[T]=x;
+    __syncthreads();
+    if(T<64){
+        int p=q4_imrope_pos(T%32,pt,ph,pw);
+        float s,c;__sincosf(p*__powf(1e7f,-(T%32)/32.f),&s,&c);
+        x=x*c+(T<32?-s:s)*pair[T^32];
+    }
+    return x;
+}
+K qsa_query_mrope(const int* pos3,float* q,const float* gamma){
+    int p=(Y*4+B)*128+T;
+    q[p]=qsa_norm_mrope(q[p],gamma,pos3[Y*3],pos3[Y*3+1],pos3[Y*3+2]);
+}
+K qsa_pool_mrope(const float* pos,const int* pos3,const int* tail_pos3,
+                 const float* raw,const float* tail,const float* gamma,float* pooled){
+    int off=(int)pos[0],last=off+Y;
+    if(last%4!=3)return;
+    float v=0;
+    #pragma unroll
+    for(int j=0;j<4;j++){
+        int t=Y-3+j;
+        v+=(t<0?tail[(3+t)*128+T]:raw[t*128+T]);
+    }
+    int f=Y-3;
+    const int* p3=(f<0)?(tail_pos3+(3+f)*3):(pos3+f*3);
+    pooled[(last/4)*128+T]=qsa_norm_mrope(v*0.25f,gamma,p3[0],p3[1],p3[2]);
+}
+K qsa_pool_decode(const float* pos,const float* raw,const float* tail,const float* gamma,float* pooled){
+    int off=(int)pos[0],last=off+Y;
+    if(last%4!=3)return;
+    float v=0;
+    #pragma unroll
+    for(int j=0;j<4;j++){
+        int t=Y-3+j;
+        v+=(t<0?tail[(3+t)*128+T]:raw[t*128+T]);
+    }
+    pooled[(last/4)*128+T]=qsa_norm(v*0.25f,gamma,(int)pos[1]+Y-3);
 }

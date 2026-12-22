@@ -2,6 +2,7 @@
 //! explicit control tokens. Only the HTTP adapter inserts these boundaries.
 use crate::engine::Engine;
 use std::{
+    collections::{HashMap, VecDeque},
     io::{self, BufRead, Write},
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -20,9 +21,29 @@ pub trait Backend {
     fn batch(&self) -> usize;
     fn vocab(&self) -> &crate::token::Tokenizer;
     fn reset_state(&mut self);
+    fn mpos(&self) -> usize {
+        0
+    }
     fn ingest(&mut self, ids: &[u32], pos: usize, last: bool) -> u32;
+    fn ingest_mm(
+        &mut self,
+        ids: &[u32],
+        _pos3: &[[i32; 3]],
+        _embds: &[Option<&[f32]>],
+        _mpos_after: usize,
+        pos: usize,
+        last: bool,
+    ) -> u32 {
+        self.ingest(ids, pos, last)
+    }
     fn begin_reply(&mut self, _pos: usize, _n: usize) {}
     fn next_token(&mut self, id: u32, pos: usize) -> u32;
+    // Optional greedy blocks. Only the last element is pending ingestion.
+    // All earlier elements must have been committed to the backend.
+    fn prepare_copy(&mut self, _prompt: &str, _limit: usize) {}
+    fn copy_block(&mut self, _ids: &[u32], _pos: usize, _left: usize) -> Option<Vec<u32>> {
+        None
+    }
     fn end_reply(&mut self) {}
 }
 impl Backend for Engine {
@@ -58,28 +79,95 @@ impl Backend for Engine {
         self.finish_decode()
     }
 }
-fn encode(e: &impl Backend, prompt: &str) -> Vec<u32> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ImageRef {
+    pub start: usize,
+    pub count: usize,
+    pub nx: usize,
+    pub ny: usize,
+    pub sha: String,
+}
+pub(crate) struct Encoded {
+    pub ids: Vec<u32>,
+    pub images: Vec<ImageRef>,
+}
+pub(crate) fn encode_mm(e: &impl Backend, prompt: &str) -> Encoded {
     let mut ids = vec![];
+    let mut images = vec![];
     for (i, part) in prompt.split('\x01').enumerate() {
         let text = if i == 0 {
             part
         } else {
-            ids.push(match part.as_bytes()[0] {
-                b'S' => 248045,
-                b'E' => 248046,
-                b'T' => 248068,
-                b'F' => 248069,
-                b'C' => 248058,
-                b'D' => 248059,
-                b'R' => 248066,
-                b'Z' => 248067,
+            match part.as_bytes()[0] {
+                b'S' => {
+                    ids.push(248045);
+                    &part[1..]
+                }
+                b'E' => {
+                    ids.push(248046);
+                    &part[1..]
+                }
+                b'T' => {
+                    ids.push(248068);
+                    &part[1..]
+                }
+                b'F' => {
+                    ids.push(248069);
+                    &part[1..]
+                }
+                b'C' => {
+                    ids.push(248058);
+                    &part[1..]
+                }
+                b'D' => {
+                    ids.push(248059);
+                    &part[1..]
+                }
+                b'R' => {
+                    ids.push(248066);
+                    &part[1..]
+                }
+                b'Z' => {
+                    ids.push(248067);
+                    &part[1..]
+                }
+                b'V' => {
+                    ids.push(248053);
+                    &part[1..]
+                }
+                b'W' => {
+                    ids.push(248054);
+                    &part[1..]
+                }
+                b'I' => {
+                    let rest = &part[1..];
+                    let semi = rest.find(';').expect("invalid image marker");
+                    let mut it = rest[..semi].split(',');
+                    let sha = it.next().expect("image sha").to_owned();
+                    let nx: usize = it.next().expect("image nx").parse().unwrap();
+                    let ny: usize = it.next().expect("image ny").parse().unwrap();
+                    let count = nx * ny;
+                    images.push(ImageRef {
+                        start: ids.len(),
+                        count,
+                        nx,
+                        ny,
+                        sha,
+                    });
+                    ids.extend(std::iter::repeat_n(248056, count));
+                    &rest[semi + 1..]
+                }
                 _ => panic!("invalid control"),
-            });
-            &part[1..]
+            }
         };
-        ids.extend(e.vocab().encode(text));
+        if !text.is_empty() {
+            ids.extend(e.vocab().encode(text));
+        }
     }
-    ids
+    Encoded { ids, images }
+}
+pub(crate) fn encode(e: &impl Backend, prompt: &str) -> Vec<u32> {
+    encode_mm(e, prompt).ids
 }
 
 // Budget includes the closing token. Keep at least two thirds of the
@@ -101,6 +189,7 @@ fn budget(ctx: usize, available: usize, requested: usize) -> usize {
 struct Anchor<S> {
     base: String,
     tail: Vec<u32>,
+    tail_images: Vec<(usize, String)>,
     pos: usize,
     state: S,
 }
@@ -110,53 +199,67 @@ struct Plan {
     pos: usize,
     skip: usize,
     ids: Vec<u32>,
+    images: Vec<ImageRef>,
 }
 fn plan<S>(
     anchors: &[Anchor<S>],
     live: &str,
     pos: usize,
     prompt: &str,
-    encode: impl Fn(&str) -> Vec<u32>,
+    encode: impl Fn(&str) -> Encoded,
 ) -> Plan {
     if pos > 0 && prompt.len() > live.len() && prompt.starts_with(live) {
+        let enc = encode(&prompt[live.len()..]);
         return Plan {
             anchor: None,
             base_len: live.len(),
             pos,
             skip: 0,
-            ids: encode(&prompt[live.len()..]),
+            ids: enc.ids,
+            images: enc.images,
         };
     }
     // Several anchors from the same long prompt share a base. A late
     // edit must not tokenize that entire prompt once per checkpoint.
-    let mut encoded = None;
+    let mut encoded: Option<(usize, Encoded)> = None;
     for (i, a) in anchors.iter().enumerate().rev() {
         if let Some(suffix) = prompt.strip_prefix(&a.base) {
             if encoded.as_ref().is_none_or(|(len, _)| *len != a.base.len()) {
                 encoded = Some((a.base.len(), encode(suffix)));
             }
-            let ids = &encoded.as_ref().unwrap().1;
+            let enc = &encoded.as_ref().unwrap().1;
+            let imgs_ok = a.tail_images.iter().eq(enc
+                .images
+                .iter()
+                .filter(|im| im.start < a.tail.len())
+                .map(|im| (im.start, im.sha.clone()))
+                .collect::<Vec<_>>()
+                .iter());
             // Re-evaluate at least one input to produce the first prediction.
-            if ids.len() > a.tail.len() && ids.starts_with(&a.tail) {
+            if enc.ids.len() > a.tail.len() && enc.ids.starts_with(&a.tail) && imgs_ok {
+                let enc = encoded.unwrap().1;
                 return Plan {
                     anchor: Some(i),
                     base_len: a.base.len(),
                     pos: a.pos,
                     skip: a.tail.len(),
-                    ids: encoded.unwrap().1,
+                    ids: enc.ids,
+                    images: enc.images,
                 };
             }
         }
     }
+    let enc = match encoded {
+        Some((0, enc)) => enc,
+        _ => encode(prompt),
+    };
     Plan {
         anchor: None,
         base_len: 0,
         pos: 0,
         skip: 0,
-        ids: match encoded {
-            Some((0, ids)) => ids,
-            _ => encode(prompt),
-        },
+        ids: enc.ids,
+        images: enc.images,
     }
 }
 
@@ -175,6 +278,7 @@ fn save<E: Backend>(
     e: &E,
     base: &str,
     tail: &[u32],
+    tail_images: Vec<(usize, String)>,
     pos: usize,
 ) {
     // Four host checkpoints cost about 253 MiB independent of context.
@@ -187,9 +291,17 @@ fn save<E: Backend>(
     anchors.push(Anchor {
         base: base.to_owned(),
         tail: tail.to_vec(),
+        tail_images,
         pos,
         state: e.snapshot(),
     });
+}
+
+struct ImageBlob {
+    sha: String,
+    nx: usize,
+    ny: usize,
+    embd: Vec<f32>,
 }
 
 pub fn serve(mut e: impl Backend) {
@@ -211,9 +323,26 @@ pub fn serve(mut e: impl Backend) {
             };
             let mut data = vec![0; fields.next().unwrap()];
             let requested = fields.next().unwrap();
+            let n_images = fields.next().unwrap_or(0);
             io::Read::read_exact(&mut reader, &mut data).unwrap();
+            let mut blobs = Vec::with_capacity(n_images);
+            for _ in 0..n_images {
+                let mut hdr = [0u8; 24];
+                io::Read::read_exact(&mut reader, &mut hdr).unwrap();
+                let nx = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+                let ny = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+                let sha = String::from_utf8(hdr[8..24].to_vec()).unwrap();
+                let floats = nx * ny * 2048;
+                let mut raw = vec![0u8; floats * 4];
+                io::Read::read_exact(&mut reader, &mut raw).unwrap();
+                let embd: Vec<f32> = raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                blobs.push(ImageBlob { sha, nx, ny, embd });
+            }
             if tx
-                .send((seq, limit, requested, String::from_utf8(data).unwrap()))
+                .send((seq, limit, requested, String::from_utf8(data).unwrap(), blobs))
                 .is_err()
             {
                 break;
@@ -224,9 +353,22 @@ pub fn serve(mut e: impl Backend) {
     writeln!(out, "ready {}", e.ctx()).unwrap();
     let mut history = String::new();
     let mut anchors = Vec::new();
+    let mut image_cache: HashMap<String, (usize, usize, Vec<f32>)> = HashMap::new();
+    let mut image_lru: VecDeque<String> = VecDeque::new();
     let mut pos = 0;
-    for (seq, limit, requested, prompt) in rx {
-        let plan = plan(&anchors, &history, pos, &prompt, |text| encode(&e, text));
+    for (seq, limit, requested, prompt, blobs) in rx {
+        for b in blobs {
+            if !image_cache.contains_key(&b.sha) {
+                if image_lru.len() >= 64 {
+                    if let Some(old) = image_lru.pop_front() {
+                        image_cache.remove(&old);
+                    }
+                }
+                image_lru.push_back(b.sha.clone());
+            }
+            image_cache.insert(b.sha, (b.nx, b.ny, b.embd));
+        }
+        let plan = plan(&anchors, &history, pos, &prompt, |text| encode_mm(&e, text));
         let ids = &plan.ids[plan.skip..];
         let cached = plan.pos;
         let total = cached + ids.len();
@@ -260,10 +402,67 @@ pub fn serve(mut e: impl Backend) {
         // A completed reply usually ends just before the next user/tool
         // turn. Save it before overwriting any recurrent state.
         if pos >= 256 && plan.anchor.is_none() {
-            save(&mut anchors, &e, base, &[], pos);
+            save(&mut anchors, &e, base, &[], vec![], pos);
         }
         let mut id = 248046;
         let mut done = 0;
+        let suffix_images: Vec<&ImageRef> = plan
+            .images
+            .iter()
+            .filter(|im| im.start >= plan.skip)
+            .collect();
+        let use_mm = !suffix_images.is_empty() || e.mpos() != pos;
+        let (mm_pos3, mm_embds, mm_mpos_after) = if use_mm {
+            let mut pos3 = vec![[0i32; 3]; ids.len()];
+            let mut embds: Vec<Option<&[f32]>> = vec![None; ids.len()];
+            let mut mpos_after = vec![0usize; ids.len()];
+            let mut cur_mpos = e.mpos();
+            let mut img_idx = 0usize;
+            let mut k = 0usize;
+            while k < ids.len() {
+                if img_idx < suffix_images.len() && suffix_images[img_idx].start - plan.skip == k {
+                    let im = suffix_images[img_idx];
+                    img_idx += 1;
+                    let (nx, ny, data) = image_cache
+                        .get(&im.sha)
+                        .unwrap_or_else(|| panic!("missing cached image {}", im.sha));
+                    assert_eq!((*nx, *ny), (im.nx, im.ny));
+                    let m0 = cur_mpos as i32;
+                    let next_mpos = cur_mpos + im.nx.max(im.ny);
+                    for y in 0..im.ny {
+                        for x in 0..im.nx {
+                            let off = y * im.nx + x;
+                            pos3[k + off] = [m0, m0 + y as i32, m0 + x as i32];
+                            embds[k + off] = Some(&data[off * 2048..(off + 1) * 2048]);
+                            mpos_after[k + off] = next_mpos;
+                        }
+                    }
+                    cur_mpos = next_mpos;
+                    k += im.count;
+                } else {
+                    let m = cur_mpos as i32;
+                    pos3[k] = [m, m, m];
+                    cur_mpos += 1;
+                    mpos_after[k] = cur_mpos;
+                    k += 1;
+                }
+            }
+            (pos3, embds, mpos_after)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        let in_image = |abs_tok: usize| -> bool {
+            plan.images
+                .iter()
+                .any(|im| abs_tok > im.start && abs_tok < im.start + im.count)
+        };
+        let tail_imgs_before = |abs_tok: usize| -> Vec<(usize, String)> {
+            plan.images
+                .iter()
+                .filter(|im| im.start < abs_tok)
+                .map(|im| (im.start, im.sha.clone()))
+                .collect()
+        };
         // For a large new prompt, keep an anchor just before the final
         // assistant header. A stopped Pi turn may append a second user
         // message instead of replaying that assistant header. Leave a
@@ -280,18 +479,44 @@ pub fn serve(mut e: impl Backend) {
             let left = ids.len() - done;
             let span = if done < split { split - done } else { left };
             let count = span.div_ceil(span.div_ceil(e.batch()));
-            id = e.ingest(&ids[done..done + count], pos, count == left);
+            id = if use_mm {
+                e.ingest_mm(
+                    &ids[done..done + count],
+                    &mm_pos3[done..done + count],
+                    &mm_embds[done..done + count],
+                    mm_mpos_after[done + count - 1],
+                    pos,
+                    count == left,
+                )
+            } else {
+                e.ingest(&ids[done..done + count], pos, count == left)
+            };
             done += count;
             pos += count;
             if done < ids.len()
+                && !in_image(plan.skip + done)
                 && (done == split || crossed_checkpoint(total, cached, done - count, done))
             {
-                save(&mut anchors, &e, base, &plan.ids[..plan.skip + done], pos);
+                save(
+                    &mut anchors,
+                    &e,
+                    base,
+                    &plan.ids[..plan.skip + done],
+                    tail_imgs_before(plan.skip + done),
+                    pos,
+                );
             }
             writeln!(out, "progress {pos}").unwrap();
         }
-        if stopped() && done > 0 && done < ids.len() {
-            save(&mut anchors, &e, base, &plan.ids[..plan.skip + done], pos);
+        if stopped() && done > 0 && done < ids.len() && !in_image(plan.skip + done) {
+            save(
+                &mut anchors,
+                &e,
+                base,
+                &plan.ids[..plan.skip + done],
+                tail_imgs_before(plan.skip + done),
+                pos,
+            );
         }
         let pre = start.elapsed().as_secs_f64();
         let start = Instant::now();
@@ -299,10 +524,16 @@ pub fn serve(mut e: impl Backend) {
         e.begin_reply(pos, n);
         let mut generated = vec![];
         let mut steps = 0;
+        let mut predictions = vec![id];
+        if !stopped() {
+            e.prepare_copy(&prompt, n);
+        }
         while steps < n && !stopped() {
+            id = predictions[steps];
             if reasoning && id != 248069 && (steps + 1 >= cap || matches!(id, 248044..=248046)) {
                 // Feed the boundary through the model, preserving its recurrent state.
                 id = 248069;
+                predictions[steps] = id;
                 writeln!(out, "forced").unwrap();
             }
             if matches!(id, 248044..=248046) {
@@ -319,7 +550,23 @@ pub fn serve(mut e: impl Backend) {
                 write!(out, "{b:02x}").unwrap();
             }
             writeln!(out).unwrap();
-            id = e.next_token(id, pos);
+            // Keep cancellation and protocol events token-granular. A
+            // cancelled reply invalidates live state below. Its pre-reply
+            // checkpoints remain usable even if the GPU ran ahead.
+            if predictions.len() == steps + 1 {
+                let left = n - steps;
+                let block = if reasoning || id == 248069 || left < 2 {
+                    None
+                } else {
+                    e.copy_block(&predictions, pos, left)
+                };
+                if let Some(block) = block {
+                    assert!((1..=left).contains(&block.len()));
+                    predictions.extend(block);
+                } else {
+                    predictions.push(e.next_token(id, pos));
+                }
+            }
             steps += 1;
             pos += 1;
         }
@@ -349,17 +596,22 @@ mod tests {
     use super::*;
     #[test]
     fn prefix_recovery() {
-        let encode = |s: &str| s.bytes().map(u32::from).collect::<Vec<_>>();
+        let encode = |s: &str| Encoded {
+            ids: s.bytes().map(u32::from).collect::<Vec<_>>(),
+            images: vec![],
+        };
         let saved = vec![
             Anchor {
                 base: "first".into(),
                 tail: vec![],
+                tail_images: vec![],
                 pos: 1234,
                 state: (),
             },
             Anchor {
                 base: "first".into(),
-                tail: encode(" second"),
+                tail: encode(" second").ids,
+                tail_images: vec![],
                 pos: 1241,
                 state: (),
             },
@@ -369,10 +621,10 @@ mod tests {
         for (live, at) in [("", 0), ("first second bad", 1245)] {
             let p = plan(&saved, live, at, "first second retry", encode);
             assert_eq!((p.anchor, p.pos), (Some(1), 1241));
-            assert_eq!(&p.ids[p.skip..], encode(" retry"));
+            assert_eq!(&p.ids[p.skip..], encode(" retry").ids);
         }
         let p = plan(&saved, "first second", 1241, "first second end", encode);
-        assert_eq!((p.anchor, p.pos, p.ids), (None, 1241, encode(" end")));
+        assert_eq!((p.anchor, p.pos, p.ids), (None, 1241, encode(" end").ids));
         assert_eq!(plan(&saved, "", 0, "first edited", encode).pos, 1234);
         assert_eq!(plan(&saved, "", 0, "first second", encode).pos, 1234);
         assert_eq!(plan(&saved, "", 0, "First second", encode).pos, 0);
@@ -388,11 +640,15 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         let encode = |s: &str| {
             calls.set(calls.get() + 1);
-            s.bytes().map(u32::from).collect::<Vec<_>>()
+            Encoded {
+                ids: s.bytes().map(u32::from).collect::<Vec<_>>(),
+                images: vec![],
+            }
         };
         let anchors = [1600, 2800, 3192].map(|pos| Anchor {
             base: String::new(),
             tail: vec![97; pos],
+            tail_images: vec![],
             pos,
             state: (),
         });

@@ -3,12 +3,45 @@
 use super::*;
 
 pub(super) const MAX_BATCH: usize = 256;
+// q4_make_tiles8 emits ceil(routes / 8) tiles per nonempty expert.
+// CPU layers already have the exact same routing rows as the GPU queue.
+fn hot_tiles(selected: &[f32], present: &[u64]) -> u32 {
+    let mut counts = [0u16; 256];
+    let mut tiles = 0;
+    for row in selected.as_chunks::<16>().0 {
+        for &id in &row[..8] {
+            let e = id as usize;
+            if present[e] != 0 {
+                tiles += u32::from(counts[e] % 8 == 0);
+                counts[e] += 1;
+            }
+        }
+    }
+    tiles
+}
+
+// On GPU-only layers avoid a blocking D2H read. Rounding each expert
+// up to eight adds at most seven padded slots per expert.
+fn tile_bound(n: usize) -> u32 {
+    (8 * n).min(n + 7 * 256 / 8) as u32
+}
+
 pub(super) struct Workspace {
     base: u64,
     pub(super) capacity: usize,
-    bytes: usize,
+    pub(super) bytes: usize,
 }
 impl Workspace {
+    // Prefill stores the 8192-wide final streams at the front. The checked
+    // per-batch bound below keeps the device checkpoint outside live scratch.
+    pub(super) fn draft_space(&self, n: usize, bytes: usize) -> (u64, u64) {
+        assert!(
+            n <= self.capacity && ((n + 1) << 20) + bytes <= self.bytes,
+            "prompt-copy needs extra workspace, use --batch 128"
+        );
+        (self.base, self.base + (self.bytes - bytes) as u64)
+    }
+
     pub(super) fn new(g: &Gpu, requested: usize) -> Self {
         // One MiB per row covers the 33-tile attention scratch plus all
         // activations. Reserve another MiB for history and alignment.
@@ -52,7 +85,16 @@ impl Runner {
         let chunks = ids.chunks(batch).zip(rows.chunks(batch * 2048));
         let total_chunks = ids.len().div_ceil(batch);
         for (idx, (tokens, ple)) in chunks.enumerate() {
-            bytes += self.prefill(tokens, ple);
+            if self.mpos != self.at {
+                let p3: Vec<[i32; 3]> = (0..tokens.len())
+                    .map(|r| [(self.mpos + r) as i32; 3])
+                    .collect();
+                bytes += self.prefill_ex(tokens, ple, Some(&p3), None);
+                self.mpos += tokens.len();
+            } else {
+                bytes += self.prefill_ex(tokens, ple, None, None);
+                self.mpos += tokens.len();
+            }
             if idx + 1 < total_chunks {
                 if let Some(hot) = self.hot.as_mut() {
                     self.g.sync();
@@ -63,7 +105,47 @@ impl Runner {
         bytes
     }
 
-    fn prefill(&mut self, tokens: &[u32], ple: &[f32]) -> usize {
+    pub(super) fn prompt_mm(
+        &mut self,
+        ids: &[u32],
+        rows: &[f32],
+        pos3: &[[i32; 3]],
+        embds: &[Option<&[f32]>],
+        mpos_after: usize,
+        batch: usize,
+    ) -> usize {
+        assert_eq!(rows.len(), ids.len() * 2048);
+        assert_eq!(pos3.len(), ids.len());
+        assert_eq!(embds.len(), ids.len());
+        let batch = batch.min(self.workspace.capacity).max(1);
+        let mut bytes = 0;
+        let total_chunks = ids.len().div_ceil(batch);
+        for (idx, start) in (0..ids.len()).step_by(batch).enumerate() {
+            let end = (start + batch).min(ids.len());
+            bytes += self.prefill_ex(
+                &ids[start..end],
+                &rows[start * 2048..end * 2048],
+                Some(&pos3[start..end]),
+                Some(&embds[start..end]),
+            );
+            if idx + 1 < total_chunks {
+                if let Some(hot) = self.hot.as_mut() {
+                    self.g.sync();
+                    hot.pump_uploads(&self.g, &self.weights.experts, true);
+                }
+            }
+        }
+        self.mpos = mpos_after;
+        bytes
+    }
+
+    fn prefill_ex(
+        &mut self,
+        tokens: &[u32],
+        ple: &[f32],
+        pos3: Option<&[[i32; 3]]>,
+        embds: Option<&[Option<&[f32]>]>,
+    ) -> usize {
         let n = tokens.len();
         assert!(n > 0 && n <= self.workspace.capacity && self.at + n <= self.ctx);
         let b = n as u32;
@@ -103,12 +185,26 @@ impl Runner {
         let padded = alloc(8192);
         // Reserve nine additional rows at the end of the padded allocation.
         let history_bytes = 9 * 8192 * 4;
-        assert!(next + history_bytes as u64 <= self.workspace.base + self.workspace.bytes as u64);
+        assert!(next + history_bytes as u64 <= self.workspace.base + (((n + 1) << 20) as u64));
         let mut host = vec![0.; n * 2064];
         let prof = self.profile.is_some();
         let t_emb = prof.then(Instant::now);
-        for (&id, row) in tokens.iter().zip(host.chunks_exact_mut(2048)) {
-            self.embedding(id, row);
+        if let Some(ov) = embds {
+            for ((&id, maybe_e), row) in tokens
+                .iter()
+                .zip(ov.iter())
+                .zip(host.chunks_exact_mut(2048))
+            {
+                if let Some(e) = maybe_e {
+                    row.copy_from_slice(e);
+                } else {
+                    self.embedding(id, row);
+                }
+            }
+        } else {
+            for (&id, row) in tokens.iter().zip(host.chunks_exact_mut(2048)) {
+                self.embedding(id, row);
+            }
         }
         if let (Some(p), Some(t)) = (self.profile.as_mut(), t_emb) {
             p.pp_embed_ns += t.elapsed().as_nanos() as u64;
@@ -119,7 +215,23 @@ impl Runner {
         let weights = &self.device;
         let mut traffic = 0;
         let t_init = prof.then(Instant::now);
-        g.floats(self.pos, &[self.at as f32]);
+        g.floats(self.pos, &[self.at as f32, self.mpos as f32]);
+        let mrope = if let Some(p3) = pos3 {
+            let p3_bytes = unsafe {
+                std::slice::from_raw_parts(p3.as_ptr().cast::<u8>(), std::mem::size_of_val(p3))
+            };
+            let tail_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    self.tail_pos3.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(&self.tail_pos3),
+                )
+            };
+            g.upload(self.pos3_gpu, p3_bytes);
+            g.upload(self.tail_pos3_gpu, tail_bytes);
+            Some((self.pos3_gpu, self.tail_pos3_gpu))
+        } else {
+            None
+        };
         if let Some(p) = self.profile.as_mut() {
             p.harvest_pp_gpu_layers(g);
         }
@@ -290,20 +402,38 @@ impl Runner {
                 mv!("attn_q", qkv, 2048, 8192);
                 mv!("attn_k", k, 2048, 512);
                 mv!("attn_v", v, 2048, 512);
-                launch!(
-                    "heads",
-                    18,
-                    b,
-                    256,
-                    self.pos,
-                    w("attn_q_norm.weight"),
-                    w("attn_k_norm.weight"),
-                    qkv,
-                    k,
-                    v,
-                    temp,
-                    cache
-                );
+                if let Some((pos3_ptr, _)) = mrope {
+                    launch!(
+                        "q4_heads_mrope",
+                        18,
+                        b,
+                        256,
+                        self.pos,
+                        pos3_ptr,
+                        w("attn_q_norm.weight"),
+                        w("attn_k_norm.weight"),
+                        qkv,
+                        k,
+                        v,
+                        temp,
+                        cache
+                    );
+                } else {
+                    launch!(
+                        "q4_heads_decode",
+                        18,
+                        b,
+                        256,
+                        self.pos,
+                        w("attn_q_norm.weight"),
+                        w("attn_k_norm.weight"),
+                        qkv,
+                        k,
+                        v,
+                        temp,
+                        cache
+                    );
+                }
                 sparse::attend(
                     g,
                     self.sparse.as_ref(),
@@ -311,6 +441,7 @@ impl Runner {
                     b,
                     self.at + n,
                     self.pos,
+                    mrope,
                     norm,
                     temp,
                     cache,
@@ -354,24 +485,24 @@ impl Runner {
             mv!("ffn_down_shexp", out, 512, 2048);
             if i < self.cpu_layers {
                 let (x, selected) = host.split_at_mut(n * 2048);
-                let mut hot_hits = 0usize;
+                let mut hot_grid = 0;
                 let mut hot_tbl = 0u64;
                 if let Some(hot) = self.hot.as_mut() {
                     if i >= hot.min_layer() && std::env::var_os("WARP_Q4_NO_HOT_PREFILL").is_none() {
                         let pres = hot.present_layer(i);
-                        for row in selected.as_chunks::<16>().0 {
-                            for h in 0..8 {
-                                if pres[row[h] as usize] != 0 {
-                                    hot_hits += 1;
-                                }
-                            }
-                        }
-                        if hot_hits > 0 {
+                        hot_grid = if self.tight_tiles {
+                            hot_tiles(selected, pres)
+                        } else {
+                            u32::from(selected.as_chunks::<16>().0.iter().any(|row| {
+                                row[..8].iter().any(|&id| pres[id as usize] != 0)
+                            }))
+                        };
+                        if hot_grid > 0 {
                             hot_tbl = hot.table_for_layer(i);
                         }
                     }
                 }
-                if hot_hits > 0 {
+                if hot_grid > 0 {
                     // Launch GPU hot-cache grouped DP4A experts BEFORE CPU misses so they overlap 100%!
                     let hot_q = partial;
                     let hot_h = hot_q + (n * 2560).next_multiple_of(256) as u64;
@@ -396,7 +527,7 @@ impl Runner {
                         b as u64
                     );
                     launch!("q4_make_tiles8", 1, 1, 256, counts, tiles);
-                    let max_tiles = (8 * n + 256) as u32;
+                    let max_tiles = if self.tight_tiles { hot_grid } else { (8 * n + 256) as u32 };
                     let gu_kernel = if self.weights.experts[i][0].kind == 23 {
                         "q4_hot_gu23_grp"
                     } else {
@@ -541,7 +672,7 @@ impl Runner {
                         b as u64
                     );
                     launch!("q4_make_tiles8", 1, 1, 256, counts, tiles);
-                    let max_tiles = (8 * n + 256) as u32;
+                    let max_tiles = if self.tight_tiles { tile_bound(n) } else { (8 * n + 256) as u32 };
                     for (j, (key, x, y)) in [("gate", norm, eg), ("up", norm, eu), ("down", eg, ex)]
                         .into_iter()
                         .enumerate()
@@ -603,6 +734,27 @@ impl Runner {
                 g.record(&p.pp_d);
                 p.pp_gpu_layers_launch_ns += t.elapsed().as_nanos() as u64;
                 p.pp_gpu_layers_pending = true;
+            }
+        }
+        if let Some(p3) = pos3 {
+            let old = self.tail_pos3;
+            for j in 0..3 {
+                let idx = n as isize - 3 + j as isize;
+                self.tail_pos3[j] = if idx < 0 {
+                    old[(3 + idx) as usize]
+                } else {
+                    p3[idx as usize]
+                };
+            }
+        } else {
+            let old = self.tail_pos3;
+            for j in 0..3 {
+                let idx = n as isize - 3 + j as isize;
+                self.tail_pos3[j] = if idx < 0 {
+                    old[(3 + idx) as usize]
+                } else {
+                    [(self.mpos + idx as usize) as i32; 3]
+                };
             }
         }
         self.at += n;
@@ -771,9 +923,29 @@ fn grouped_expert_parity() {
         }
     }
     for threads in [1, 3, 4, 8] {
-        let pool = Pool::new(weights.body.clone(), threads);
+        let mut pool = Pool::new(weights.body.clone(), threads);
         for layer in [0, 8] {
             let experts = weights.experts[layer];
+            // Every rank must land in its original route order, including
+            // the empty, mixed, and full CPU-miss cases.
+            for stride in [0, 1, 2, 7] {
+                let present: [u64; 256] = std::array::from_fn(|e| {
+                    u64::from(stride != 0 && e % stride == 0)
+                });
+                let mut reference = None;
+                for direct in [false, true] {
+                    pool.direct_misses = direct;
+                    let (_, count, map, values) = pool.batch_masked_ranks(
+                        experts, &mut input.clone(), &ids, &present, None,
+                    );
+                    assert_eq!(count * 2048, values.len());
+                    let result = (map.to_vec(), values.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+                    if let Some(old) = &reference {
+                        assert!(old == &result, "miss rank mismatch on layer {layer}, {threads} workers");
+                    }
+                    reference = Some(result);
+                }
+            }
             let mut batch = input.clone();
             let bytes = pool.batch_exact(experts, &mut batch, &ids);
             assert!(bytes < experts.iter().map(|w| w.len / 256 * 8 * 13).sum());
@@ -792,5 +964,28 @@ fn grouped_expert_parity() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn expert_tile_bounds() {
+    let mut ids = Vec::new();
+    let mut routes = [0u32; 256];
+    let partial = std::array::from_fn::<_, 256, _>(|i| (i % 3 != 0) as u64);
+    for n in 1..=MAX_BATCH {
+        let mut row = [0f32; 16];
+        for i in 0..8 {
+            let e = if n <= 16 { i } else { (n * 13 + i * 7) % 256 };
+            row[i] = e as f32;
+            routes[e] += 1;
+        }
+        ids.extend(row);
+        let total = hot_tiles(&ids, &[1; 256]);
+        assert_eq!(total, routes.iter().map(|x| x.div_ceil(8)).sum::<u32>());
+        assert!(total <= tile_bound(n));
+        let hits = routes.iter().zip(partial).filter(|(_, p)| *p != 0)
+            .map(|(x, _)| x.div_ceil(8)).sum::<u32>();
+        assert_eq!(hot_tiles(&ids, &partial), hits);
+        assert_eq!(hot_tiles(&ids, &[0; 256]), 0);
     }
 }

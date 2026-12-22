@@ -64,12 +64,11 @@ struct PoolAgg {
     recv_wait_ns: u64,
     reduce_ns: u64,
     wake_max_ns: u64,
-    wake_sum_ns: u64,
-    wake_workers: u64,
+    wake_mean_ns: u64,
     work_min_ns: u64,
     work_max_ns: u64,
-    work_sum_ns: u64,
-    work_lanes: u64,
+    // Sum each dispatch's lane mean. A hit-only dispatch has zero workers.
+    work_mean_ns: u64,
 }
 impl PoolAgg {
     fn add_eval(&mut self, layer: usize, s: EvalSample) {
@@ -87,12 +86,10 @@ impl PoolAgg {
         self.recv_wait_ns += s.recv_wait_ns;
         self.reduce_ns += s.reduce_ns;
         self.wake_max_ns += s.wake_max_ns;
-        self.wake_sum_ns += s.wake_sum_ns;
-        self.wake_workers += s.lanes.saturating_sub(1) as u64;
+        self.wake_mean_ns += s.wake_sum_ns / u64::from(s.lanes.saturating_sub(1).max(1));
         self.work_min_ns += s.work_min_ns;
         self.work_max_ns += s.work_max_ns;
-        self.work_sum_ns += s.work_sum_ns;
-        self.work_lanes += s.lanes as u64;
+        self.work_mean_ns += s.work_sum_ns / u64::from(s.lanes.max(1));
     }
     fn add_batch(&mut self, layer: usize, s: BatchSample) {
         self.calls += 1;
@@ -109,13 +106,39 @@ impl PoolAgg {
         self.recv_wait_ns += s.recv_wait_ns;
         self.reduce_ns += s.merge_ns;
         self.wake_max_ns += s.wake_max_ns;
-        self.wake_sum_ns += s.wake_sum_ns;
-        self.wake_workers += s.lanes.saturating_sub(1) as u64;
+        self.wake_mean_ns += s.wake_sum_ns / u64::from(s.lanes.saturating_sub(1).max(1));
         self.work_min_ns += s.work_min_ns;
         self.work_max_ns += s.work_max_ns;
-        self.work_sum_ns += s.work_sum_ns;
-        self.work_lanes += s.lanes as u64;
+        self.work_mean_ns += s.work_sum_ns / u64::from(s.lanes.max(1));
     }
+}
+
+#[test]
+fn profile_mixed_dispatches() {
+    let mut p = PoolAgg::default();
+    p.add_eval(0, EvalSample::default());
+    p.add_eval(
+        1,
+        EvalSample {
+            lanes: 3,
+            wake_sum_ns: 18,
+            wake_max_ns: 10,
+            work_sum_ns: 90,
+            work_max_ns: 32,
+            ..Default::default()
+        },
+    );
+    p.add_batch(
+        9,
+        BatchSample {
+            lanes: 1,
+            work_sum_ns: 6,
+            work_max_ns: 6,
+            ..Default::default()
+        },
+    );
+    assert_eq!((p.calls, p.work_mean_ns, p.wake_mean_ns), (3, 36, 9));
+    assert!(p.work_mean_ns <= p.work_max_ns && p.wake_mean_ns <= p.wake_max_ns);
 }
 
 pub(super) struct Profile {
@@ -321,10 +344,10 @@ impl Profile {
             let ms = |ns: u64| ns as f64 / 1e6;
             let p = &self.pp_pool;
             let calls = p.calls.max(1) as f64;
-            let mean_work = p.work_sum_ns as f64 / p.work_lanes.max(1) as f64 * calls / 1e6;
+            let mean_work = ms(p.work_mean_ns);
             let max_work = p.work_max_ns as f64 / 1e6;
             let min_work = p.work_min_ns as f64 / 1e6;
-            let mean_wake = p.wake_sum_ns as f64 / p.wake_workers.max(1) as f64 / 1e3;
+            let mean_wake = p.wake_mean_ns as f64 / calls / 1e3;
             let max_wake = p.wake_max_ns as f64 / calls / 1e3;
             eprintln!(
                 "profile prefill ({} tok, {} chunks, total {:.2} ms, {:.2} tok/s):",
@@ -386,16 +409,20 @@ impl Profile {
             let n = self.dec_steps as f64;
             let per = |ns: u64| ns as f64 / 1e6 / n;
             let per_ms = |v: f64| v / n;
-            let seg_cpu_layers_cpu =
-                self.dec_seg0_cpu_ns + self.dec_seg1_cpu_ns + self.dec_delta_cpu_ns + self.dec_attn_cpu_ns;
-            let seg_cpu_layers_gpu =
-                self.dec_seg0_gpu_ms + self.dec_seg1_gpu_ms + self.dec_delta_gpu_ms + self.dec_attn_gpu_ms;
+            let seg_cpu_layers_cpu = self.dec_seg0_cpu_ns
+                + self.dec_seg1_cpu_ns
+                + self.dec_delta_cpu_ns
+                + self.dec_attn_cpu_ns;
+            let seg_cpu_layers_gpu = self.dec_seg0_gpu_ms
+                + self.dec_seg1_gpu_ms
+                + self.dec_delta_gpu_ms
+                + self.dec_attn_gpu_ms;
             let p = &self.dec_pool;
             let calls = p.calls.max(1) as f64;
-            let mean_work_step = p.work_sum_ns as f64 / p.work_lanes.max(1) as f64 * (p.calls as f64 / n) / 1e6;
+            let mean_work_step = per(p.work_mean_ns);
             let min_work_step = p.work_min_ns as f64 / 1e6 / n;
             let max_work_step = p.work_max_ns as f64 / 1e6 / n;
-            let mean_wake_us = p.wake_sum_ns as f64 / p.wake_workers.max(1) as f64 / 1e3;
+            let mean_wake_us = p.wake_mean_ns as f64 / calls / 1e3;
             let max_wake_us = p.wake_max_ns as f64 / calls / 1e3;
             eprintln!(
                 "profile decode ({} steps, {} CPU / {} GPU layers, advance {:.3} ms/tok, {:.2} tok/s):",

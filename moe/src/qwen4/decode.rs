@@ -1,9 +1,11 @@
 //! Single-sequence Qwen4 with causal four-token sparse attention.
+mod copy;
 mod hot;
 mod prefill;
 mod probe;
 mod profile;
 mod sparse;
+mod sweep;
 use super::*;
 use crate::{expert::Pool, gpu::Gpu};
 use hot::HotCache;
@@ -19,6 +21,8 @@ struct Graphs {
     fused: bool,
     merged_shared: bool,
     hot_enabled: bool,
+    rank_copy: Option<u64>,
+    grouped: bool,
     hot_min: usize,
     segments: Vec<usize>,
     shared: Vec<usize>,
@@ -39,17 +43,24 @@ struct Runner {
     streams: u64,
     logits: u64,
     pos: u64,
+    pos3_gpu: u64,
+    tail_pos3_gpu: u64,
     pool: Pool,
     plan: Graphs,
+    lab_graphs: Vec<Graphs>,
     alternate: Option<Graphs>,
     recurrent: u64,
     ple_state: u64,
     ple_input: u64,
     history: History,
     at: usize,
+    mpos: usize,
+    tail_pos3: [[i32; 3]; 3],
     profile: Option<Profile>,
     trace: Option<RouteTrace>,
     ple_prefetch: bool,
+    tight_tiles: bool,
+    copier: Option<copy::Copier>,
 }
 
 fn resident(name: &str, cpu: usize) -> bool {
@@ -67,6 +78,7 @@ fn build(
     max_batch: usize,
     compare: bool,
     enable_profile: bool,
+    sweep: bool,
 ) -> Runner {
     let mut g = Gpu::from_cubin(include_bytes!("../../target/qwen4.cubin"));
     let free = g.free();
@@ -231,7 +243,9 @@ fn build(
         p
     };
     let input = alloc(2052);
-    let pos = alloc(1);
+    let pos = alloc(2);
+    let pos3_gpu = alloc((prefill::MAX_BATCH * 3) as u64);
+    let tail_pos3_gpu = alloc(9);
     let streams = alloc(8192);
     let xn = alloc(8192);
     let low = alloc(260);
@@ -275,7 +289,19 @@ fn build(
         0
     };
     let hot = HotCache::new(&g, model.body.clone(), cpu, hot_budget);
-    let mut capture = |fused: bool| {
+    let compare_copy = compare && std::env::var_os("WARP_Q4_COMPARE_RANK_COPY").is_some();
+    let range_copy = hot.is_some() && std::env::var_os("WARP_Q4_FULL_RANK_COPY").is_none();
+    if compare_copy {
+        assert!(hot.is_some(), "rank-copy experiment needs the hot cache");
+    }
+    let compare_groups = compare && std::env::var_os("WARP_Q4_COMPARE_GROUPED").is_some();
+    assert!(
+        !(compare_groups && compare_copy),
+        "compare one optimization at a time"
+    );
+    let groups = std::env::var_os("WARP_Q4_GROUPED").is_some();
+    let mut capture = |fused: bool, selective: bool, groups: bool| {
+        let grouped = fused && groups;
         let merged_shared = fused && !split_shared;
         let ple_in_shared0 = fused && cpu > 0;
         let hot_enabled = fused && hot.is_some();
@@ -451,18 +477,31 @@ fn build(
             if i % 4 != 3 {
                 let h = recurrent + linear * (4096 * 128 + 3 * 8192) * 4;
                 linear += 1;
-                mv!("attn_qkv_gate", qkv, 2048, 12288);
-                mv!("ssm_beta_alpha", ba, 2048, 64);
-                launch!(
-                    "conv",
-                    32,
-                    1,
-                    256,
-                    qkv,
-                    w!("ssm_conv1d.weight", 0, &[4, 8192]),
-                    h
-                );
-                launch!("l2", 32, 1, 128, qkv);
+                let conv = w!("ssm_conv1d.weight", 0, &[4, 8192]);
+                if grouped {
+                    launch!(
+                        "q4_multi_mv8",
+                        772,
+                        1,
+                        128,
+                        packed,
+                        w!("attn_qkv_gate.weight", 8, &[2048, 12288]),
+                        qkv,
+                        12288,
+                        w!("ssm_beta_alpha.weight", 8, &[2048, 64]),
+                        ba,
+                        64,
+                        0,
+                        0,
+                        0
+                    );
+                    launch!("q4_conv_l2", 64, 1, 128, qkv, conv, h);
+                } else {
+                    mv!("attn_qkv_gate", qkv, 2048, 12288);
+                    mv!("ssm_beta_alpha", ba, 2048, 64);
+                    launch!("conv", 32, 1, 256, qkv, conv, h);
+                    launch!("l2", 32, 1, 128, qkv);
+                }
                 launch!(
                     "delta",
                     512,
@@ -502,11 +541,30 @@ fn build(
                 mv!("ssm_out", out, 4096, 2048);
             } else {
                 let cache = kv + (i / 4 * ctx * 2048) as u64;
-                mv!("attn_q", qkv, 2048, 8192);
-                mv!("attn_k", k, 2048, 512);
-                mv!("attn_v", v, 2048, 512);
+                if grouped {
+                    launch!(
+                        "q4_multi_mv8",
+                        576,
+                        1,
+                        128,
+                        packed,
+                        w!("attn_q.weight", 8, &[2048, 8192]),
+                        qkv,
+                        8192,
+                        w!("attn_k.weight", 8, &[2048, 512]),
+                        k,
+                        512,
+                        w!("attn_v.weight", 8, &[2048, 512]),
+                        v,
+                        512
+                    );
+                } else {
+                    mv!("attn_q", qkv, 2048, 8192);
+                    mv!("attn_k", k, 2048, 512);
+                    mv!("attn_v", v, 2048, 512);
+                }
                 launch!(
-                    "heads",
+                    "q4_heads_decode",
                     18,
                     1,
                     256,
@@ -526,6 +584,7 @@ fn build(
                     1,
                     ctx,
                     pos,
+                    None,
                     norm,
                     temp,
                     cache,
@@ -559,22 +618,46 @@ fn build(
                     g.begin();
                 }
             }
-            launch!(
-                "shared_gate",
-                1,
-                1,
-                256,
-                w!("ffn_gate_inp_shexp.weight", 0, &[2048]),
-                norm,
-                share
-            );
-            if !fused {
-                quant!(norm, 2048);
+            let score = w!("ffn_gate_inp_shexp.weight", 0, &[2048]);
+            if grouped {
+                launch!(
+                    "q4_multi_mv8",
+                    64,
+                    1,
+                    128,
+                    packed,
+                    w!("ffn_gate_shexp.weight", 8, &[2048, 512]),
+                    eg,
+                    512,
+                    w!("ffn_up_shexp.weight", 8, &[2048, 512]),
+                    eu,
+                    512,
+                    0,
+                    0,
+                    0
+                );
+                launch!(
+                    "q4_shared_pack",
+                    3,
+                    1,
+                    256,
+                    score,
+                    norm,
+                    share,
+                    eg,
+                    eu,
+                    packed
+                );
+            } else {
+                launch!("shared_gate", 1, 1, 256, score, norm, share);
+                if !fused {
+                    quant!(norm, 2048);
+                }
+                mv!("ffn_gate_shexp", eg, 2048, 512);
+                mv!("ffn_up_shexp", eu, 2048, 512);
+                launch!("gated", 2, 1, 256, eg, eu);
+                quant!(eg, 512);
             }
-            mv!("ffn_gate_shexp", eg, 2048, 512);
-            mv!("ffn_up_shexp", eu, 2048, 512);
-            launch!("gated", 2, 1, 256, eg, eu);
-            quant!(eg, 512);
             mv!("ffn_down_shexp", out, 512, 2048);
             if i == 0 && ple_in_shared0 {
                 // Overlap layer-1 PLE key/value projections behind layer-0 CPU experts.
@@ -626,7 +709,9 @@ fn build(
                 }
                 g.begin();
                 if hot_enabled && i >= hot_min {
-                    g.capture_cpu_ex(cpu_ex);
+                    if !selective {
+                        g.capture_cpu_ex(cpu_ex);
+                    }
                 } else {
                     g.capture_input(input);
                 }
@@ -739,15 +824,30 @@ fn build(
             fused,
             merged_shared,
             hot_enabled,
+            rank_copy: (hot_enabled && selective).then_some(cpu_ex),
+            grouped,
             hot_min: if hot_enabled { hot_min } else { 40 },
         }
     };
-    let plan = capture(!compare && std::env::var_os("WARP_Q4_UNFUSED").is_none());
-    let alternate = compare.then(|| capture(true));
+    let plan = capture(
+        compare_copy
+            || compare_groups
+            || (!compare && std::env::var_os("WARP_Q4_UNFUSED").is_none()),
+        !compare_copy && range_copy,
+        !compare_groups && groups,
+    );
+    let lab_graphs = if sweep {
+        assert!(plan.fused && !plan.grouped && plan.rank_copy.is_some());
+        vec![capture(true, false, false), capture(true, true, true)]
+    } else {
+        Vec::new()
+    };
+    let alternate =
+        compare.then(|| capture(true, compare_copy || range_copy, compare_groups || groups));
     let enable_profile = enable_profile || std::env::var_os("WARP_Q4_PROFILE").is_some();
     let profile = enable_profile.then(|| Profile::new(&g, cpu));
-    let trace = std::env::var_os("WARP_Q4_ROUTE_TRACE")
-        .map(|p| RouteTrace::create(Path::new(&p), cpu));
+    let trace =
+        std::env::var_os("WARP_Q4_ROUTE_TRACE").map(|p| RouteTrace::create(Path::new(&p), cpu));
     let ple_prefetch = std::env::var_os("WARP_Q4_NO_PLE_PREFETCH").is_none();
     Runner {
         workspace,
@@ -761,19 +861,26 @@ fn build(
         streams,
         logits,
         pos,
+        pos3_gpu,
+        tail_pos3_gpu,
         g,
         weights: model,
         pool,
         plan,
+        lab_graphs,
         alternate,
         recurrent,
         ple_state,
         ple_input,
         history: History::default(),
         at: 0,
+        mpos: 0,
+        tail_pos3: [[0; 3]; 3],
         profile,
         trace,
         ple_prefetch,
+        tight_tiles: std::env::var_os("WARP_Q4_TIGHT_TILES").is_some(),
+        copier: None,
     }
 }
 
@@ -783,6 +890,8 @@ impl Runner {
             hot.drain(&self.g);
         }
         self.at = 0;
+        self.mpos = 0;
+        self.tail_pos3 = [[0; 3]; 3];
         if let Some(s) = &self.sparse {
             self.g.clear(s.tail, 10 * 384);
         }
@@ -804,6 +913,7 @@ impl Runner {
             self.g.floats(self.ple_input, ple);
             self.embedding(id, &mut input[..2048]);
             input[2048] = self.at as f32;
+            input[2049] = self.mpos as f32;
             for (i, &graph) in self.plan.segments.iter().enumerate() {
                 let prev_hot = i > 0 && i - 1 >= self.plan.hot_min;
                 if i < self.cpu_layers {
@@ -834,6 +944,9 @@ impl Runner {
                             miss_mask,
                             self.g.staging_cpu_ex_mut(),
                         );
+                        if let Some(ptr) = self.plan.rank_copy {
+                            self.g.upload_ranks(ptr, miss_mask);
+                        }
                     } else {
                         self.pool.eval(self.weights.experts[i], &routed, &mut input);
                     }
@@ -843,7 +956,13 @@ impl Runner {
                     self.g.run(graph, &input, &mut routed);
                 }
             }
+            self.tail_pos3 = [
+                self.tail_pos3[1],
+                self.tail_pos3[2],
+                [self.mpos as i32; 3],
+            ];
             self.at += 1;
+            self.mpos += 1;
             if !predict {
                 if self.plan.hot_enabled {
                     if let Some(hot) = self.hot.as_mut() {
@@ -879,6 +998,7 @@ impl Runner {
             p.dec_embed_ns += t.elapsed().as_nanos() as u64;
         }
         input[2048] = self.at as f32;
+        input[2049] = self.mpos as f32;
         if predict {
             if let Some(tr) = self.trace.as_mut() {
                 tr.begin_decode_step();
@@ -995,12 +1115,16 @@ impl Runner {
                             .as_mut()
                             .unwrap()
                             .observe_decode_layer(i, &routed);
-                        self.pool.eval_masked_profiled(
+                        let sample = self.pool.eval_masked_profiled(
                             self.weights.experts[i],
                             &routed,
                             miss_mask,
                             self.g.staging_cpu_ex_mut(),
-                        )
+                        );
+                        if let Some(ptr) = self.plan.rank_copy {
+                            self.g.upload_ranks(ptr, miss_mask);
+                        }
+                        sample
                     } else {
                         self.pool
                             .eval_profiled(self.weights.experts[i], &routed, &mut input)
@@ -1023,6 +1147,9 @@ impl Runner {
                             miss_mask,
                             self.g.staging_cpu_ex_mut(),
                         );
+                        if let Some(ptr) = self.plan.rank_copy {
+                            self.g.upload_ranks(ptr, miss_mask);
+                        }
                     } else {
                         self.pool.eval(self.weights.experts[i], &routed, &mut input);
                     }
@@ -1034,7 +1161,13 @@ impl Runner {
                 tr.finish_decode_step();
             }
         }
+        self.tail_pos3 = [
+            self.tail_pos3[1],
+            self.tail_pos3[2],
+            [self.mpos as i32; 3],
+        ];
         self.at += 1;
+        self.mpos += 1;
         if !predict {
             if self.plan.hot_enabled {
                 if let Some(hot) = self.hot.as_mut() {
@@ -1076,6 +1209,56 @@ impl Runner {
                 p.pp_gather_ns += t.elapsed().as_nanos() as u64;
             }
             bytes += self.prompt(chunk, &rows, batch);
+            let t_tr = self.profile.as_ref().map(|_| Instant::now());
+            self.trim_table(chunk.len());
+            if let (Some(p), Some(t)) = (self.profile.as_mut(), t_tr) {
+                p.pp_trim_ns += t.elapsed().as_nanos() as u64;
+            }
+        }
+        bytes
+    }
+    fn ingest_prompt_mm(
+        &mut self,
+        ids: &[u32],
+        pos3: &[[i32; 3]],
+        embds: &[Option<&[f32]>],
+        mpos_after: usize,
+        batch: usize,
+    ) -> usize {
+        assert!(!ids.is_empty());
+        let mut bytes = 0;
+        for start in (0..ids.len()).step_by(2048) {
+            let end = (start + 2048).min(ids.len());
+            let chunk = &ids[start..end];
+            let mut rows = vec![0.; chunk.len() * 2048];
+            let t_g = self.profile.as_ref().map(|_| Instant::now());
+            if self.ple_prefetch {
+                self.weights
+                    .table
+                    .gather_prefetch(&mut self.history, chunk, &mut rows)
+                    .expect("prompt lookup");
+            } else {
+                self.weights
+                    .table
+                    .gather(&mut self.history, chunk, &mut rows)
+                    .expect("prompt lookup");
+            }
+            if let (Some(p), Some(t)) = (self.profile.as_mut(), t_g) {
+                p.pp_gather_ns += t.elapsed().as_nanos() as u64;
+            }
+            let chunk_mpos = if end == ids.len() {
+                mpos_after
+            } else {
+                pos3[end][0] as usize
+            };
+            bytes += self.prompt_mm(
+                chunk,
+                &rows,
+                &pos3[start..end],
+                &embds[start..end],
+                chunk_mpos,
+                batch,
+            );
             let t_tr = self.profile.as_ref().map(|_| Instant::now());
             self.trim_table(chunk.len());
             if let (Some(p), Some(t)) = (self.profile.as_mut(), t_tr) {
@@ -1184,6 +1367,9 @@ impl crate::worker::Backend for Runner {
     fn reset_state(&mut self) {
         self.reset()
     }
+    fn mpos(&self) -> usize {
+        self.mpos
+    }
     fn ingest(&mut self, ids: &[u32], pos: usize, last: bool) -> u32 {
         assert_eq!(pos, self.at);
         self.ingest_prompt(ids, self.workspace.capacity);
@@ -1198,11 +1384,45 @@ impl crate::worker::Backend for Runner {
             0
         }
     }
+    fn ingest_mm(
+        &mut self,
+        ids: &[u32],
+        pos3: &[[i32; 3]],
+        embds: &[Option<&[f32]>],
+        mpos_after: usize,
+        pos: usize,
+        last: bool,
+    ) -> u32 {
+        assert_eq!(pos, self.at);
+        self.ingest_prompt_mm(ids, pos3, embds, mpos_after, self.workspace.capacity);
+        if last {
+            let tok = self.predict();
+            if let Some(hot) = self.hot.as_mut() {
+                hot.pump_uploads(&self.g, &self.weights.experts, true);
+            }
+            tok
+        } else {
+            0
+        }
+    }
     fn next_token(&mut self, id: u32, pos: usize) -> u32 {
         assert_eq!(pos, self.at);
         self.advance(id)
     }
+    fn prepare_copy(&mut self, prompt: &str, limit: usize) {
+        self.copier = copy::worker(self, prompt, limit);
+    }
+    fn copy_block(&mut self, ids: &[u32], pos: usize, left: usize) -> Option<Vec<u32>> {
+        let mut copier = self.copier.take()?;
+        assert_eq!(self.at, pos);
+        let block = copier.worker_block(self, ids, left);
+        self.copier = Some(copier);
+        block
+    }
     fn end_reply(&mut self) {
+        if let Some(c) = self.copier.take() {
+            c.report();
+        }
         if let Some(p) = self.profile.as_mut() {
             p.report();
             if let Some(hot) = self.hot.as_mut() {
@@ -1292,11 +1512,16 @@ pub fn run(
                 n <= ctx && ids.len() <= ctx + 1 - n,
                 "prompt + generation exceeds --ctx"
             );
-            eprintln!("Qwen4 greedy · {} prompt tokens", ids.len());
+            eprintln!("Qwen4 greedy Ã‚Â· {} prompt tokens", ids.len());
             ids
         })
         .collect();
-    let verify = std::env::var_os("WARP_Q4_VERIFY").is_some() && (batches.len() > 1 || compare);
+    let checking = std::env::var_os("WARP_Q4_VERIFY").is_some();
+    let verify = checking && (batches.len() > 1 || compare);
+    let sweep = std::env::var("WARP_Q4_SWEEP").ok();
+    if sweep.is_some() {
+        assert!(checking && !worker && !compare && !sequences.is_empty());
+    }
     let mut runner = build(
         model,
         ctx,
@@ -1306,6 +1531,7 @@ pub fn run(
         *batches.iter().max().unwrap(),
         compare,
         profile,
+        sweep.is_some(),
     );
     if batches.len() > 1 {
         assert!(
@@ -1314,6 +1540,9 @@ pub fn run(
         );
     }
     eprintln!("Loaded in {:.2}s", start.elapsed().as_secs_f64());
+    if let Some(spec) = sweep {
+        return sweep::run(&mut runner, &sequences, &spec);
+    }
     if worker {
         return crate::worker::serve(runner);
     }
@@ -1343,7 +1572,7 @@ pub fn run(
                 );
                 continue;
             }
-            generate(&mut runner, &ids, n, false, batches[0], None);
+            generate(&mut runner, &ids, n, false, batches[0], None, None);
         }
     } else {
         for round in 0..repeat {
@@ -1352,9 +1581,43 @@ pub fn run(
                 let mut expected = None;
                 let mut final_state = Vec::new();
                 for &batch in batches {
-                    for pass in 0..if compare { 2 } else { 1 } {
-                        if compare && runner.plan.fused != ((round + pass) % 2 == 1) {
+                    let copy_rows = copy::options(batch, &runner);
+                    let paired = copy_rows.is_some() && checking;
+                    assert!(
+                        copy_rows.is_none() || (!compare && batches.len() == 1),
+                        "run prompt-copy separately from batch/fusion sweeps"
+                    );
+                    let mut history = None;
+                    for pass in 0..if compare || paired { 2 } else { 1 } {
+                        let draft = copy_rows.filter(|_| !paired || (round + pass) % 2 == 1);
+                        if copy_rows.is_some() {
+                            eprintln!(
+                                "schedule={} round={round}",
+                                if draft.is_some() { "copy" } else { "ordinary" }
+                            );
+                        }
+                        let compare_dma =
+                            compare && std::env::var_os("WARP_Q4_COMPARE_RANK_COPY").is_some();
+                        let compare_groups =
+                            compare && std::env::var_os("WARP_Q4_COMPARE_GROUPED").is_some();
+                        let candidate = if compare_groups {
+                            runner.plan.grouped
+                        } else if compare_dma {
+                            runner.plan.rank_copy.is_some()
+                        } else {
+                            runner.plan.fused
+                        };
+                        if compare && candidate != ((round + pass) % 2 == 1) {
                             std::mem::swap(&mut runner.plan, runner.alternate.as_mut().unwrap());
+                        }
+                        if compare_groups {
+                            eprintln!("grouped={} round={round}", runner.plan.grouped);
+                        }
+                        if compare_dma {
+                            eprintln!(
+                                "range upload={} round={round}",
+                                runner.plan.rank_copy.is_some()
+                            );
                         }
                         eprintln!("decode fusion={}", runner.plan.fused);
                         let tokens = generate(
@@ -1363,10 +1626,17 @@ pub fn run(
                             n,
                             true,
                             batch,
-                            verify.then_some(&mut check),
+                            (verify || paired).then_some(&mut check),
+                            draft,
                         );
-                        if verify && compare {
+                        if (verify && compare) || paired {
                             runner.verify_prompt(&mut final_state);
+                            let state = (runner.at, runner.history.0);
+                            assert_eq!(
+                                *history.get_or_insert(state),
+                                state,
+                                "lookup history changed"
+                            );
                         }
                         if let Some(ref first) = expected {
                             assert_eq!(first, &tokens, "batch {batch} changed greedy output");
@@ -1386,6 +1656,7 @@ fn generate(
     trace: bool,
     batch: usize,
     check: Option<&mut Vec<u32>>,
+    copy_rows: Option<usize>,
 ) -> Vec<u32> {
     runner.reset();
     if let Some(p) = runner.profile.as_mut() {
@@ -1408,6 +1679,8 @@ fn generate(
         );
     }
     let gen = Instant::now();
+    let mut copier = copy_rows.map(|rows| copy::Copier::new(ids, rows));
+    let mut verified = Vec::new().into_iter();
     let mut tokens = Vec::new();
     let mut pending = Vec::new();
     let mut output = io::stdout().lock();
@@ -1427,9 +1700,19 @@ fn generate(
         if tokens.len() == n {
             break;
         }
-        id = runner.advance(id);
+        id = if let Some(c) = copier.as_mut() {
+            if verified.len() == 0 {
+                verified = c.next(runner, &tokens, n - tokens.len()).into_iter();
+            }
+            verified.next().unwrap()
+        } else {
+            runner.advance(id)
+        };
     }
     let tg = gen.elapsed().as_secs_f64();
+    if let Some(c) = copier {
+        c.report();
+    }
     writeln!(output, "{}", String::from_utf8_lossy(&pending)).unwrap();
     if trace {
         eprintln!("ids={tokens:?}");
@@ -1817,6 +2100,132 @@ fn fused_decode_parity() {
     }
 }
 
+#[test]
+#[ignore = "requires Pascal GPU"]
+fn grouped_decode_parity() {
+    let mut g = Gpu::from_cubin(include_bytes!("../../target/qwen4.cubin"));
+    let mut seed = 12832u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed
+    };
+    let mut alloc = |n: usize| {
+        let dst = g.alloc(n * 4);
+        let data = (0..n)
+            .map(|_| next() as i32 as f32 / 4e9)
+            .collect::<Vec<_>>();
+        g.floats(dst, &data);
+        dst
+    };
+    let x = alloc(2048);
+    let weight = alloc(4 * 8192);
+    let original = alloc(3 * 8192);
+    let history = g.alloc(3 * 8192 * 4);
+    let input = g.alloc(2048 + 256);
+    let pack = g.alloc(512 + 64);
+    let scalar = g.alloc(4);
+    let golden = g.alloc(12288 * 4);
+    let restored = g.alloc(12288 * 4);
+    let snapshot = |g: &Gpu, p: u64, n: usize| {
+        let mut f = vec![0.; n];
+        g.read(p, &mut f);
+        f.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+    };
+    g.launch("qact", 8, 1, 256, &mut [x, input, 2048]);
+    for shape in [[12288usize, 64, 0], [8192, 512, 512], [512, 512, 0]] {
+        let mut wt = [0; 3];
+        let mut out = [0; 3];
+        let rows = shape.iter().sum::<usize>();
+        for (i, m) in shape.into_iter().enumerate() {
+            if m == 0 {
+                continue;
+            }
+            let mut data = (0..2048 * m)
+                .map(|_| (next() >> 24) as u8)
+                .collect::<Vec<_>>();
+            for _ in 0..m * 64 {
+                data.extend_from_slice(&(0x2000 + (next() % 1024) as u16).to_le_bytes());
+            }
+            wt[i] = g.alloc(data.len());
+            g.upload(wt[i], &data);
+            out[i] = g.alloc(m * 4);
+        }
+        let mut reference = None;
+        for grouped in [false, true] {
+            let [a, b, c] = shape.map(|v| v as u64);
+            if grouped {
+                g.launch(
+                    "q4_multi_mv8",
+                    (rows / 16) as u32,
+                    1,
+                    128,
+                    &mut [input, wt[0], out[0], a, wt[1], out[1], b, wt[2], out[2], c],
+                );
+            } else {
+                for i in 0..3 {
+                    if shape[i] > 0 {
+                        g.launch(
+                            "mv8",
+                            (shape[i] / 16) as u32,
+                            1,
+                            128,
+                            &mut [wt[i], input, out[i], 2048, shape[i] as u64],
+                        );
+                    }
+                }
+            }
+            let mut result = vec![];
+            for i in 0..3 {
+                if shape[i] > 0 {
+                    result.extend(snapshot(&g, out[i], shape[i]));
+                }
+            }
+            if a == 12288 {
+                g.copy(history, original, 3 * 8192 * 4);
+                let dst = if grouped { restored } else { golden };
+                g.copy(dst, out[0], 12288 * 4);
+                if grouped {
+                    g.launch("q4_conv_l2", 64, 1, 128, &mut [dst, weight, history]);
+                } else {
+                    g.launch("conv", 32, 1, 256, &mut [dst, weight, history]);
+                    g.launch("l2", 32, 1, 128, &mut [dst]);
+                }
+                result.extend(snapshot(&g, dst, 12288));
+                result.extend(snapshot(&g, history, 3 * 8192));
+            } else if a == 512 {
+                if grouped {
+                    g.launch(
+                        "q4_shared_pack",
+                        3,
+                        1,
+                        256,
+                        &mut [weight, x, scalar, out[0], out[1], pack],
+                    );
+                } else {
+                    g.launch("shared_gate", 1, 1, 256, &mut [weight, x, scalar]);
+                    g.launch("gated", 2, 1, 256, &mut [out[0], out[1]]);
+                    g.launch("qact", 2, 1, 256, &mut [out[0], pack, 512]);
+                }
+                result.extend(snapshot(&g, scalar, 1));
+                result.extend(snapshot(&g, pack, 144));
+            }
+            if let Some(expected) = &reference {
+                assert!(result == *expected, "grouped mismatch for {shape:?}");
+            } else {
+                reference = Some(result);
+                // Avoid false positives if the candidate skips an output.
+                for i in 0..3 {
+                    if shape[i] > 0 {
+                        g.clear(out[i], shape[i]);
+                    }
+                }
+                g.clear(pack, 144);
+                g.clear(scalar, 1);
+            }
+        }
+    }
+}
+
 /// Isolated P4000 microbenchmark of every Qwen4 decode kernel (no model load).
 #[test]
 #[ignore = "requires Pascal GPU"]
@@ -1834,7 +2243,12 @@ fn pascal_kernel_breakdown() {
     g.clear(kv, 2048 * 512);
     // Put valid expert IDs 0..7 in ids
     let ids_ptr = buf + (8 << 20);
-    g.floats(ids_ptr, &[0., 1., 2., 3., 4., 5., 6., 7., 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125]);
+    g.floats(
+        ids_ptr,
+        &[
+            0., 1., 2., 3., 4., 5., 6., 7., 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125,
+        ],
+    );
     let pos_ptr = buf + (9 << 20);
     g.floats(pos_ptr, &[1023.]);
 

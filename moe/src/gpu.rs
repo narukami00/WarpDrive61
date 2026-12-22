@@ -368,11 +368,23 @@ impl Gpu {
     }
     #[cfg(feature = "qwen4")]
     pub fn capture_cpu_ex(&self, p: Ptr) {
+        self.upload_ranks(p, 0xff)
+    }
+    // Keep each rank at its original offset. One contiguous DMA covers
+    // the misses. The finish kernel reads GPU results for all other slots.
+    #[cfg(feature = "qwen4")]
+    pub fn upload_ranks(&self, p: Ptr, mask: u8) {
+        if mask == 0 {
+            return;
+        }
+        let rank_bytes = CPU_EX_BYTES / 8;
+        let start = mask.trailing_zeros() as usize * rank_bytes;
+        let end = CPU_EX_BYTES - mask.leading_zeros() as usize * rank_bytes;
         unsafe {
             check(cuMemcpyHtoDAsync_v2(
-                p,
-                self.staging.add(CPU_EX_OFF),
-                CPU_EX_BYTES,
+                p + start as u64,
+                self.staging.add(CPU_EX_OFF + start),
+                end - start,
                 self.stream,
             ))
         }
