@@ -2,7 +2,8 @@
 
 Example: python -B research/qwen4/sweep.py --log target/trial.log code:dma:3:64:128 edit:wide:3:8:128
 Each job specifies task, variant, number of alternating pairs, output cap, batch.
-Pair zero warms up. The CLI checks exact live state, history and IDs within each pair.
+Pair zero warms up for multi-pair jobs. Single pairs are reported separately.
+The CLI checks exact live state, history and IDs within each pair.
 """
 
 import argparse
@@ -63,7 +64,7 @@ def report(log, tasks, jobs, audit):
                 if r or int(pairs) == 1:
                     drafts[0] += b
                     drafts[1] += c
-            if r:
+            if r or int(pairs) == 1:
                 timings[side].append((float(m[2]), float(m[4])))
                 estimate = re.search(
                     r"CPU expert weight estimate=([\d.]+) MiB/token", run
@@ -71,7 +72,8 @@ def report(log, tasks, jobs, audit):
                 traffic[side] += float(estimate[1]) * int(m[1])
                 for j, value in enumerate(m.groups()):
                     totals[side][j] += float(value)
-        print(task, variant, batch, "measured pairs", int(pairs) - 1)
+        print(task, variant, batch, "measured pairs", len(timings[0]),
+              "(single pair, no warmup)" if int(pairs) == 1 else "")
         if variant.startswith("copy"):
             print(" accepted/proposed", drafts)
         if timings[0]:
@@ -141,6 +143,7 @@ def main():
     p.add_argument("--gpu", type=int, default=1)
     p.add_argument("--ctx", type=int, default=32768)
     p.add_argument("--audit", action="store_true")
+    p.add_argument("--stage-times", action="store_true")
     p.add_argument(
         "--probe", help="follow the sweep with archive depths, e.g. 8192,30000"
     )
@@ -162,14 +165,14 @@ def main():
     tasks, jobs = [], []
     for job in a.jobs:
         name, variant, pairs, cap, batch = job.split(":")
-        assert name in {"source", "code", "edit", "novel", "sparse", "echo", "registry"}
-        if not (int(pairs) >= 1 and int(cap) >= 1 and 2 <= int(batch) <= 256):
-            p.error("use positive pairs and tokens, batch 2..256")
+        assert name in {"source", "code", "edit", "novel", "sparse", "echo", "registry", "mixed"}
+        if not (int(pairs) >= 1 and int(cap) >= 1 and 2 <= int(batch) <= 512):
+            p.error("use positive pairs and tokens, batch 2..512")
         if variant.startswith("fill"):
             assert 1 <= int(variant[4:]) <= 512
         else:
             assert re.fullmatch(
-                r"direct|wide|batch|tiles|dma|grouped|worker|rapid|early|mv|ple|elastic|adaptive|reuse|bulk|lean|stack|gqa|pipe|overlap|joint|copy(?:[2-9]|[12]\d|3[0-2])",
+                r"ramp|rise8?|ranks|span|span8|pack|direct|wide|batch|tiles|dma|grouped|worker|rapid|early|mv|ple|elastic|adaptive|reuse|bulk|lean|stack|gqa|pipe|overlap|joint|copy(?:[2-9]|[12]\d|3[0-2])",
                 variant,
             )
         if variant.startswith("copy"):
@@ -186,6 +189,8 @@ def main():
         )
         if a.audit:
             env["WARP_Q4_AUDIT_COPY"] = "1"
+        if a.stage_times:
+            env["WARP_Q4_STAGE_TIMES"] = "1"
         cmd = [
             a.exe,
             "--model",
@@ -204,6 +209,12 @@ def main():
             env.update(WARP_Q4_PROBE_MV=str(a.probe_pairs))
             cmd.extend(["--probe", a.probe, "-n", "97"])
         for task in tasks:
+            if task == "mixed":
+                from pi_depth import mixed_source
+                source = mixed_source()
+                text = "\n".join(s[:1900] for s in source.split("\n--- ")[1:7])
+                cmd.extend(["--qwen4-prompt", text + "\nExplain how the worker handles a coding request."])
+                continue
             if task == "registry":
                 text = "".join(f"    'route_{i:06}': ({(i*37+11)%997}, {(i*953+153)%10007}),\n" for i in range(140))
                 cmd.extend(["--qwen4-prompt", "ROUTES = {\n"+text+"}\nWrite a Python lookup function for this mapping."])

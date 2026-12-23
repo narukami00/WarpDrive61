@@ -657,8 +657,9 @@ struct MaskedJob {
     split: usize,  // threads per miss expert (1, 2, or 4)
     active: usize, // total active threads (count * split, <= n)
     out_ptr: *mut f32,
-    phase: [AtomicUsize; 2],
-    q_ready: [AtomicBool; 2],
+    phase: [AtomicUsize; 4],
+    q_ready: [AtomicBool; 4],
+    pairs: bool,
     timing: Option<Arc<WorkerTiming>>,
 }
 #[cfg(feature = "qwen4")]
@@ -668,21 +669,21 @@ unsafe impl Sync for MaskedJob {}
 
 #[cfg(feature = "qwen4")]
 struct SplitBuf {
-    gate: [[f32; 512]; 2],
-    up: [[f32; 512]; 2],
-    hidden: [[Block; 2]; 2],
+    gate: [[f32; 512]; 4],
+    up: [[f32; 512]; 4],
+    hidden: [[Block; 2]; 4],
 }
 #[cfg(feature = "qwen4")]
 impl SplitBuf {
     fn new() -> Self {
         Self {
-            gate: [[0.; 512]; 2],
-            up: [[0.; 512]; 2],
+            gate: [[0.; 512]; 4],
+            up: [[0.; 512]; 4],
             hidden: [[Block {
                 q: [0; 256],
                 sum: [0; 16],
                 d: 0.,
-            }; 2]; 2],
+            }; 2]; 4],
         }
     }
 }
@@ -737,7 +738,7 @@ fn work_masked(job: &MaskedJob, map: &Map, split_buf: &UnsafeCell<SplitBuf>, lan
             }
         }
     } else {
-        // Row-parallel splitting: job.count in {1, 2}, job.split in {2, 4} (total active <= 4).
+        // At most four concurrent expert pairs, or four lanes for a single miss.
         let exp_slot = lane / job.split;
         let sub = lane % job.split;
         let h = job.ranks[exp_slot] as usize;
@@ -748,11 +749,11 @@ fn work_masked(job: &MaskedJob, map: &Map, split_buf: &UnsafeCell<SplitBuf>, lan
         let (g_slice, u_slice) = unsafe {
             (
                 std::slice::from_raw_parts_mut(
-                    (*sb).gate[exp_slot].as_mut_ptr().add(gu_start),
+                    std::ptr::addr_of_mut!((*sb).gate[exp_slot]).cast::<f32>().add(gu_start),
                     gu_chunk,
                 ),
                 std::slice::from_raw_parts_mut(
-                    (*sb).up[exp_slot].as_mut_ptr().add(gu_start),
+                    std::ptr::addr_of_mut!((*sb).up[exp_slot]).cast::<f32>().add(gu_start),
                     gu_chunk,
                 ),
             )
@@ -774,9 +775,15 @@ fn work_masked(job: &MaskedJob, map: &Map, split_buf: &UnsafeCell<SplitBuf>, lan
         for i in 0..gu_chunk {
             g_slice[i] = g_slice[i] / (1. + (-g_slice[i]).exp()) * u_slice[i];
         }
-        // Micro-barrier among the `job.split` threads (2 or 4 threads on physical cores).
-        let arrived = job.phase[exp_slot].fetch_add(1, Ordering::AcqRel) + 1;
-        if sub == 0 {
+        // Each half owns exactly one independent 256-element quantization
+        // block. Publish both blocks before either lane reads the pair.
+        let local = job.pairs && job.split == 2;
+        if local {
+            let [block] = quant_fixed::<1>(g_slice);
+            unsafe { std::ptr::addr_of_mut!((*sb).hidden[exp_slot][sub]).write(block) };
+        }
+        job.phase[exp_slot].fetch_add(1, Ordering::AcqRel);
+        if local || sub == 0 {
             let mut spins = 0u32;
             while job.phase[exp_slot].load(Ordering::Acquire) < job.split {
                 if spins < 8192 {
@@ -786,12 +793,13 @@ fn work_masked(job: &MaskedJob, map: &Map, split_buf: &UnsafeCell<SplitBuf>, lan
                     thread::yield_now();
                 }
             }
-            unsafe {
-                (*sb).hidden[exp_slot] = quant_fixed::<2>(&(*sb).gate[exp_slot]);
+            if !local {
+                unsafe {
+                    (*sb).hidden[exp_slot] = quant_fixed::<2>(&(*sb).gate[exp_slot]);
+                }
+                job.q_ready[exp_slot].store(true, Ordering::Release);
             }
-            job.q_ready[exp_slot].store(true, Ordering::Release);
         } else {
-            let _ = arrived;
             let mut spins = 0u32;
             while !job.q_ready[exp_slot].load(Ordering::Acquire) {
                 if spins < 8192 {
@@ -942,6 +950,8 @@ pub struct Pool {
     wide: bool,
     #[cfg(feature = "qwen4")]
     pub(crate) direct_misses: bool,
+    #[cfg(feature = "qwen4")]
+    pub(crate) pairs: bool,
     #[cfg(all(test, feature = "qwen4"))]
     adjacent_groups: bool,
     shared: Arc<Shared>,
@@ -963,7 +973,7 @@ impl Drop for Pool {
 }
 impl Pool {
     #[cfg(feature = "qwen4")]
-    pub(crate) fn set_bench_width(&mut self, wide: bool) {
+    pub(crate) fn set_group_width(&mut self, wide: bool) {
         self.wide = wide;
     }
 
@@ -1069,6 +1079,8 @@ impl Pool {
             prefetch: _MM_HINT_T0,
             #[cfg(feature = "qwen4")]
             direct_misses: std::env::var_os("WARP_Q4_DIRECT_MISSES").is_some(),
+            #[cfg(feature = "qwen4")]
+            pairs: std::env::var("WARP_Q4_PAIR_RANKS").as_deref() == Ok("1"),
             #[cfg(all(test, feature = "qwen4"))]
             adjacent_groups: false,
             #[cfg(feature = "qwen4")]
@@ -1586,8 +1598,8 @@ impl Pool {
             (4, 4)
         } else if count == 1 && n >= 2 {
             (2, 2)
-        } else if count == 2 && n >= 4 {
-            (2, 4)
+        } else if (count == 2 || self.pairs) && 2 * count <= n {
+            (2, 2 * count)
         } else {
             (1, count.min(n))
         };
@@ -1605,8 +1617,9 @@ impl Pool {
                 split,
                 active,
                 out_ptr: out.as_mut_ptr().cast::<f32>(),
-                phase: [AtomicUsize::new(0), AtomicUsize::new(0)],
-                q_ready: [AtomicBool::new(false), AtomicBool::new(false)],
+                phase: std::array::from_fn(|_| AtomicUsize::new(0)),
+                q_ready: std::array::from_fn(|_| AtomicBool::new(false)),
+                pairs: self.pairs,
                 timing: timing.clone(),
             });
         }

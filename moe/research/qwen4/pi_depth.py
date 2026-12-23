@@ -58,6 +58,20 @@ def fixture(agent, size, seed):
     )
 
 
+def mixed_source():
+    """Fixed public source snapshot, independent of local edits and Pi session files."""
+    files = [
+        "src/worker.rs", "server.py", "ui/work.js", "src/worker/cache.rs",
+        "ui/work.css", "warp-pi.mjs", "src/qwen4/decode/hot.rs", "chat.py",
+        "ui/work.html", "src/token.rs", "src/gguf.rs",
+    ]
+    return "".join(
+        f"\n--- {name} ---\n"
+        + subprocess.check_output(["git", "show", f"02e8ad7:moe/{name}"], cwd=ROOT).decode()
+        for name in files
+    )
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", type=Path, required=True)
@@ -65,6 +79,7 @@ def main():
     ap.add_argument("--depths", default="30000,50000,100000")
     ap.add_argument("--batch", type=int, default=128)
     ap.add_argument("--gpu", type=int, default=1)
+    ap.add_argument("--mixed", action="store_true", help="One cold Build turn over real project sources")
     ap.add_argument("--exe", type=Path)
     ap.add_argument(
         "--revisit",
@@ -120,11 +135,12 @@ def main():
                 first = round(time.monotonic() - t0, 3)
             emit(delta)
 
-        result = original(body, tools, send, tick)
-        row = {k: v for k, v in agent.last.items() if k != "thought"}
-        row.update(wall=round(time.monotonic() - t0, 3), first_visible=first)
-        samples.append(row)
-        return result
+        try:
+            return original(body, tools, send, tick)
+        finally:
+            row = {k: v for k, v in agent.last.items() if k != "thought"}
+            row.update(wall=round(time.monotonic() - t0, 3), first_visible=first)
+            samples.append(row)
 
     agent.run = timed
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -134,8 +150,8 @@ def main():
             mode="build",
             allowed=[filename],
             requirements=[],
-            budget=64,
-            tokens=640,
+            budget=256 if args.mixed else 64,
+            tokens=1024 if args.mixed else 640,
             webEntry="",
         )
         cmd, env = workbench.command(
@@ -178,6 +194,8 @@ def main():
                 continue
             if event.get("type") == "tool_execution_end":
                 events.append([event.get("toolName"), event.get("isError")])
+            if event.get("type") == "message_end" and event["message"].get("errorMessage"):
+                print("PI ERROR", ascii(event["message"]["errorMessage"][:500]), flush=True)
         file = p.draft / filename
         content = file.read_text(encoding="utf8") if file.is_file() else ""
         row = dict(
@@ -190,7 +208,7 @@ def main():
         )
         with (root / "metrics.jsonl").open("a", encoding="utf8") as f:
             f.write(json.dumps(row) + "\n")
-        print("PI END", label, proc.returncode, events, repr(content[:200]), flush=True)
+        print("PI END", label, proc.returncode, events, ascii(content[:200]), flush=True)
         if not samples or proc.returncode:
             raise RuntimeError(f"Pi failure, inspect {log}")
         return samples[-1]["prompt"] + samples[-1]["generated"]
@@ -200,6 +218,23 @@ def main():
             time.sleep(0.2)
         assert agent.status == "ready"
         a, b = project(root, "registry"), project(root, "release")
+        if args.mixed:
+            run(
+                a, "mixed",
+                "Use write to create cache_stats.py containing only a Python function "
+                "def fresh_tokens(usage): that returns the number of uncached input tokens. "
+                "Use the OpenAI usage fields in the attached server.py. Missing counts mean zero. "
+                "Clamp negative results to zero. No imports. Reply briefly.",
+                "cache_stats.py", mixed_source(),
+            )
+            s = samples[0]
+            print("MIXED", s["prompt"], s["cached"], s["prompt"] / s["prefill_s"],
+                  s["tok_s"], flush=True)
+            assert s["cached"] == 0 and s["prompt"] >= 45000 and not s.get("tool_error")
+            assert any(f.name == "fresh_tokens" for f in ast.parse(
+                (a.draft / "cache_stats.py").read_text(encoding="utf8")
+            ).body if isinstance(f, ast.FunctionDef))
+            return
         if args.revisit:
             depth = args.revisit
             name = f"route_{depth}.py"

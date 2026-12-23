@@ -2,6 +2,63 @@
 
 Run from the repository's `moe` directory on the `moe` branch. Keep generated logs and local models out of Git. The UI server and test worker share the GPU. Run only one inference worker at a time.
 
+## 23 December, sustained mixed-source prefill
+
+The targets are 300 cold input tok/s and 50 ordinary greedy output tok/s. Use one 65,536-position reservation for quick iteration. Only expand the context sweep after a reproducible win. The live test uses the P4000, Huihui Q4_K_S, one permanently resident GPU expert layer, eight CPU threads, automatic hot experts, no vision and an empty prefix cache.
+
+### Worker settings
+
+Automatic text batches start at up to 128 positions while the GPU fills its first 1,536 expert slots, then grow to 512. A fixed 512 from the first token delayed admission and lost to 256 on the short mixed sample (142.51 vs 149.59 tok/s). The two stages now share projection and attention scratch. Only the boundary values and the current expert products need to survive the next route. A 512-row batch still uses a 257 MiB workspace and at most 256 rows of sparse selection scratch. Image positions and non-pipelined execution subdivide batches into stages of at most 256 rows. Explicit batch settings are ceilings.
+
+At 512 the worker also groups up to eight CPU routes through the same expert. Use `WARP_Q4_WIDE=0` to limit groups to four. Batch 256 with `WARP_Q4_RAMP=0` and `WARP_Q4_WIDE=0` reproduces the previous schedule. Set `WARP_Q4_STAGE_TIMES=1` to log host stage times in microseconds. The masked CPU time excludes fully cold layers. The upload column includes waiting on the GPU stream. These are overlapping CPU/GPU operations, so the columns do not measure device utilization.
+
+### Live Pi Build result
+
+Pi 1.8.0 ran one cold task against the local Work extension. It received 55,222 input positions, reused zero, and wrote `cache_stats.py` using the server's OpenAI usage fields. The unedited function passed eight separate input checks after inspection. It covered missing fields, partial hits, a cache count above the prompt count and the real follow-up numbers. These checks were manual bench validation, separate from the script's AST check.
+
+| Step | Prefill | Generated | Ordinary decode |
+|---|---:|---:|---:|
+| Initial write | 330.848 s, **166.91 tok/s** | 207 | 22.91 tok/s |
+| After write | 0.761 s, 55,429 of 55,495 positions reused | 70 | 23.21 tok/s |
+
+The full Pi process took 345.604 s. Loading the model took another 10.8 s on a warm Windows file cache. An idle-priority Rust build overlapped part of the run. The earlier 256-row attempt reached 51,898 of 55,221 positions at the 330-second progress tick, then failed during tool handling. Logging a Unicode arrow to a redirected legacy console masked the tool error. The server now omits private reasoning from this error log and escapes non-ASCII text. The successful run used a 256-token reasoning allowance and 1,024 output limit, increased from 64 and 640. The earlier run lacks a completed prefill record and is excluded from paired comparisons.
+
+Host stage instrumentation covered 309.8 s of the first prompt. Masked CPU expert work occupied 88.7% of those intervals, including time overlapping GPU work. Scheduled CPU expert reads averaged 63.07 MiB per input token. They rose from 57.55 MiB/token at positions 10,036–30,356 to 67.45 at 30,356–50,144. The remaining opportunity is to reduce repeated CPU weight reads across groups of routes, particularly as the KV cache reclaims expert slots. Keep the mixed workload fixed while testing it.
+
+### Short comparisons
+
+Each pass resets expert residency and KV. The sweep checks the live recurrent state, logits, attention keys and values, pooled keys, token history and greedy IDs. Single pairs are directional. Estimated bytes count scheduled compressed weight groups and can differ from actual DRAM reads.
+
+| Input and change | Control → trial input tok/s | Scheduled CPU MiB/token | Greedy tok/s |
+|---|---:|---:|---:|
+| 3,376 mixed tokens, 256 → 128 then 512, groups of four | 148.92 → 167.81 | 98.07 → 82.84 | 22.39 → 22.31 |
+| 1,689 Python tokens, 256 → 128 then 256 | 134.46 → 143.40 | 111.86 → 100.52 | 23.00 → 23.98 |
+| 1,689 Python tokens, 256 → 128 then 512, groups of eight, first pair | 126.07 → 141.72 | 111.56 → 75.05 | 23.14 → 23.39 |
+| Same Python test, reversed order | 118.39 → 138.68 | 112.10 → 74.96 | 21.66 → 20.81 |
+| 1,689 Python tokens, 512, groups of four → eight | 119.87 → 127.84 | 119.69 → 89.11 | 7 steps, omitted |
+| 1,689 Python tokens, direct rank packing at 512 | 123.81 → 117.81 | 120.13 → 120.35 | 7 steps, omitted |
+
+Do not add percentages across tests. The microbenchmark for replacing Q5 high-bit comparisons with shifts also failed to improve the four-route kernel. Keep the original unpacking.
+
+The separate `ranks` test distributes up to four uncached experts to pairs of CPU threads during ordinary generation. Each thread quantizes one 256-element block before the pair synchronizes. The pinned code prompt matched the reference 64 IDs. Excluding warmup, two pairs gave 23.75 → 23.85 tok/s over 126 steps per side and one win. Keep `WARP_Q4_PAIR_RANKS=1` experimental. Short decode samples varied in both directions and a low-priority build overlapped some measurements. No demonstrated ordinary generation speedup.
+
+### Reproduce
+
+Set the shard environment variables as below. Use an idle GPU and a new private directory for each live run. `--mixed` concatenates eleven complete Rust, Python, HTML, CSS and JavaScript files from commit `02e8ad7`. Pi attaches the source and writes a Python helper for uncached input counts. Inspect the result separately from the timing. The benchmark parses the file without executing it.
+
+```powershell
+$run = "target/mixed-" + (Get-Date -Format yyyyMMdd-HHmmss)
+New-Item -ItemType Directory -Path $run | Out-Null
+$env:WARP_Q4_CACHE_DIR = Join-Path (Resolve-Path $run) 'cache'
+$env:WARP_Q4_CACHE_MIB = '0'
+$env:WARP_Q4_HOT_MIB = 'auto'
+$env:WARP_Q4_VERIFY = '1'
+$env:WARP_Q4_STAGE_TIMES = '1'
+python -B research/qwen4/sweep.py --ctx 65536 --gpu 1 --stage-times --log "$run/short.log" mixed:rise:1:48:512 source:ramp:1:40:256
+python -B research/qwen4/sweep.py --ctx 65536 --gpu 1 --stage-times --log "$run/ranks.log" code:ranks:3:64:256 source:rise8:2:40:512
+python -X utf8 -B -u research/qwen4/pi_depth.py --root "$run/project" --ctx 65536 --gpu 1 --batch 512 --mixed --exe target/qwen4-build/release/warp-moe.exe
+```
+
 ## 23 December, cold prefill and switch recovery
 
 Qwen4 workers now default to batch 256 when set to automatic. A large text batch runs in two causal halves. While the CPU processes the current expert misses, the GPU prepares the next half's attention and routing. Shared GPU scratch is ordered on a single stream, with separate live activations for the two halves. Small requests, profiling and multimodal position batches retain the single-stage path. Captured single-token decode graphs are unchanged.

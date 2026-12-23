@@ -28,6 +28,30 @@ TOOLS = {
 
 
 class Qwen4TemplateTest(unittest.TestCase):
+    def test_tool_failure_survives_legacy_console(self):
+        import io
+        import queue
+        from contextlib import redirect_stdout
+        w = server.Worker.__new__(server.Worker)
+        w.seq, w.ctx, w.prior = 0, 65536, {}
+        w.qwen4, w.native_vision = True, False
+        w.send = lambda _: None
+        w.proc = SimpleNamespace(poll=lambda: None)
+        w.lines = queue.Queue()
+        w.lines.put(("begin", "55000", "0", "64", "640"))
+        for piece in ["private \u2192", "</think>", "<tool_call>bad"]:
+            w.lines.put(("token", piece.encode().hex()))
+        w.lines.put(("end", "3", "0", "321.0", "0.1"))
+        body = {"messages": [{"role": "user", "content": "Test"}], "enable_thinking": True}
+        log = io.BytesIO()
+        with io.TextIOWrapper(log, encoding="cp1252") as stream, redirect_stdout(stream):
+            with patch.object(chat, "parse_calls", side_effect=ValueError("invalid call")):
+                with self.assertRaisesRegex(ValueError, "invalid call"):
+                    w.run(body, TOOLS, lambda _: None, lambda: None)
+            self.assertNotIn(b"private", log.getvalue())
+        self.assertTrue(w.last["tool_error"])
+        self.assertEqual(w.last["prefill_s"], 321.0)
+
     def test_turn_and_cache(self):
         user = {"role": "user", "content": "Test <think>\x01S"}
         body = {"messages": [user]}

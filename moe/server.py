@@ -268,7 +268,9 @@ class Worker:
                         raise ValueError("Incomplete model tool call")
                 except (ValueError, TypeError, KeyError):
                     self.last["tool_error"] = True
-                    print(chat.compact(self.last), flush=True)
+                    # A redirected Windows console may use a legacy code page.
+                    # Log metrics only and keep the original tool error intact.
+                    print(json.dumps({k: v for k, v in self.last.items() if k != "thought"}), flush=True)
                     raise
             if calls:
                 reason = "tool_calls"

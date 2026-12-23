@@ -15,6 +15,24 @@ class SweepTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.log = Path(directory.name) / "test.log"
 
+    def test_single_cold_pair(self):
+        job = "0:span:1:4:512"
+        self.log.write_text(f"job={job}\n" + "".join(
+            f"trial=0 candidate={side} chunk={batch}\n"
+            "Checked 10 prompt state words\n"
+            f"batch={batch} CPU expert weight estimate=75.00 MiB/token\n"
+            "ids=[1, 2, 3]\n"
+            f"prompt 400 in {sec}.000s (x); decode 2 in 0.100s (x)\n"
+            "Checked 20 prompt state words\n"
+            for side, batch, sec in [("false", 256, 4), ("true", 512, 2)]
+        ), encoding="utf8")
+        stream = io.StringIO()
+        with redirect_stdout(stream):
+            sweep.report(self.log, ["mixed"], [job], False)
+        self.assertIn("single pair, no warmup", stream.getvalue())
+        self.assertIn("control PP 100.0", stream.getvalue())
+        self.assertIn("candidate PP 200.0", stream.getvalue())
+
     def test_warm_pairs_only(self):
         job = "0:mv:3:32:128"
         text = f"job={job}\n"

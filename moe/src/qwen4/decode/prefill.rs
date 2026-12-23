@@ -2,7 +2,14 @@
 //! intact so a chunk can be followed by either another chunk or decode.
 use super::*;
 
-pub(super) const MAX_BATCH: usize = 256;
+pub(super) const MAX_STAGE: usize = 256;
+pub(super) const MAX_BATCH: usize = MAX_STAGE * 2;
+
+// A single stage always fits one MiB per row. A pipelined batch keeps
+// just the boundary values for both stages, plus one shared scratch area.
+pub(super) fn scratch_mib(rows: usize) -> usize {
+    rows.min(MAX_STAGE)
+}
 // q4_make_tiles8 emits ceil(routes / 8) tiles per nonempty expert.
 // CPU layers already have the exact same routing rows as the GPU queue.
 fn hot_tiles(selected: &[f32], present: &[u64]) -> u32 {
@@ -46,9 +53,9 @@ impl Workspace {
         // One MiB per row covers the 33-tile attention scratch plus all
         // activations. Reserve another MiB for history and alignment.
         let available = (g.free() >> 20).saturating_sub(97);
-        let capacity = requested.min(available);
+        let capacity = if available >= MAX_STAGE { requested } else { requested.min(available) };
         let bytes = if capacity > 1 {
-            (capacity + 1) << 20
+            (scratch_mib(capacity) + 1) << 20
         } else {
             0
         };
@@ -67,9 +74,26 @@ impl Workspace {
 }
 
 impl Runner {
+    // Fill hot slots early. A first 512-row batch otherwise runs entirely
+    // on CPU experts and delays the first upload until all 512 are done.
+    pub(super) fn worker_batch(&self, cap: usize) -> usize {
+        if self.ramp && self.hot.as_ref().is_some_and(|h| {
+            h.burst_uploads > 0 && h.resident() < h.cap.min(1536)
+        }) {
+            cap.min(128)
+        } else {
+            cap
+        }
+    }
+
     pub(super) fn prompt(&mut self, ids: &[u32], rows: &[f32], batch: usize) -> usize {
         assert_eq!(rows.len(), ids.len() * 2048);
         let batch = batch.min(self.workspace.capacity);
+        let batch = if self.pipeline && self.mpos == self.at && self.profile.is_none() {
+            batch
+        } else {
+            batch.min(MAX_STAGE)
+        };
         let mut bytes = 0;
         if batch == 1 {
             for (&id, ple) in ids.iter().zip(rows.chunks_exact(2048)) {
@@ -116,7 +140,7 @@ impl Runner {
         assert_eq!(rows.len(), ids.len() * 2048);
         assert_eq!(pos3.len(), ids.len());
         assert_eq!(embds.len(), ids.len());
-        let batch = batch.min(self.workspace.capacity).max(1);
+        let batch = batch.min(self.workspace.capacity).clamp(1, MAX_STAGE);
         let mut bytes = 0;
         let total_chunks = ids.len().div_ceil(batch);
         for (idx, start) in (0..ids.len()).step_by(batch).enumerate() {
@@ -150,6 +174,17 @@ impl Runner {
             hot.reserve_kv(&self.g, self.at + n);
         }
         let b = n as u32;
+        let timed = std::env::var_os("WARP_Q4_STAGE_TIMES").is_some();
+        let begin = timed.then(Instant::now);
+        let (mut wait, mut cpu, mut send, mut misses) = (0u128, 0u128, 0u128, 0usize);
+        let prof = self.profile.is_some();
+        let lanes = if self.pipeline && n >= 128 && pos3.is_none() && !prof {
+            2
+        } else {
+            1
+        };
+        let width = n.div_ceil(lanes);
+        assert!(width <= MAX_STAGE);
         let mut next = self.workspace.base;
         let mut alloc = |width: usize| {
             let p = next;
@@ -157,37 +192,48 @@ impl Runner {
             p
         };
         let streams = alloc(8192);
+        let inject = alloc(4);
+        let norm = alloc(2064);
+        let out = alloc(2048);
+        let sum = alloc(2048);
+        let ple_input = alloc(2048);
+        // The next route can run before the CPU ranks are merged. Keep
+        // expert products, queues and shared gate outside its scratch.
+        let mut alloc = |cols: usize| {
+            let p = next;
+            next += (cols * width * 4).next_multiple_of(256) as u64;
+            p
+        };
+        let share = alloc(1);
+        let expert = alloc(40 * 1024);
+        let qkv = alloc(8192);
+        let temp = alloc(4096);
+        let att = alloc(4096);
+        // Attention reads norm, temp and cached keys, then merges into
+        // att using qkv. The projection scratch is dead during this interval.
+        let partial = alloc(0);
         let xn = alloc(8192);
         let gate = alloc(8192);
         let low = alloc(260);
         let act = alloc(256);
-        let inject = alloc(4);
-        let norm = alloc(2064);
         let packed = alloc(2560);
         let fused = alloc(12288);
-        let qkv = alloc(8192);
         let z = alloc(4096);
         let ba = alloc(64);
         let beta = alloc(32);
         let alpha = alloc(32);
-        let temp = alloc(4096);
-        let att = alloc(4096);
         let k = alloc(512);
         let v = alloc(512);
-        let out = alloc(2048);
         let route = alloc(256);
-        let share = alloc(1);
         let eg = alloc(4096);
         let eu = alloc(4096);
-        let sum = alloc(2048);
-        let partial = alloc(33 * 16 * 258);
-        let ple_input = alloc(2048);
         let padded = alloc(8192);
         // Reserve nine additional rows at the end of the padded allocation.
         let history_bytes = 9 * 8192 * 4;
-        assert!(next + history_bytes as u64 <= self.workspace.base + (((n + 1) << 20) as u64));
+        let end = (next + history_bytes as u64).max(partial + (width * 33 * 16 * 258 * 4) as u64);
+        let limit = ((scratch_mib(n) + 1) << 20).min(self.workspace.bytes);
+        assert!(end <= self.workspace.base + limit as u64);
         let mut host = vec![0.; n * 2064];
-        let prof = self.profile.is_some();
         let t_emb = prof.then(Instant::now);
         if let Some(ov) = embds {
             for ((&id, maybe_e), row) in tokens
@@ -248,12 +294,6 @@ impl Runner {
         // current half. Each layer still sees rows in the original order.
         // Multimodal positions, profiler events and small batches keep
         // the single-stage path.
-        let lanes = if self.pipeline && n >= 128 && mrope.is_none() && !prof {
-            2
-        } else {
-            1
-        };
-        let width = n.div_ceil(lanes);
         if lanes == 2 {
             g.floats(self.pos3_gpu, &[(self.at + width) as f32, (self.mpos + width) as f32]);
         }
@@ -267,7 +307,7 @@ impl Runner {
             (
                 step / lanes, start, rows, rows as u32, streams + offset(8192),
                 x, x + (rows * 2048 * 4) as u64, out + offset(2048),
-                inject + offset(4), partial + offset(33 * 16 * 258),
+                inject + offset(4),
             )
         };
         g.launch("q4_expand_rows", 32, b, 256, &mut [sum, streams]);
@@ -289,7 +329,7 @@ impl Runner {
             );
         };
         let route_stage = |g: &mut Gpu, step: usize| {
-            let (i, start, n, b, streams, norm, ids, out, inject, partial) = lane(step);
+            let (i, start, n, b, streams, norm, ids, out, inject) = lane(step);
             let position = if start == 0 { self.pos } else { self.pos3_gpu };
             let ple_input = ple_input + (start * 2048 * 4) as u64;
             let linear = (i - i / 4) as u64;
@@ -479,7 +519,7 @@ impl Runner {
             launch!("route", 1, b, 256, route, ids);
         };
         for step in 0..40 * lanes {
-            let (i, _, n, b, streams, norm, ids, out, inject, partial) = lane(step);
+            let (i, _, n, b, streams, norm, ids, out, inject) = lane(step);
             let host = &mut host[..n * 2064];
             if i == self.cpu_layers && prof {
                 let p = self.profile.as_mut().unwrap();
@@ -512,7 +552,9 @@ impl Runner {
                 if let Some(p) = self.profile.as_mut() {
                     g.record(&p.pp_b);
                 }
+                let start = timed.then(Instant::now);
                 g.read(norm, host);
+                if let Some(t) = start { wait += t.elapsed().as_micros(); }
                 if let Some(hot) = self.hot.as_mut() {
                     hot.publish_ready(g);
                 }
@@ -558,8 +600,8 @@ impl Runner {
                     }
                 }
                 if hot_grid > 0 {
-                    // Launch GPU hot-cache grouped DP4A experts BEFORE CPU misses so they overlap 100%!
-                    let hot_q = partial;
+                    // Launch resident GPU experts before dispatching CPU misses.
+                    let hot_q = expert;
                     let hot_h = hot_q + (n * 2560).next_multiple_of(256) as u64;
                     let ex = hot_h + (n * 8 * 640).next_multiple_of(256) as u64;
                     let cpu_miss_gpu = ex + (n * 8 * 2048 * 4).next_multiple_of(256) as u64;
@@ -567,6 +609,7 @@ impl Runner {
                     let counts = queues + (256 * n * 4).next_multiple_of(256) as u64;
                     let tiles = counts + 1024;
                     let slot_map_gpu = tiles + ((8 * n + 256) * 8).next_multiple_of(256) as u64;
+                    assert!(slot_map_gpu + (8 * n * 4) as u64 <= qkv);
                     g.clear(counts, 256);
                     g.clear(tiles, 1);
                     launch!("q4_hot_quant_rows", 8, b, 256, norm, hot_q);
@@ -633,6 +676,7 @@ impl Runner {
                     enqueue_next(g);
                     let pres = self.hot.as_ref().unwrap().present_layer(i);
                     let mut sample_opt = self.profile.as_ref().map(|_| crate::expert::BatchSample::default());
+                    let start = timed.then(Instant::now);
                     let (bytes, miss_slots, slot_map, cpu_miss) = self.pool.batch_masked_ranks(
                         self.weights.experts[i],
                         x,
@@ -640,6 +684,8 @@ impl Runner {
                         pres,
                         sample_opt.as_mut(),
                     );
+                    if let Some(t) = start { cpu += t.elapsed().as_micros(); }
+                    misses += miss_slots;
                     traffic += bytes;
                     if let (Some(p), Some(s)) = (self.profile.as_mut(), sample_opt) {
                         p.add_batch(i, s);
@@ -651,10 +697,12 @@ impl Runner {
                     let map_bytes = unsafe {
                         std::slice::from_raw_parts(slot_map.as_ptr().cast::<u8>(), slot_map.len() * 4)
                     };
+                    let send_start = timed.then(Instant::now);
                     g.upload(slot_map_gpu, map_bytes);
                     if miss_slots > 0 {
                         g.floats(cpu_miss_gpu, cpu_miss);
                     }
+                    if let Some(t) = send_start { send += t.elapsed().as_micros(); }
                     launch!(
                         "q4_merge_hot_prefill",
                         8,
@@ -711,7 +759,7 @@ impl Runner {
             } else {
                 // Attention scratch is no longer live. Keep the same FP32
                 // expert products and rank order as single-token generation.
-                let ex = partial;
+                let ex = expert;
                 if self.fast_experts {
                     let queues = ex + (n * 8 * 2048 * 4) as u64;
                     let counts = queues + (256 * n * 4).next_multiple_of(256) as u64;
@@ -813,6 +861,9 @@ impl Runner {
                     [(self.mpos + idx as usize) as i32; 3]
                 };
             }
+        }
+        if let Some(t) = begin {
+            eprintln!("stage_us at={} n={n} total={} wait={wait} masked_cpu={cpu} send={send} misses={misses} scheduled_mib={}", self.at, t.elapsed().as_micros(), traffic >> 20);
         }
         self.at += n;
         traffic

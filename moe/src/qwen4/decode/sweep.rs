@@ -13,7 +13,7 @@ pub(super) fn worker_prompt(r: &mut Runner, ids: &[u32], batch: usize, pump: boo
     };
     while done < ids.len() {
         let span = if done < split { split } else { ids.len() } - done;
-        let n = span.div_ceil(span.div_ceil(batch));
+        let n = span.div_ceil(span.div_ceil(r.worker_batch(batch)));
         bytes += r.ingest_prompt(&ids[done..done + n], batch);
         done += n;
         if done == ids.len() {
@@ -32,6 +32,7 @@ pub(super) fn run(r: &mut Runner, prompts: &[Vec<u32>], plan: &str) {
     let mut graphs = std::mem::take(&mut r.lab_graphs);
     let defaults = (r.tight_tiles, r.ple_tiles, r.pool.direct_misses);
     let pipeline = r.pipeline;
+    let rank_pairs = r.pool.pairs;
     let hot_defaults = r.hot.as_ref().map(|h| (h.burst_uploads, h.publish_early));
     let modes = r.hot.as_ref().map(|h| (h.elastic, h.adaptive));
     let grouped = r.sparse.as_ref().is_some_and(|s| s.grouped_prefill);
@@ -55,7 +56,8 @@ pub(super) fn run(r: &mut Runner, prompts: &[Vec<u32>], plan: &str) {
                 && (2..=r.workspace.capacity).contains(&batch)
         );
         let variant = args[1];
-        let policy = matches!(
+        let paired = matches!(variant, "span" | "span8" | "pack" | "ramp" | "rise" | "rise8" | "ranks");
+        let policy = paired || matches!(
             variant,
             "elastic"
                 | "adaptive"
@@ -101,12 +103,12 @@ pub(super) fn run(r: &mut Runner, prompts: &[Vec<u32>], plan: &str) {
                     hot.reset_for_sweep(&r.g, burst);
                     let (elastic, adaptive) = modes.unwrap();
                     hot.elastic = if policy {
-                        candidate && !matches!(variant, "adaptive" | "gqa" | "pipe")
+                        paired || candidate && !matches!(variant, "adaptive" | "gqa" | "pipe")
                     } else {
                         elastic
                     };
                     hot.adaptive = if policy {
-                        candidate && !matches!(variant, "elastic" | "gqa" | "pipe")
+                        paired || candidate && !matches!(variant, "elastic" | "gqa" | "pipe")
                     } else {
                         adaptive
                     };
@@ -140,25 +142,29 @@ pub(super) fn run(r: &mut Runner, prompts: &[Vec<u32>], plan: &str) {
                 // Keep other toggles at production defaults for attribution.
                 if let Some(s) = r.sparse.as_mut() {
                     s.grouped_prefill = if policy {
-                        candidate && matches!(variant, "stack" | "gqa" | "joint")
+                        paired || candidate && matches!(variant, "stack" | "gqa" | "joint")
                     } else {
                         grouped
                     };
                 }
                 r.pipeline = if policy {
-                    candidate && matches!(variant, "pipe" | "overlap" | "joint")
+                    paired || candidate && matches!(variant, "pipe" | "overlap" | "joint")
                 } else {
                     pipeline
                 };
-                r.tight_tiles = matches!(variant, "tiles" | "lean" | "joint") && candidate;
+                r.tight_tiles = paired || matches!(variant, "tiles" | "lean" | "joint") && candidate;
                 r.ple_tiles = if variant == "ple" {
                     candidate
                 } else {
                     defaults.1
                 };
-                r.pool.direct_misses = variant == "direct" && candidate;
-                r.pool.set_bench_width(variant == "wide" && candidate);
-                let chunk = if matches!(
+                r.pool.direct_misses = matches!(variant, "direct" | "pack") && candidate;
+                r.pool.pairs = variant == "ranks" && candidate;
+                r.pool.set_group_width(matches!(variant, "wide" | "span8" | "rise8") && candidate);
+                r.ramp = matches!(variant, "ramp" | "rise" | "rise8") && candidate;
+                let chunk = if matches!(variant, "span" | "rise" | "rise8") && !candidate {
+                    256
+                } else if matches!(
                     variant,
                     "batch" | "bulk" | "lean" | "stack" | "pipe" | "overlap" | "joint"
                 ) && !candidate
@@ -210,12 +216,14 @@ pub(super) fn run(r: &mut Runner, prompts: &[Vec<u32>], plan: &str) {
     }
     r.lab_graphs = graphs;
     r.worker_sweep = None;
+    r.ramp = false;
+    r.pool.pairs = rank_pairs;
     r.pipeline = pipeline;
     if let Some(s) = r.sparse.as_mut() {
         s.grouped_prefill = grouped;
     }
     (r.tight_tiles, r.ple_tiles, r.pool.direct_misses) = defaults;
-    r.pool.set_bench_width(false);
+    r.pool.set_group_width(false);
     if let (Some(h), Some((burst, early))) = (&mut r.hot, hot_defaults) {
         h.reset_for_sweep(&r.g, burst);
         h.publish_early = early;

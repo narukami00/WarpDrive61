@@ -62,6 +62,7 @@ struct Runner {
     ple_prefetch: bool,
     tight_tiles: bool,
     pipeline: bool,
+    ramp: bool,
     ple_tiles: bool,
     copier: Option<copy::Copier>,
 }
@@ -93,7 +94,9 @@ fn build(
             .map(|(_, v)| (v.bytes as usize).next_multiple_of(256))
             .sum::<usize>()
     };
-    let reserve = ((270 + max_batch) << 20) + ctx * 20480 + Sparse::bytes(ctx, max_batch);
+    let stage_rows = max_batch.min(prefill::MAX_STAGE);
+    let reserve = ((270 + prefill::scratch_mib(max_batch)) << 20)
+        + ctx * 20480 + Sparse::bytes(ctx, stage_rows);
     let hot_cfg = std::env::var("WARP_Q4_HOT_MIB").ok();
     let hot_leftover = hot_cfg
         .as_deref()
@@ -235,7 +238,7 @@ fn build(
     let pool = Pool::new(model.body.clone(), threads);
     let recurrent = g.alloc(STATE * 4);
     let kv = g.alloc(ctx * 20480);
-    let sparse = (ctx > 2048).then(|| Sparse::new(&g, ctx, max_batch, wt));
+    let sparse = (ctx > 2048).then(|| Sparse::new(&g, ctx, stage_rows, wt));
     let ple_state = g.alloc(10 * 8192 * 4);
     let arena = g.alloc(8 << 20);
     let mut next = arena;
@@ -898,6 +901,7 @@ fn build(
         ple_prefetch,
         tight_tiles: std::env::var_os("WARP_Q4_TIGHT_TILES").is_some(),
         pipeline: std::env::var("WARP_Q4_PIPE_PP").as_deref() == Ok("1"),
+        ramp: false,
         ple_tiles: std::env::var("WARP_Q4_PLE_TILES").as_deref() != Ok("0"),
         copier: None,
     }
@@ -1427,7 +1431,7 @@ impl crate::worker::Backend for Runner {
         self.ctx
     }
     fn batch(&self) -> usize {
-        self.workspace.capacity
+        self.worker_batch(self.workspace.capacity)
     }
     fn vocab(&self) -> &crate::token::Tokenizer {
         &self.weights.vocab.0
@@ -1533,11 +1537,11 @@ pub fn run(
         !prompts.is_empty() || repeat == 1,
         "--repeat requires a prompt"
     );
-    // The HTTP/Pi worker can overlap two 128-row stages. Keep explicit
-    // batches and the independent CLI/probe controls reproducible.
+    // The HTTP/Pi worker can overlap two 256-row stages. Explicit sizes
+    // remain upper bounds and the offline CLI keeps its old default.
     let fast_worker =
         worker && !profile && std::env::var("WARP_Q4_FAST_PP").as_deref() != Ok("0");
-    let default_batch = [if fast_worker { 256 } else { 128 }];
+    let default_batch = [if fast_worker { prefill::MAX_BATCH } else { 128 }];
     let batches = if batches.is_empty() {
         &default_batch[..]
     } else {
@@ -1545,7 +1549,7 @@ pub fn run(
     };
     assert!(
         batches.iter().all(|b| (1..=prefill::MAX_BATCH).contains(b)),
-        "choose --batch 1 through 256"
+        "choose --batch 1 through 512"
     );
     assert!(
         batches.len() == 1 || !prompts.is_empty(),
@@ -1597,6 +1601,10 @@ pub fn run(
     if fast_worker {
         let enabled = |key: &str| std::env::var(key).as_deref() != Ok("0");
         runner.pipeline = runner.workspace.capacity >= 256 && enabled("WARP_Q4_PIPE_PP");
+        runner.ramp = runner.pipeline && enabled("WARP_Q4_RAMP");
+        if runner.pipeline && runner.workspace.capacity == prefill::MAX_BATCH {
+            runner.pool.set_group_width(enabled("WARP_Q4_WIDE"));
+        }
         runner.tight_tiles = enabled("WARP_Q4_TIGHT_TILES");
         if let Some(s) = &mut runner.sparse {
             s.grouped_prefill = enabled("WARP_Q4_GROUP_ATTN");

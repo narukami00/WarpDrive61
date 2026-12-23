@@ -279,8 +279,8 @@ $('modelSpec').textContent=modelName+(isQwen4?' · UD-Q4_K_S':' · Q4_K_XL')+' �
 if(isQwen4)document.addEventListener('DOMContentLoaded',()=>{
  const batch=$('engineBatch'),cache=$('engineCache')
  if(batch){
-  batch.max=256
-  batch.parentElement.querySelector('small').textContent='0 uses 128 · maximum 256'
+  batch.max=512
+  batch.parentElement.querySelector('small').textContent='0 adapts to the expert cache · maximum 512'
  }
  if(cache){cache.checked=false;cache.disabled=true;cache.closest('label').hidden=true}
 })

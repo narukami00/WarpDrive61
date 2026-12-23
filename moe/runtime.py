@@ -36,8 +36,8 @@ def validate(settings, qwen4=False):
     if any(type(settings[k]) is not bool for k in ("expert_cache", "lazy")):
         raise ValueError("Invalid switch")
     if qwen4:
-        if settings["batch"] > 256 or settings["expert_cache"]:
-            raise ValueError("Qwen4 requires batch 0–256 and expert cache off")
+        if settings["batch"] > 512 or settings["expert_cache"]:
+            raise ValueError("Qwen4 requires batch 0–512 and expert cache off")
         return dict(settings)
     batch = settings["batch"] or (5120 if settings["ctx"] > 8192 else 128)
     if settings["expert_cache"] and (settings["threads"] != 8 or batch < 192):

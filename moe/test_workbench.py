@@ -291,7 +291,9 @@ class LifecycleChecks(unittest.TestCase):
             self.assertEqual(
                 runtime.initial(SimpleNamespace(ctx=None, expert_cache=False)), cyber
             )
-            for invalid in [dict(q4, batch=257), dict(q4, expert_cache=True)]:
+            for size in [257, 384, 512]:
+                self.assertEqual(runtime.validate(dict(q4, batch=size), True)["batch"], size)
+            for invalid in [dict(q4, batch=513), dict(q4, expert_cache=True)]:
                 with self.assertRaises(ValueError):
                     runtime.validate(invalid, True)
 

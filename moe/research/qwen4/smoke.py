@@ -92,8 +92,8 @@ if __name__ == "__main__":
         help="generation cap including first token (>=64)",
     )
     args = cli.parse_args()
-    if not 1 <= args.batch <= 256:
-        cli.error("--batch must be between 1 and 256")
+    if not 1 <= args.batch <= 512:
+        cli.error("--batch must be between 1 and 512")
     if args.tokens < 64:
         cli.error("the coding check requires at least 64 tokens")
     if args.log:
