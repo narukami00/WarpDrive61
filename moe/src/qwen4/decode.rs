@@ -61,6 +61,7 @@ struct Runner {
     trace: Option<RouteTrace>,
     ple_prefetch: bool,
     tight_tiles: bool,
+    pipeline: bool,
     ple_tiles: bool,
     copier: Option<copy::Copier>,
 }
@@ -290,7 +291,7 @@ fn build(
     } else {
         0
     };
-    let hot = HotCache::new(&g, model.body.clone(), cpu, hot_budget);
+    let hot = HotCache::new(&g, model.body.clone(), cpu, hot_budget, kv, ctx);
     let compare_copy = compare && std::env::var_os("WARP_Q4_COMPARE_RANK_COPY").is_some();
     let range_copy = hot.is_some() && std::env::var_os("WARP_Q4_FULL_RANK_COPY").is_none();
     if compare_copy {
@@ -896,6 +897,7 @@ fn build(
         trace,
         ple_prefetch,
         tight_tiles: std::env::var_os("WARP_Q4_TIGHT_TILES").is_some(),
+        pipeline: std::env::var("WARP_Q4_PIPE_PP").as_deref() == Ok("1"),
         ple_tiles: std::env::var("WARP_Q4_PLE_TILES").as_deref() != Ok("0"),
         copier: None,
     }
@@ -940,6 +942,9 @@ impl Runner {
     }
     fn step(&mut self, id: u32, ple: &[f32], predict: bool) -> Option<u32> {
         assert!(self.at < self.ctx && id < 248320);
+        if let Some(hot) = &mut self.hot {
+            hot.reserve_kv(&self.g, self.at + 1);
+        }
         if self.profile.is_none() && self.trace.is_none() {
             let mut input = [0f32; 2052];
             let mut routed = [0f32; 2064];
@@ -1388,6 +1393,11 @@ impl crate::worker::Backend for Runner {
     fn restore(&mut self, state: &Self::Snapshot) {
         state.restore(self)
     }
+    fn reserve_restore(&mut self, at: usize) {
+        if let Some(hot) = &mut self.hot {
+            hot.reserve_kv(&self.g, at);
+        }
+    }
 
     fn read_state(
         &self,
@@ -1523,8 +1533,13 @@ pub fn run(
         !prompts.is_empty() || repeat == 1,
         "--repeat requires a prompt"
     );
+    // The HTTP/Pi worker can overlap two 128-row stages. Keep explicit
+    // batches and the independent CLI/probe controls reproducible.
+    let fast_worker =
+        worker && !profile && std::env::var("WARP_Q4_FAST_PP").as_deref() != Ok("0");
+    let default_batch = [if fast_worker { 256 } else { 128 }];
     let batches = if batches.is_empty() {
-        &[128][..]
+        &default_batch[..]
     } else {
         batches
     };
@@ -1579,6 +1594,29 @@ pub fn run(
         profile,
         sweep.is_some() || probe_mv,
     );
+    if fast_worker {
+        let enabled = |key: &str| std::env::var(key).as_deref() != Ok("0");
+        runner.pipeline = runner.workspace.capacity >= 256 && enabled("WARP_Q4_PIPE_PP");
+        runner.tight_tiles = enabled("WARP_Q4_TIGHT_TILES");
+        if let Some(s) = &mut runner.sparse {
+            s.grouped_prefill = enabled("WARP_Q4_GROUP_ATTN");
+        }
+        if let Some(h) = &mut runner.hot {
+            // An explicit MiB cap is an upper bound, even when KV is empty.
+            let auto = std::env::var("WARP_Q4_HOT_MIB")
+                .map_or(true, |s| s.eq_ignore_ascii_case("auto") || s.eq_ignore_ascii_case("leftover"));
+            h.elastic = auto && enabled("WARP_Q4_ELASTIC");
+            h.adaptive = enabled("WARP_Q4_ADAPTIVE");
+        }
+        eprintln!(
+            "Worker prefill: batch {}, pipeline={}, grouped attention={}, elastic={}, adaptive={}",
+            runner.workspace.capacity,
+            runner.pipeline,
+            runner.sparse.as_ref().is_some_and(|s| s.grouped_prefill),
+            runner.hot.as_ref().is_some_and(|h| h.elastic),
+            runner.hot.as_ref().is_some_and(|h| h.adaptive),
+        );
+    }
     if batches.len() > 1 {
         assert!(
             batches.iter().all(|&b| b <= runner.workspace.capacity),
@@ -2674,7 +2712,7 @@ fn pascal_hot_expert_parity() {
     }
 
     // End-to-end mixed hit/miss test using real HotCache + UploadStream + eval_masked + q4_finish_ffn_hot
-    let mut hc = HotCache::new(&g, weights.body.clone(), 40, 32 * hot::SLOT_BYTES).unwrap();
+    let mut hc = HotCache::new(&g, weights.body.clone(), 40, 32 * hot::SLOT_BYTES, 0, 0).unwrap();
     let streams_ref = g.alloc(8192 * 4);
     let streams_hot = g.alloc(8192 * 4);
     let cpu_in = g.alloc(2052 * 4);

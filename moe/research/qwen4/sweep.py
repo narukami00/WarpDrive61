@@ -162,14 +162,14 @@ def main():
     tasks, jobs = [], []
     for job in a.jobs:
         name, variant, pairs, cap, batch = job.split(":")
-        assert name in {"source", "code", "edit", "novel", "sparse", "echo"}
+        assert name in {"source", "code", "edit", "novel", "sparse", "echo", "registry"}
         if not (int(pairs) >= 1 and int(cap) >= 1 and 2 <= int(batch) <= 256):
             p.error("use positive pairs and tokens, batch 2..256")
         if variant.startswith("fill"):
             assert 1 <= int(variant[4:]) <= 512
         else:
             assert re.fullmatch(
-                r"direct|wide|batch|tiles|dma|grouped|worker|rapid|early|mv|ple|copy(?:[2-9]|[12]\d|3[0-2])",
+                r"direct|wide|batch|tiles|dma|grouped|worker|rapid|early|mv|ple|elastic|adaptive|reuse|bulk|lean|stack|gqa|pipe|overlap|joint|copy(?:[2-9]|[12]\d|3[0-2])",
                 variant,
             )
         if variant.startswith("copy"):
@@ -204,6 +204,10 @@ def main():
             env.update(WARP_Q4_PROBE_MV=str(a.probe_pairs))
             cmd.extend(["--probe", a.probe, "-n", "97"])
         for task in tasks:
+            if task == "registry":
+                text = "".join(f"    'route_{i:06}': ({(i*37+11)%997}, {(i*953+153)%10007}),\n" for i in range(140))
+                cmd.extend(["--qwen4-prompt", "ROUTES = {\n"+text+"}\nWrite a Python lookup function for this mapping."])
+                continue
             prompt = (
                 fixture(task)
                 if task != "source"

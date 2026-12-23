@@ -18,7 +18,8 @@ import server
 @contextmanager
 def start(ctx):
     args = SimpleNamespace(model=os.environ["WARP_TEST_Q4_HEADER"],
-        qwen4=os.environ["WARP_TEST_Q4_TABLE"], batch=128, threads=8, gpu=1,
+        qwen4=os.environ["WARP_TEST_Q4_TABLE"], batch=int(os.getenv("WARP_TEST_BATCH","128")),
+        threads=8, gpu=int(os.getenv("WARP_TEST_GPU","1")),
         ctx=ctx, lazy=False, expert_cache=False, log=deque(maxlen=64))
     t0 = time.monotonic()
     agent = server.Worker(args)

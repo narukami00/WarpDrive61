@@ -1119,13 +1119,15 @@ K q4_copy_head4(const u8* tiled,const float* x,float* out,int blocks,int count){
     q4_tiled_heads<4>(tiled,x,out,blocks,count);
 }
 
-// GQA-grouped single-token sparse/dense attention: reads each KV tile ONCE for all 8 query heads.
-// Grid: (tiles, 2), block: 64 threads. Identical partial layout to qsa_attention/attention.
-template<bool Sparse>
+// Read each KV tile once per group of eight query heads. Y encodes
+// [token, KV head] and output retains the original [token, query head].
+// Keep the single-token specialization for the captured decode graph.
+template<bool Sparse,bool Batched=false>
 D void q4_grouped_attn(const int* __restrict__ selected,const float* pos,const float* __restrict__ q,
                        const u16* __restrict__ cache,float* __restrict__ tmp){
     constexpr int N=256,NT=64;
-    int visible=(int)*pos+1;
+    int token=Batched?Y/2:0,head=Batched?Y%2:Y;
+    int visible=(int)*pos+token+1;
     bool indexed=Sparse && visible/4>512;
     int total=indexed?2048+visible%4:visible;
     int base=B*64;
@@ -1142,8 +1144,8 @@ D void q4_grouped_attn(const int* __restrict__ selected,const float* pos,const f
     for(int j=T/32;j<64;j+=NT/32){
         float scores[8]={};
         if(j<len){
-            int row=attn_row(selected,0,base+j,visible,indexed);
-            int p=(row*4+Y)*N;
+            int row=attn_row(selected,token,base+j,visible,indexed);
+            int p=(row*4+head)*N;
             #pragma unroll
             for(int m=0;m<8;m++){
                 float k=fp(__ldg(cache+p+m*32+W));
@@ -1170,8 +1172,8 @@ D void q4_grouped_attn(const int* __restrict__ selected,const float* pos,const f
     float acc[8][4]={};
     #pragma unroll 8
     for(int j=0;j<len;j++){
-        int row=attn_row(selected,0,base+j,visible,indexed);
-        const u16* v=cache+(row*4+2+Y)*N;
+        int row=attn_row(selected,token,base+j,visible,indexed);
+        const u16* v=cache+(row*4+2+head)*N;
         #pragma unroll
         for(int i=0;i<4;i++){
             float a=fp(__ldg(v+T+i*NT));
@@ -1191,6 +1193,12 @@ K q4_qsa_grouped(const float* pos,const float* q,const u16* kv,float* partial,co
 }
 K q4_attn_grouped(const float* pos,const float* q,const u16* kv,float* partial){
     q4_grouped_attn<false>(nullptr,pos,q,kv,partial);
+}
+K q4_qsa_batch(const float* pos,const float* q,const u16* kv,float* partial,const int* ids){
+    q4_grouped_attn<true,true>(ids,pos,q,kv,partial);
+}
+K q4_attn_batch(const float* pos,const float* q,const u16* kv,float* partial){
+    q4_grouped_attn<false,true>(nullptr,pos,q,kv,partial);
 }
 
 // ============================================================================

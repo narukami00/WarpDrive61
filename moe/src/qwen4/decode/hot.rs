@@ -18,6 +18,20 @@ pub(super) const SLOT_BYTES: usize = 1_900_544;
 const UP_OFF: u64 = 589_824;
 const DOWN_OFF: u64 = 1_179_648;
 const TOTAL_KEYS: usize = 40 * 256;
+const KV_STRIDE: usize = 2048;
+const KV_LAYERS: usize = 10;
+const ROWS: usize = SLOT_BYTES / KV_STRIDE;
+const _: () = assert!(SLOT_BYTES % KV_STRIDE == 0);
+
+// Slot 0 starts at the very end of layer 0, slot 1 at the end of
+// layer 1, etc. Valid slots are a prefix as the attention cache grows.
+fn tail_count(ctx: usize, live: usize) -> usize {
+    (ctx.saturating_sub(live) / ROWS) * KV_LAYERS
+}
+fn tail_offset(ctx: usize, slot: usize) -> usize {
+    let end = (slot % KV_LAYERS + 1) * ctx;
+    (end - (1 + slot / KV_LAYERS) * ROWS) * KV_STRIDE
+}
 
 struct UploadItem {
     dst: u64,
@@ -28,6 +42,14 @@ struct UploadItem {
 pub(super) struct HotCache {
     pub(super) device_table: u64,
     pool_base: u64,
+    fixed: usize,
+    kv: u64,
+    ctx: usize,
+    pub(super) elastic: bool,
+    pub(super) adaptive: bool,
+    demand: Vec<u32>,
+    prefill_rows: usize,
+    prefill_uploads: usize,
     pub(super) cap: usize,
     min_layer: usize,
     cpu_layers: usize,
@@ -53,6 +75,8 @@ pub(super) struct HotCache {
     // Per-run profile counters
     pub(super) hits: u64,
     pub(super) misses: u64,
+    pub(super) prefill_hits: u64,
+    pub(super) prefill_routes: u64,
     pub(super) zero_miss_layers: u64,
     pub(super) uploads: u64,
     pub(super) evictions: u64,
@@ -64,6 +88,8 @@ impl HotCache {
         map: Arc<Map>,
         cpu_layers: usize,
         budget_bytes: usize,
+        kv: u64,
+        ctx: usize,
     ) -> Option<Self> {
         let cap = budget_bytes / SLOT_BYTES;
         if cap == 0 || cpu_layers == 0 {
@@ -105,9 +131,9 @@ impl HotCache {
         let (tx, rx) = mpsc::channel::<Vec<UploadItem>>();
         let upload_done = Arc::new(AtomicBool::new(true));
         let done_flag = upload_done.clone();
-        let ctx = g.context();
+        let cuda_context = g.context();
         let worker = thread::spawn(move || {
-            let stream = UploadStream::new(ctx);
+            let stream = UploadStream::new(cuda_context);
             while let Ok(batch) = rx.recv() {
                 let raw = map.bytes();
                 for item in &batch {
@@ -130,15 +156,31 @@ impl HotCache {
             "Qwen4 hot-expert cache: {cap} full-expert slots ({} MiB VRAM, layers {min_layer}..{cpu_layers}, max_up={max_uploads}, evict_up={evict_uploads}, burst={burst_uploads}, admit={min_admit})",
             (cap * SLOT_BYTES) >> 20
         );
+        let elastic = std::env::var("WARP_Q4_ELASTIC").as_deref() == Ok("1");
+        let adaptive = std::env::var("WARP_Q4_ADAPTIVE").as_deref() == Ok("1");
+        let prefill_uploads = std::env::var("WARP_Q4_PP_UPLOADS")
+            .ok()
+            .and_then(|x| x.parse().ok())
+            .unwrap_or(64usize)
+            .min(256);
+        let max_slots = cap + tail_count(ctx, 0);
         Some(Self {
             device_table,
             pool_base,
+            fixed: cap,
+            kv,
+            ctx,
+            elastic,
+            adaptive,
+            prefill_uploads,
+            prefill_rows: 0,
+            demand: vec![0; TOTAL_KEYS],
             cap,
             min_layer,
             cpu_layers,
             present: vec![0; TOTAL_KEYS],
-            slot_owner: vec![None; cap],
-            slot_in_flight: vec![false; cap],
+            slot_owner: vec![None; max_slots],
+            slot_in_flight: vec![false; max_slots],
             freq: vec![0; TOTAL_KEYS],
             last_seen: vec![0; TOTAL_KEYS],
             used_step: vec![0; TOTAL_KEYS],
@@ -157,6 +199,8 @@ impl HotCache {
             worker: Some(worker),
             hits: 0,
             misses: 0,
+            prefill_hits: 0,
+            prefill_routes: 0,
             zero_miss_layers: 0,
             uploads: 0,
             evictions: 0,
@@ -171,6 +215,39 @@ impl HotCache {
         self.next_free
     }
 
+    // Called before ANY new KV writes, including SSD hydration, verification
+    // rows and ordinary decode. Retire a complete stripe before handing bytes
+    // back to attention. Never move live KV or change its original stride.
+    pub(super) fn reserve_kv(&mut self, g: &Gpu, live: usize) {
+        let cap = self.fixed
+            + if self.elastic {
+                tail_count(self.ctx, live)
+            } else {
+                0
+            };
+        if self.cap == cap {
+            return;
+        }
+        if self.next_free > cap {
+            g.sync();
+            self.drain(g);
+            for slot in cap..self.next_free {
+                debug_assert!(!self.slot_in_flight[slot]);
+                if let Some(key) = self.slot_owner[slot].take() {
+                    self.present[key] = 0;
+                    self.evictions += 1;
+                }
+            }
+            self.next_free = cap;
+            let bytes = unsafe {
+                std::slice::from_raw_parts(self.present.as_ptr().cast::<u8>(), TOTAL_KEYS * 8)
+            };
+            g.upload(self.device_table, bytes);
+        }
+        self.clock %= cap;
+        self.cap = cap;
+    }
+
     /// Offline sweep only. Test admission with empty slots, without re-reading
     /// all CPU weights or recapturing the CUDA graphs. Keep the same pointers.
     pub(super) fn reset_for_sweep(&mut self, g: &Gpu, burst: usize) {
@@ -180,6 +257,8 @@ impl HotCache {
         self.slot_owner.fill(None);
         self.slot_in_flight.fill(false);
         self.freq.fill(0);
+        self.demand.fill(0);
+        self.prefill_rows = 0;
         self.last_seen.fill(0);
         self.used_step.fill(0);
         self.step = 1;
@@ -194,6 +273,8 @@ impl HotCache {
     pub(super) fn reset_stats(&mut self) {
         self.hits = 0;
         self.misses = 0;
+        self.prefill_hits = 0;
+        self.prefill_routes = 0;
         self.zero_miss_layers = 0;
         self.uploads = 0;
         self.evictions = 0;
@@ -244,9 +325,21 @@ impl HotCache {
         }
         let base = layer * 256;
         let step = self.step;
+        self.prefill_rows = selected.len() / 16;
+        self.prefill_routes += (self.prefill_rows * 8) as u64;
+        let tracking = self.adaptive && self.prefill_rows >= 32;
+        if tracking {
+            for v in &mut self.demand[base..base + 256] {
+                *v = (*v * 3) / 4;
+            }
+        }
         for row in selected.as_chunks::<16>().0 {
             for h in 0..8 {
                 let key = base + row[h] as usize;
+                self.prefill_hits += u64::from(self.present[key] != 0);
+                if tracking {
+                    self.demand[key] += 16;
+                }
                 self.freq[key] = self.freq[key].saturating_add(1).min(24);
                 self.last_seen[key] = step;
                 if self.present[key] == 0 && self.freq[key] >= self.min_admit {
@@ -276,6 +369,12 @@ impl HotCache {
     }
 
     fn schedule(&mut self, g: &Gpu, experts: &[[Tensor; 3]], burst: bool, fill: usize) {
+        // Keep the small, capped LFU counters for decoding. Most routed
+        // experts saturate them within a few prefill batches. Rank long
+        // batches separately by decayed route count, with hysteresis.
+        let track = self.adaptive && burst && self.prefill_rows >= 32;
+        self.prefill_rows = 0;
+        let scores = if track { &self.demand } else { &self.freq };
         let mut table_dirty = false;
         if !self.pending.is_empty() && self.upload_done.load(Ordering::Acquire) {
             for (key, slot, ptr) in self.pending.drain(..) {
@@ -290,12 +389,16 @@ impl HotCache {
             self.step_misses.sort_unstable();
             self.step_misses.dedup();
             self.step_misses
-                .sort_unstable_by_key(|&k| std::cmp::Reverse((self.freq[k], self.last_seen[k])));
+                .sort_unstable_by_key(|&k| std::cmp::Reverse((scores[k], self.last_seen[k])));
             let budget = if burst {
                 if self.next_free < self.cap {
                     fill.min(self.cap - self.next_free)
                 } else {
-                    self.evict_uploads * 2
+                    if track {
+                        self.prefill_uploads
+                    } else {
+                        self.evict_uploads * 2
+                    }
                 }
             } else if self.next_free < self.cap {
                 self.max_uploads
@@ -330,7 +433,7 @@ impl HotCache {
                             if self.used_step[old] == cur_step {
                                 continue;
                             }
-                            let score = (self.freq[old], self.last_seen[old]);
+                            let score = (scores[old], self.last_seen[old]);
                             if score < best {
                                 best = score;
                                 victim = Some((s, old));
@@ -341,7 +444,10 @@ impl HotCache {
                         break;
                     };
                     let stale = cur_step.saturating_sub(self.last_seen[old]) >= 96;
-                    if self.freq[key] <= self.freq[old] && !stale {
+                    if track && scores[key] <= scores[old] + scores[old] / 5 + 16 {
+                        continue;
+                    }
+                    if !track && self.freq[key] <= self.freq[old] && !stale {
                         continue;
                     }
                     self.present[old] = 0;
@@ -349,7 +455,11 @@ impl HotCache {
                     self.evictions += 1;
                     s
                 };
-                let ptr = self.pool_base + (slot * SLOT_BYTES) as u64;
+                let ptr = if slot < self.fixed {
+                    self.pool_base + (slot * SLOT_BYTES) as u64
+                } else {
+                    self.kv + tail_offset(self.ctx, slot - self.fixed) as u64
+                };
                 self.slot_owner[slot] = Some(key);
                 self.slot_in_flight[slot] = true;
                 self.pending.push((key, slot, ptr));
@@ -418,6 +528,32 @@ impl Drop for HotCache {
         self.tx.take();
         if let Some(w) = self.worker.take() {
             let _ = w.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn borrowed_slots_never_touch_live_kv() {
+        for ctx in [2048, 32768, 80000, 100003, 114688, 131072] {
+            for live in 0..=ctx {
+                let cap = tail_count(ctx, live);
+                if cap > 0 {
+                    let first = tail_offset(ctx, cap - KV_LAYERS);
+                    assert!(first >= live * KV_STRIDE && first - live * KV_STRIDE < SLOT_BYTES);
+                }
+            }
+            for slot in 0..tail_count(ctx, 0) {
+                let start = tail_offset(ctx, slot);
+                assert_eq!(start % 256, 0);
+                assert_eq!(start / (ctx * KV_STRIDE), slot % KV_LAYERS);
+                assert!((start + SLOT_BYTES) <= (slot % KV_LAYERS + 1) * ctx * KV_STRIDE);
+                if slot >= KV_LAYERS {
+                    assert_eq!(start + SLOT_BYTES, tail_offset(ctx, slot - KV_LAYERS));
+                }
+            }
         }
     }
 }

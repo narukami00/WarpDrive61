@@ -435,6 +435,7 @@ impl Store {
         if state.get32()? != sum {
             return Err(invalid());
         }
+        e.reserve_restore(v.pos);
         let mut kv = Stream {
             file: File::open(self.path(slot, "kv"))?,
             checksum: 0,
@@ -468,11 +469,57 @@ impl Store {
         self.discard(hit.slot);
         self.active = None;
     }
+    // On a project switch, seal the completed reply in the departing
+    // slot. Keep its previous cut for retries. Never evict the incoming
+    // slot or invalidate a count's lookup while saving the outgoing state.
+    pub(super) fn leave<E: Backend>(
+        &mut self,
+        e: &E,
+        pos: usize,
+        history: &str,
+        incoming: Option<Hit>,
+        reuse: usize,
+    ) -> io::Result<()> {
+        let Some(active) = self.active else {
+            return Ok(());
+        };
+        if incoming.is_some_and(|h| h.slot == active) || pos < 512 {
+            return Ok(());
+        }
+        let Some(last) = self.entries.iter().find(|v| v.slot == active) else {
+            return Ok(());
+        };
+        if (incoming.is_none() && reuse >= last.pos)
+            || pos < last.pos + 64
+            || history.contains("\x01I")
+            || history.contains('\u{fffd}')
+            || std::env::var("WARP_Q4_SEAL").as_deref() == Ok("0")
+        {
+            return Ok(());
+        }
+        let a = Anchor {
+            base: history.to_owned(),
+            tail: vec![],
+            tail_images: vec![],
+            pos,
+            state: e.snapshot(),
+        };
+        self.publish(e, &a, false, true)
+    }
     pub(super) fn save<E: Backend>(
         &mut self,
         e: &E,
         a: &Anchor<E::Snapshot>,
         shared: bool,
+    ) -> io::Result<()> {
+        self.publish(e, a, shared, false)
+    }
+    fn publish<E: Backend>(
+        &mut self,
+        e: &E,
+        a: &Anchor<E::Snapshot>,
+        shared: bool,
+        leaving: bool,
     ) -> io::Result<()> {
         if a.pos < 512 || !a.tail_images.is_empty() || a.base.contains("\x01I") {
             return Ok(());
@@ -483,7 +530,7 @@ impl Store {
             .find(|v| Some(v.slot) == self.active)
             .cloned();
         let from = prev.as_ref().map_or(0, |v| v.pos);
-        if from > 0 && a.pos < from + 512 {
+        if from > 0 && a.pos < from + if leaving { 64 } else { 512 } {
             return Ok(());
         }
         if from == 0
@@ -501,7 +548,19 @@ impl Store {
         if upper > self.limit || !room(&self.dir, upper - bytes) {
             return Ok(());
         }
-        self.trim(upper, self.active);
+        if leaving {
+            let others: u64 = self
+                .entries
+                .iter()
+                .filter(|v| Some(v.slot) != self.active)
+                .map(|v| v.size)
+                .sum();
+            if others + upper + 65 * MIB > self.limit {
+                return Ok(());
+            }
+        } else {
+            self.trim(upper, self.active);
+        }
         let slot = self.active.unwrap_or_else(|| {
             (0..SLOTS)
                 .find(|i| self.entries.iter().all(|v| v.slot != *i))

@@ -19,7 +19,7 @@ def worker(args, folder, ctx, enabled=True):
     start = time.monotonic()
     with subprocess.Popen(
         [args.exe, "--worker", "--model", env["WARP_TEST_Q4_HEADER"], "--qwen4",
-         env["WARP_TEST_Q4_TABLE"], "--ctx", str(ctx), "--batch", "128", "--gpu-layers", "1",
+         env["WARP_TEST_Q4_TABLE"], "--ctx", str(ctx), "--gpu-layers", "1",
          "--threads", "6"],
         env=env, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
     ) as proc:

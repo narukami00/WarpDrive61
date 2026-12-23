@@ -31,7 +31,10 @@ pub(super) fn run(r: &mut Runner, prompts: &[Vec<u32>], plan: &str) {
     // warms the cache. Reverse order each round to expose thermal bias.
     let mut graphs = std::mem::take(&mut r.lab_graphs);
     let defaults = (r.tight_tiles, r.ple_tiles, r.pool.direct_misses);
+    let pipeline = r.pipeline;
     let hot_defaults = r.hot.as_ref().map(|h| (h.burst_uploads, h.publish_early));
+    let modes = r.hot.as_ref().map(|h| (h.elastic, h.adaptive));
+    let grouped = r.sparse.as_ref().is_some_and(|s| s.grouped_prefill);
     assert_eq!(graphs.len(), 3);
     let mut active = 0;
     let mut previous_fill = false;
@@ -52,7 +55,20 @@ pub(super) fn run(r: &mut Runner, prompts: &[Vec<u32>], plan: &str) {
                 && (2..=r.workspace.capacity).contains(&batch)
         );
         let variant = args[1];
-        let worker = matches!(variant, "worker" | "rapid" | "early");
+        let policy = matches!(
+            variant,
+            "elastic"
+                | "adaptive"
+                | "reuse"
+                | "bulk"
+                | "lean"
+                | "stack"
+                | "gqa"
+                | "pipe"
+                | "overlap"
+                | "joint"
+        );
+        let worker = policy || matches!(variant, "worker" | "rapid" | "early");
         let fill = variant
             .strip_prefix("fill")
             .map(|v| v.parse::<usize>().unwrap());
@@ -72,7 +88,7 @@ pub(super) fn run(r: &mut Runner, prompts: &[Vec<u32>], plan: &str) {
             let mut history = None;
             for pass in 0..2 {
                 let candidate = (round + pass) % 2 == 1;
-                r.worker_sweep = worker.then_some(variant == "early" || candidate);
+                r.worker_sweep = worker.then_some(policy || variant == "early" || candidate);
                 if worker || fill.is_some() || previous_fill {
                     let burst = if variant == "early" {
                         512
@@ -83,7 +99,20 @@ pub(super) fn run(r: &mut Runner, prompts: &[Vec<u32>], plan: &str) {
                     };
                     let hot = r.hot.as_mut().expect("requires hot cache");
                     hot.reset_for_sweep(&r.g, burst);
-                    hot.publish_early = if worker || fill.is_some() {
+                    let (elastic, adaptive) = modes.unwrap();
+                    hot.elastic = if policy {
+                        candidate && !matches!(variant, "adaptive" | "gqa" | "pipe")
+                    } else {
+                        elastic
+                    };
+                    hot.adaptive = if policy {
+                        candidate && !matches!(variant, "elastic" | "gqa" | "pipe")
+                    } else {
+                        adaptive
+                    };
+                    hot.publish_early = if policy {
+                        true
+                    } else if worker || fill.is_some() {
                         candidate && matches!(variant, "early" | "rapid")
                     } else {
                         hot_defaults.unwrap().1
@@ -109,7 +138,19 @@ pub(super) fn run(r: &mut Runner, prompts: &[Vec<u32>], plan: &str) {
                     active = graph;
                 }
                 // Keep other toggles at production defaults for attribution.
-                r.tight_tiles = variant == "tiles" && candidate;
+                if let Some(s) = r.sparse.as_mut() {
+                    s.grouped_prefill = if policy {
+                        candidate && matches!(variant, "stack" | "gqa" | "joint")
+                    } else {
+                        grouped
+                    };
+                }
+                r.pipeline = if policy {
+                    candidate && matches!(variant, "pipe" | "overlap" | "joint")
+                } else {
+                    pipeline
+                };
+                r.tight_tiles = matches!(variant, "tiles" | "lean" | "joint") && candidate;
                 r.ple_tiles = if variant == "ple" {
                     candidate
                 } else {
@@ -117,7 +158,11 @@ pub(super) fn run(r: &mut Runner, prompts: &[Vec<u32>], plan: &str) {
                 };
                 r.pool.direct_misses = variant == "direct" && candidate;
                 r.pool.set_bench_width(variant == "wide" && candidate);
-                let chunk = if variant == "batch" && !candidate {
+                let chunk = if matches!(
+                    variant,
+                    "batch" | "bulk" | "lean" | "stack" | "pipe" | "overlap" | "joint"
+                ) && !candidate
+                {
                     128
                 } else {
                     batch
@@ -134,6 +179,10 @@ pub(super) fn run(r: &mut Runner, prompts: &[Vec<u32>], plan: &str) {
                 );
                 r.verify_prompt(&mut after);
                 if let Some(hot) = &r.hot {
+                    eprintln!(
+                        "prefill hits={}/{} capacity={} evictions={}",
+                        hot.prefill_hits, hot.prefill_routes, hot.cap, hot.evictions
+                    );
                     eprintln!(
                         "resident={} uploads={} hits={} misses={}",
                         hot.resident(),
@@ -161,10 +210,15 @@ pub(super) fn run(r: &mut Runner, prompts: &[Vec<u32>], plan: &str) {
     }
     r.lab_graphs = graphs;
     r.worker_sweep = None;
+    r.pipeline = pipeline;
+    if let Some(s) = r.sparse.as_mut() {
+        s.grouped_prefill = grouped;
+    }
     (r.tight_tiles, r.ple_tiles, r.pool.direct_misses) = defaults;
     r.pool.set_bench_width(false);
     if let (Some(h), Some((burst, early))) = (&mut r.hot, hot_defaults) {
         h.reset_for_sweep(&r.g, burst);
         h.publish_early = early;
+        (h.elastic, h.adaptive) = modes.unwrap();
     }
 }

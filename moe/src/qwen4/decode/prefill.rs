@@ -146,6 +146,9 @@ impl Runner {
     ) -> usize {
         let n = tokens.len();
         assert!(n > 0 && n <= self.workspace.capacity && self.at + n <= self.ctx);
+        if let Some(hot) = &mut self.hot {
+            hot.reserve_kv(&self.g, self.at + n);
+        }
         let b = n as u32;
         let mut next = self.workspace.base;
         let mut alloc = |width: usize| {
@@ -160,7 +163,6 @@ impl Runner {
         let act = alloc(256);
         let inject = alloc(4);
         let norm = alloc(2064);
-        let ids = norm + (n * 2048 * 4) as u64;
         let packed = alloc(2560);
         let fused = alloc(12288);
         let qkv = alloc(8192);
@@ -241,43 +243,68 @@ impl Runner {
         }
         let mut t_pre = prof.then(Instant::now);
         let mut t_gpu_layers = None;
-        macro_rules! launch {
-            ($name:expr,$blocks:expr,$rows:expr,$threads:expr,$($arg:expr),+)=>{g.launch($name,$blocks,$rows,$threads,&mut[$($arg),+])}
+        // A text batch has two causal halves. The GPU can process the
+        // next half's attention and routing while CPU experts run on the
+        // current half. Each layer still sees rows in the original order.
+        // Multimodal positions, profiler events and small batches keep
+        // the single-stage path.
+        let lanes = if self.pipeline && n >= 128 && mrope.is_none() && !prof {
+            2
+        } else {
+            1
+        };
+        let width = n.div_ceil(lanes);
+        if lanes == 2 {
+            g.floats(self.pos3_gpu, &[(self.at + width) as f32, (self.mpos + width) as f32]);
         }
-        macro_rules! quant {
-            ($x:expr,$cols:expr) => {
-                launch!("quant_rows", b, $cols / 256, 256, $x, packed, $cols)
-            };
-        }
-        launch!("q4_expand_rows", 32, b, 256, sum, streams);
-        let mut linear = 0;
-        for i in 0..40 {
-            if i == self.cpu_layers && prof {
-                let p = self.profile.as_mut().unwrap();
-                g.record(&p.pp_c);
-                t_gpu_layers = Some(Instant::now());
+        // Both phases share temporary buffers on one ordered CUDA stream.
+        // Only values live across the CPU boundary need per-lane addresses.
+        let lane = |step: usize| {
+            let start = (step % lanes) * width;
+            let rows = width.min(n - start);
+            let offset = |stride: usize| (start * stride * 4) as u64;
+            let x = norm + offset(2064);
+            (
+                step / lanes, start, rows, rows as u32, streams + offset(8192),
+                x, x + (rows * 2048 * 4) as u64, out + offset(2048),
+                inject + offset(4), partial + offset(33 * 16 * 258),
+            )
+        };
+        g.launch("q4_expand_rows", 32, b, 256, &mut [sum, streams]);
+        let proj = |g: &mut Gpu, i: usize, b: u32, key: &str, dst: u64, cols: u64, rows: u64| {
+            assert_eq!(rows % 4, 0);
+            g.launch(
+                "q4_mm8",
+                rows.div_ceil(64) as u32,
+                b.div_ceil(8),
+                128,
+                &mut [
+                    weights[&format!("blk.{i}.{key}.weight")],
+                    packed,
+                    dst,
+                    cols,
+                    rows,
+                    b as u64,
+                ],
+            );
+        };
+        let route_stage = |g: &mut Gpu, step: usize| {
+            let (i, start, n, b, streams, norm, ids, out, inject, partial) = lane(step);
+            let position = if start == 0 { self.pos } else { self.pos3_gpu };
+            let ple_input = ple_input + (start * 2048 * 4) as u64;
+            let linear = (i - i / 4) as u64;
+            macro_rules! launch {
+                ($name:expr,$blocks:expr,$rows:expr,$threads:expr,$($arg:expr),+)=>{g.launch($name,$blocks,$rows,$threads,&mut[$($arg),+])}
+            }
+            macro_rules! quant {
+                ($x:expr,$cols:expr) => {
+                    launch!("quant_rows", b, $cols / 256, 256, $x, packed, $cols)
+                };
             }
             let w = |key: &str| weights[&format!("blk.{i}.{key}")];
-            let proj = |g: &mut Gpu, key: &str, dst: u64, cols: u64, rows: u64| {
-                assert_eq!(rows % 4, 0);
-                g.launch(
-                    "q4_mm8",
-                    rows.div_ceil(64) as u32,
-                    b.div_ceil(8),
-                    128,
-                    &mut [
-                        w(&format!("{key}.weight")),
-                        packed,
-                        dst,
-                        cols,
-                        rows,
-                        b as u64,
-                    ],
-                );
-            };
             macro_rules! mv {
                 ($s:expr,$dst:expr,$cols:expr,$rows:expr) => {
-                    proj(g, $s, $dst, $cols, $rows)
+                    proj(g, i, b, $s, $dst, $cols, $rows)
                 };
             }
             macro_rules! hc {
@@ -360,7 +387,6 @@ impl Runner {
             quant!(norm, 2048);
             if i % 4 != 3 {
                 let h = self.recurrent + linear * (4096 * 128 + 3 * 8192) * 4;
-                linear += 1;
                 mv!("attn_qkv_gate", fused, 2048, 12288);
                 mv!("ssm_beta_alpha", ba, 2048, 64);
                 launch!("q4_split", 48, b, 256, fused, ba, qkv, z, beta, alpha);
@@ -403,7 +429,7 @@ impl Runner {
                         18,
                         b,
                         256,
-                        self.pos,
+                        position,
                         pos3_ptr,
                         w("attn_q_norm.weight"),
                         w("attn_k_norm.weight"),
@@ -419,7 +445,7 @@ impl Runner {
                         18,
                         b,
                         256,
-                        self.pos,
+                        position,
                         w("attn_q_norm.weight"),
                         w("attn_k_norm.weight"),
                         qkv,
@@ -434,8 +460,8 @@ impl Runner {
                     self.sparse.as_ref(),
                     i / 4,
                     b,
-                    self.at + n,
-                    self.pos,
+                    self.at + start + n,
+                    position,
                     mrope,
                     norm,
                     temp,
@@ -451,11 +477,42 @@ impl Runner {
             hc!("hc_ffn");
             launch!("mvf", 64, b, 128, w("ffn_gate_inp.weight"), norm, route);
             launch!("route", 1, b, 256, route, ids);
+        };
+        for step in 0..40 * lanes {
+            let (i, _, n, b, streams, norm, ids, out, inject, partial) = lane(step);
+            let host = &mut host[..n * 2064];
+            if i == self.cpu_layers && prof {
+                let p = self.profile.as_mut().unwrap();
+                g.record(&p.pp_c);
+                t_gpu_layers = Some(Instant::now());
+            }
+            if lanes == 1 || step == 0 || i >= self.cpu_layers {
+                route_stage(g, step);
+            }
+            let enqueue_next = |g: &mut Gpu| {
+                if lanes == 2 && step + 1 < self.cpu_layers * lanes {
+                    route_stage(g, step + 1);
+                }
+            };
+            macro_rules! launch {
+                ($name:expr,$blocks:expr,$rows:expr,$threads:expr,$($arg:expr),+)=>{g.launch($name,$blocks,$rows,$threads,&mut[$($arg),+])}
+            }
+            macro_rules! quant {
+                ($x:expr,$cols:expr) => {
+                    launch!("quant_rows", b, $cols / 256, 256, $x, packed, $cols)
+                };
+            }
+            let w = |key: &str| weights[&format!("blk.{i}.{key}")];
+            macro_rules! mv {
+                ($s:expr,$dst:expr,$cols:expr,$rows:expr) => {
+                    proj(g, i, b, $s, $dst, $cols, $rows)
+                };
+            }
             if i < self.cpu_layers {
                 if let Some(p) = self.profile.as_mut() {
                     g.record(&p.pp_b);
                 }
-                g.read(norm, &mut host);
+                g.read(norm, host);
                 if let Some(hot) = self.hot.as_mut() {
                     hot.publish_ready(g);
                 }
@@ -573,6 +630,7 @@ impl Runner {
                         g.record(&p.pp_d);
                         p.pp_shared_launch_ns += t.elapsed().as_nanos() as u64;
                     }
+                    enqueue_next(g);
                     let pres = self.hot.as_ref().unwrap().present_layer(i);
                     let mut sample_opt = self.profile.as_ref().map(|_| crate::expert::BatchSample::default());
                     let (bytes, miss_slots, slot_map, cpu_miss) = self.pool.batch_masked_ranks(
@@ -628,6 +686,7 @@ impl Runner {
                     if let Some(hot) = self.hot.as_mut() {
                         hot.observe_prefill_layer(i, selected);
                     }
+                    enqueue_next(g);
                     if let Some(p) = self.profile.as_mut() {
                         let (bytes, sample) =
                             self.pool

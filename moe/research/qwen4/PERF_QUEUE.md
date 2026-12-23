@@ -2,6 +2,73 @@
 
 Run from the repository's `moe` directory on the `moe` branch. Keep generated logs and local models out of Git. The UI server and test worker share the GPU. Run only one inference worker at a time.
 
+## 23 December, cold prefill and switch recovery
+
+Qwen4 workers now default to batch 256 when set to automatic. A large text batch runs in two causal halves. While the CPU processes the current expert misses, the GPU prepares the next half's attention and routing. Shared GPU scratch is ordered on a single stream, with separate live activations for the two halves. Small requests, profiling and multimodal position batches retain the single-stage path. Captured single-token decode graphs are unchanged.
+
+- Grouped attention reads one tile for eight query heads. On the P4000, median CUDA timings for 128 rows at 30K, 50K and 100K were 19.197 → 5.312, 18.952 → 5.343 and 19.980 → 5.333 ms per layer. At each depth 17,436,672 temporary FP32 values matched exactly. The dense and sparse boundary tests also passed.
+- With automatic hot-expert VRAM, temporarily store additional complete experts in unused KV rows. Retire a stripe, drain transfers and invalidate pointers before attention, decode or disk recovery can overwrite it. At 114,688 allocated positions this can start with up to 1,230 extra slots and returns those bytes progressively. Explicit numeric hot-cache limits stay fixed. Long prefill uses decayed route counts to rank uploads separately from decode, plus a tighter GPU grid.
+- The departing text session now saves its completed reply on a project switch if at least 64 positions have accumulated since the checkpoint. This adds work on departure. Skip the extra save when space is tight, images or replacement characters are present, or the incoming lookup depends on the same slot.
+
+### Full model results
+
+Each paired pass resets the expert cache and processes all input positions from scratch. Both sides allocate for batch 256, with 869 fixed slots, one GPU expert layer and 114,688 positions. The control uses 128-row chunks. The candidate uses 256-row chunks and the combined changes above. The sweep uses worker chunk boundaries and excludes disk snapshots, HTTP and tokenization. Both prefill and final state, including logits, matched bit for bit. All greedy IDs matched.
+
+| Cold input | Control tok/s | Candidate tok/s | Scheduled CPU expert MiB/token |
+|---|---:|---:|---:|
+| 265-token edit, one pair | 71.93 | 85.73 | 154.35 → 174.91 |
+| 1,689-token Python file, first pair | 93.35 | 147.03 | 135.34 → 112.18 |
+| Same file, reversed order | 96.25 | 141.10 | 135.52 → 112.11 |
+| 3,227-token registry, one pair | 108.61 | 184.40 | 104.96 → 62.47 |
+
+For the reversed Python pair, ordinary decode rose from 22.30 to 24.59 tok/s over 39 steps. CPU bytes are estimates of scheduled weights. Registry prefill served 716,639 of 1,006,824 expert routes on the hot path, up from 447,347. This data cannot isolate individual contributions.
+
+The separate server-adapter JavaScript fixture at 32,768 context and one GPU expert layer took 50.558 s for 9,985 cold tokens (197.5 tok/s, zero prefix hits, answer 29), down from 74.489 s earlier on 23 December. That historical comparison used a different build and concurrent load. With zero permanently resident GPU expert layers, automatic expert placement had 2,074 fixed slots and took 50.141 s (199.1 tok/s). The difference is too small to justify changing layer placement. Both passed the 816 answer, restart and 817 follow-up checks.
+
+The latter run added 1,327 new positions in 6.482 s (204.7 tok/s) on the continuation. The separate smoke test replayed 1,812 positions with a changed prefix in 8.154 s (222.2 tok/s, no KV hits). Both had warm expert weights. Do not count those as fresh-worker measurements.
+
+Doubling the prefill upload cap to 128 with zero pinned expert layers took 50.929 s (196.1 tok/s) on the same 9,985 cold positions. Keep 64. Next, measure CPU stalls and expert transfer time on mixed source files, then rerun the full Pi growth sequence with batch 256. Only the 100K revisit used the faster schedule in the live Pi tests.
+
+**100K Pi restart.** The candidate reopened the same Pi CLI session described below with a new Python server and worker, changing from batch 128 to 256. It reused 100,344 of 100,632 tokens with a 4.994 s SSD read, 8.279 s total prefill and 15.071 s complete turn, plus 11.00 s for model load. Pi renamed the function, switched projects, created check.py and returned to undo the rename. The return reused all 100,809 previous positions out of 100,916, spent 1.311 s restoring and 2.360 s total on prefill, generated at 23.50 tok/s and finished in 8.437 s. The final file matched the original exactly. Compare the prior 7.807 s prefill and 13.883 s turn below as different edits at similar depths. Disk and OS cache conditions vary.
+
+Set `WARP_Q4_FAST_PP=0` for the earlier automatic worker schedule and `WARP_Q4_SEAL=0` to turn off departing-session saves. Per-feature worker overrides set to 0 disable `WARP_Q4_PIPE_PP`, `WARP_Q4_GROUP_ATTN`, `WARP_Q4_ELASTIC`, `WARP_Q4_ADAPTIVE` or `WARP_Q4_TIGHT_TILES`. Explicit worker batch sizes below 256 keep the single-stage schedule. Offline CLI controls retain their prior defaults. After building the candidate, reproduce with an idle GPU and the two shard environment variables below.
+
+```powershell
+$tc = '+stable-x86_64-pc-windows-gnu'
+cargo $tc test --offline --release --features qwen4 --target-dir target/qwen4-build compare_batched_attention -- --ignored --nocapture --test-threads=1
+python -B research/qwen4/sweep.py --ctx 114688 --gpu 1 --log target/paired-new.log edit:joint:1:8:256 source:joint:2:40:256 registry:joint:1:16:256
+$env:WARP_TEST_BATCH = '256'
+$env:WARP_TEST_GPU = '1'
+python -B research/qwen4/prefix_work.py
+```
+
+## 23 December, real Pi project switches
+
+Local Pi 1.8.0 ran in Build mode against the loopback server with the working-tree Work extension. The inputs are synthetic Python registries attached using Pi's file argument. Each turn ran in a fresh Node process with its project's stable session ID. The registry project grew across all three depths. A second project wrote a Python build marker between each large write and edit. No manual fixes or cache seeding. The script parses the generated files with Python's AST and checks the renamed function's literal return value.
+
+Qwen4 Huihui Q4_K_S on the P4000, installed f8ac8b8, 114,688 positions, eight CPU threads, one GPU expert layer, batch 128, 947 full-expert slots. Isolated 5 GiB SSD limit. The 64-token thinking cap, four-call limit and 640-token output budget were fixed for each test. A low-priority build overlapped parts of the run, so these numbers describe the interactive session. The full model was already loaded. Each line is one sample.
+
+| Pi stage | New positions / prompt | New input tok/s | Return reused / prompt | SSD read | Return prefill incl. read | Return edit tok/s | Whole Pi return |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 30K | 27,132 / 30,063 | 80.5 | 30,055 / 30,366 | 0.378 s | 3.792 s | 23.02 | 9.802 s |
+| 50K | 19,506 / 50,047 | 80.3 | 50,039 / 50,350 | 0.602 s | 4.012 s | 23.33 | 9.982 s |
+| 100K | 49,522 / 100,047 | 84.2 | 99,785 / 100,352 | 1.080 s | 7.807 s | 23.28 | 13.883 s |
+
+All three write and edit pairs passed. Pi retrieved (631, 5376), (588, 2046) and (32, 4408), then renamed each function without changing the tuple. The second project's three writes also succeeded. The initial 2,803-token Pi setup ran cold at 100.0 tok/s. The 30K, 50K and 100K stages took 337.22, 242.89 and 588.43 seconds of prefill respectively. These are incremental measurements. The exact prompt sizes came from the engine after formatting. Whole Pi return includes launching Pi, prompt processing, generation, tools and the final reply.
+
+### Reproduce
+
+With the model shard environment variables from the next section, use fresh directories for both the sessions and store. The scripts require the local Pi CLI and the standard Qwen worker. Never point this benchmark at a real Work project or a shared cache.
+
+```powershell
+$env:WARP_Q4_CACHE_DIR = Join-Path $env:LOCALAPPDATA "WarpDrive61\pi-benchmark"
+$env:WARP_Q4_CACHE_MIB = '5120'
+python -B research/qwen4/pi_depth.py --root target/pi-benchmark
+python -B research/qwen4/pi_depth.py --root target/pi-benchmark --revisit 100000 --batch 256
+```
+
+Keep the per-project Pi configuration, generated source, logs and metrics private. The default launcher uses the saved server settings and may have a smaller context. Allow Pi extra context for compaction and responses above the target depth.
+
 ## 23 December, persistent developer prompts
 
 Qwen4 workers now keep up to 12 text-prefix slots under `%LOCALAPPDATA%\WarpDrive61\prefix-v1`. The worker still tries live state and four RAM checkpoints. A longer SSD match can win after project switches, retries or worker restarts. Check the worker log for `SSD prefix hit` and compare `cached_tokens` with `prompt_tokens`. The worker never hydrates KV for a count. An immediately repeated request can reuse the count's tokenization and plan.

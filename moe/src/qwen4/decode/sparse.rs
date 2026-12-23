@@ -13,6 +13,7 @@ pub(super) struct Sparse {
     weights: [[u64; 4]; 10],
     serial: bool,
     tiled: bool,
+    pub(super) grouped_prefill: bool,
 }
 impl Sparse {
     pub(super) fn bytes(ctx: usize, b: usize) -> usize {
@@ -54,6 +55,7 @@ impl Sparse {
             scores: g.alloc(b * groups * 4),
             serial: std::env::var_os("WARP_Q4_SERIAL_SELECT").is_some(),
             tiled: std::env::var_os("WARP_Q4_PLAIN_SCORE").is_none(),
+            grouped_prefill: std::env::var("WARP_Q4_GROUP_ATTN").as_deref() == Ok("1"),
         }
     }
 }
@@ -135,11 +137,15 @@ pub(super) fn attend(
                 512,
                 &mut [pos, s.scores, stride as u64, s.selected],
             );
-            if b == 1 {
+            if b == 1 || s.grouped_prefill {
                 g.launch(
-                    "q4_qsa_grouped",
+                    if b == 1 {
+                        "q4_qsa_grouped"
+                    } else {
+                        "q4_qsa_batch"
+                    },
                     tiles,
-                    2,
+                    b * 2,
                     64,
                     &mut [pos, temp, cache, partial, s.selected],
                 );
@@ -162,11 +168,15 @@ pub(super) fn attend(
             return;
         }
     }
-    if b == 1 {
+    if b == 1 || sparse.is_some_and(|s| s.grouped_prefill) {
         g.launch(
-            "q4_attn_grouped",
+            if b == 1 {
+                "q4_attn_grouped"
+            } else {
+                "q4_attn_batch"
+            },
             tiles,
-            2,
+            b * 2,
             64,
             &mut [pos, temp, cache, partial],
         );
@@ -200,6 +210,107 @@ mod tests {
         let p = g.alloc(x.len() * 4);
         g.floats(p, x);
         p
+    }
+
+    #[test]
+    #[ignore = "requires Pascal GPU"]
+    fn compare_batched_attention() {
+        let mut g = gpu();
+        let pos = g.alloc(4);
+        const B: usize = 128;
+        let mut state = 9u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            state
+        };
+        let kv = g.alloc(100000 * 2048);
+        let mut chunk = vec![0.; 1000 * 512];
+        for i in 0..100 {
+            for f in &mut chunk {
+                *f = f32::from_bits((next() & 0x8fff8fff) | 0x30003000);
+            }
+            g.floats(kv + (i * 1000 * 2048) as u64, &chunk);
+        }
+        let q = upload(
+            &g,
+            &(0..B * 4096)
+                .map(|_| (next() as i32 as f32) * 1e-9)
+                .collect::<Vec<_>>(),
+        );
+        let ids = g.alloc(B * 512 * 4);
+        let start = g.event();
+        let stop = g.event();
+        let partial = [
+            g.alloc(B * 16 * 33 * 258 * 4),
+            g.alloc(B * 16 * 33 * 258 * 4),
+        ];
+        for (end, n) in [
+            (128usize, 128usize),
+            (2048, 128),
+            (2055, 7),
+            (30000, 128),
+            (50000, 128),
+            (100000, 128),
+        ] {
+            let sparse = end >= 2052;
+            let tiles = end.div_ceil(64).min(33);
+            let count = n * 16 * tiles * 258;
+            let selected: Vec<f32> = (0..n * 512)
+                .map(|i| {
+                    let visible = end - n + i / 512 + 1;
+                    f32::from_bits(((i * 47 + i / 512 * 11) % (visible / 4).max(1)) as u32)
+                })
+                .collect();
+            g.floats(ids, &selected);
+            g.floats(pos, &[(end - n) as f32]);
+            let mut times = [vec![], vec![]];
+            for p in partial {
+                g.clear(p, count);
+            }
+            let names = if sparse {
+                ["qsa_attention", "q4_qsa_batch"]
+            } else {
+                ["attention", "q4_attn_batch"]
+            };
+            for pair in 0..8 {
+                for pass in 0..2 {
+                    let side = (pair + pass) % 2;
+                    let mut params = [pos, q, kv, partial[side], ids];
+                    g.record(&start);
+                    g.launch(
+                        names[side],
+                        tiles as u32,
+                        (n * [16, 2][side]) as u32,
+                        [128, 64][side],
+                        &mut params[..if sparse { 5 } else { 4 }],
+                    );
+                    g.record(&stop);
+                    g.sync();
+                    if pair > 0 {
+                        times[side].push(g.elapsed_ms(&start, &stop));
+                    }
+                }
+            }
+            let [a, b] = partial.map(|ptr| {
+                let mut v = vec![0.; count];
+                g.read(ptr, &mut v);
+                v
+            });
+            assert!(
+                a.iter()
+                    .zip(&b)
+                    .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()),
+                "partial mismatch {end}"
+            );
+            let med = times.map(|mut t| {
+                t.sort_by(f32::total_cmp);
+                t[3]
+            });
+            println!(
+                "attention {end} x{n}: baseline {:.4} ms grouped {:.4} ms, {count} exact words",
+                med[0], med[1]
+            );
+        }
     }
 
     #[test]

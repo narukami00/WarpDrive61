@@ -18,6 +18,7 @@ pub trait Backend {
     type Snapshot;
     fn snapshot(&self) -> Self::Snapshot;
     fn restore(&mut self, state: &Self::Snapshot);
+    fn reserve_restore(&mut self, _at: usize) {}
     fn read_state(&self, _: &mut cache::Stream, _: usize) -> io::Result<Self::Snapshot> {
         Err(cache::invalid())
     }
@@ -409,10 +410,15 @@ pub fn serve_cached(mut e: impl Backend, mut disk: Option<cache::Store>) {
         let start = Instant::now();
         let mut hydrated = false;
         if let Some(store) = disk.as_mut() {
+            let total = selected.pos + selected.ids.len() - selected.skip;
+            let n = limit.min(e.ctx().saturating_sub(total));
+            if n > 0 && (requested == 0 || budget(e.ctx(), n, requested) > 0) {
+                if let Err(err) = store.leave(&e, pos, &history, slot, selected.pos) {
+                    eprintln!("Keeping previous SSD checkpoint: {err}");
+                }
+            }
             if let Some(slot) = slot {
-                let total = selected.pos + selected.ids.len() - selected.skip;
-                let n = limit.min(e.ctx() - total);
-                if limit > 0 && (requested == 0 || budget(e.ctx(), n, requested) > 0) {
+                if n > 0 && (requested == 0 || budget(e.ctx(), n, requested) > 0) {
                     // Even an unsuccessful load may overwrite old KV rows.
                     anchors.clear();
                     pos = 0;
