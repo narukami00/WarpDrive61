@@ -1,4 +1,9 @@
 import json
+import os
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 import unittest
 
 import chat
@@ -237,6 +242,45 @@ class ReasoningAndResponses(unittest.TestCase):
         expanded = history.extend(chat.prompt(body, {}))
         self.assertIn("one\x01F", expanded)
         self.assertIn("two\x01F", expanded)
+
+    @unittest.skipUnless(os.name == "nt", "DPAPI")
+    def test_encrypted_pi_resume(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {
+            "WARP_Q4_CACHE_DIR":d, "WARP_Q4_CACHE_MIB":"256", "WARP_Q4_PI_RESUME":"1"
+        }):
+            model = Path(d) / "fixture"
+            model.write_bytes(b"test")
+            args = SimpleNamespace(model=model, qwen4=model)
+            store = server.prefix_resume.Resume(args)
+            store.save({"visible":"private plan"}, {"call":("reason","xml"), "api":("","other")}, "call")
+            self.assertNotIn(b"private plan", store.path.read_bytes())
+            def load():
+                h, p = {}, {}
+                server.prefix_resume.Resume(args).load(h,p)
+                return h,p
+            self.assertEqual(load(), ({"visible":"private plan"},{"call":("reason","xml")}))
+            model.write_bytes(b"new model")
+            self.assertEqual(load(), ({},{}))
+            store.path.write_bytes(b"broken")
+            self.assertEqual(load(), ({},{}))
+            os.environ["WARP_Q4_CACHE_MIB"]="0"
+            self.assertIsNone(server.prefix_resume.Resume(args).path)
+
+    def test_pi_interleave_and_replaced_branch(self):
+        h = server.HarnessHistory(True)
+        for key in ("A", "B"):
+            h.remember(key + h.think, key + h.think, key + "-plan", "ready")
+        a = "A" + h.assistant + "ready" + chat.END
+        b = "B" + h.assistant + "ready" + chat.END
+        self.assertIn("A-plan", h.extend(a + "follow"))
+        self.assertEqual(h.extend(a[:-1]), a[:-1])
+        h.remember(a + h.think, h.extend(a + h.think), "old", "done")
+        follow = a + h.assistant + "done" + chat.END + "more"
+        self.assertIn("old", h.extend(follow))
+        h.remember("A" + h.think, "A" + h.think, "replacement", "ready")
+        self.assertNotIn("old", h.extend(follow))
+        self.assertIn("replacement", h.extend(follow))
+        self.assertIn("B-plan", h.extend(b + "follow"))
 
     def test_response_call_keeps_exact_prefix_after_whitespace(self):
         spec = {"type": "function", **TOOLS["probe"]}

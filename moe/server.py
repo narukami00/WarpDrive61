@@ -1,5 +1,6 @@
 """Single-GPU loopback server. Python 3.10+, no pip dependencies."""
 
+from collections import OrderedDict
 import argparse
 import codecs
 import json
@@ -19,6 +20,7 @@ from pathlib import Path
 import chat
 import responses
 import runtime
+import prefix_resume
 from workbench import Workbench
 
 ROOT = Path(__file__).resolve().parent
@@ -28,25 +30,39 @@ LIMIT = 4 << 20
 
 
 class HarnessHistory:
-    """Reconstruct one exact continuation when a CLI omits thinking on a text turn."""
+    """Bounded exact continuations when a CLI omits thinking on text turns."""
 
     def __init__(self, qwen4=False):
         self.think = chat.Q4_THINK if qwen4 else chat.THINK
         self.assistant = chat.Q4_ASSISTANT if qwen4 else chat.ASSISTANT
-        self.visible = self.native = ""
+        self.entries = OrderedDict()
 
     def extend(self, prompt):
-        if self.visible and prompt.startswith(self.visible):
-            return self.native + prompt[len(self.visible) :]
+        match = max((k for k in self.entries if prompt.startswith(k)), key=len, default=None)
+        if match:
+            self.entries.move_to_end(match)
+            return self.entries[match] + prompt[len(match) :]
         return prompt
 
     def remember(self, visible, native, thought, answer):
         # Prefix includes all tool definitions and messages. A final message
         # boundary prevents a partial or edited answer from matching.
-        self.visible = (
+        key = (
             visible.removesuffix(self.think) + self.assistant + answer + chat.END
         )
-        self.native = native + thought + "\x01F" + answer + chat.END
+        value = native + thought + "\x01F" + answer + chat.END
+        # A new answer with the same visible prefix can have different
+        # reasoning. Descendants of that old branch are no longer valid.
+        if key in self.entries and self.entries[key] != value:
+            for k in list(self.entries):
+                if k.startswith(key):
+                    del self.entries[k]
+        self.entries[key] = value
+        self.entries.move_to_end(key)
+        while len(self.entries) > 24 or sum(
+            sys.getsizeof(k) + sys.getsizeof(v) for k, v in self.entries.items()
+        ) > 32 << 20:
+            self.entries.popitem(last=False)
 
 
 class Worker:
@@ -59,6 +75,9 @@ class Worker:
         self.prior = {}
         self.qwen4 = bool(getattr(args, "qwen4", None))
         self.history = HarnessHistory(self.qwen4)
+        self.resume = prefix_resume.Resume(args) if self.qwen4 else None
+        if self.resume:
+            self.resume.load(self.history.entries, self.prior)
         self.last = {}
         self.seq = 0
         self.lines = queue.Queue()
@@ -141,8 +160,6 @@ class Worker:
         if native != visible and self.count_bytes(data) + reserve > self.ctx:
             native = visible
             data = native.encode()
-        if native == visible:
-            self.history = HarnessHistory(self.qwen4)
         self.seq += 1
         cancel = body.get("_work_cancel")
         if cancel is not None and cancel.is_set():
@@ -285,6 +302,10 @@ class Worker:
             }
             if harness and reason == "stop" and not stopped and raw and thought_tokens:
                 self.history.remember(visible, native, thought, raw)
+            if body.get("_harness") and getattr(self, "resume", None):
+                key = chat.compact(calls) if calls else None
+                if key or (harness and reason == "stop" and not stopped and raw and thought_tokens):
+                    self.resume.save(self.history.entries, self.prior, key)
             self.last["calls"] = [c["function"]["name"] for c in calls]
             print(chat.compact(self.last), flush=True)
             return reason, usage

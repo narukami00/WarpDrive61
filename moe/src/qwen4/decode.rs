@@ -1389,6 +1389,30 @@ impl crate::worker::Backend for Runner {
         state.restore(self)
     }
 
+    fn read_state(
+        &self,
+        s: &mut crate::worker::cache::Stream,
+        at: usize,
+    ) -> std::io::Result<Self::Snapshot> {
+        probe::Checkpoint::read(self, s, at)
+    }
+    fn write_state(
+        &self,
+        s: &mut crate::worker::cache::Stream,
+        state: &Self::Snapshot,
+    ) -> std::io::Result<()> {
+        state.write(s)
+    }
+    fn transfer(
+        &self,
+        s: &mut crate::worker::cache::Stream,
+        from: usize,
+        to: usize,
+        load: bool,
+    ) -> std::io::Result<()> {
+        probe::transfer(self, s, from, to, load)
+    }
+
     fn ctx(&self) -> usize {
         self.ctx
     }
@@ -1570,7 +1594,8 @@ pub fn run(
         eprintln!("end sweep");
     }
     if worker {
-        return crate::worker::serve(runner);
+        let disk = crate::worker::cache::Store::open(body, table, runner.sparse.is_some());
+        return crate::worker::serve_cached(runner, disk);
     }
     if !probes.is_empty() {
         probe::run(&mut runner, probes, batches[0], n);

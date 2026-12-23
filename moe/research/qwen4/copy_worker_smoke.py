@@ -159,7 +159,8 @@ def main():
         httpd.control = secrets.token_hex(32)
         httpd.work = server.Workbench(httpd, root / "work")
         env = {k: v for k, v in os.environ.items() if not k.startswith("WARP_Q4_")}
-        env.update(WARP_Q4_WORK_COPY=str(args.rows), WARP_Q4_HOT_MIB="auto")
+        # This test explicitly requires a cold control after switching prompts.
+        env.update(WARP_Q4_WORK_COPY=str(args.rows), WARP_Q4_HOT_MIB="auto", WARP_Q4_CACHE_MIB="0")
         with (
             patch.object(server, "ROOT", root),
             patch.dict(os.environ, env, clear=True),

@@ -2,6 +2,43 @@
 
 Run from the repository's `moe` directory on the `moe` branch. Keep generated logs and local models out of Git. The UI server and test worker share the GPU. Run only one inference worker at a time.
 
+## 23 December, persistent developer prompts
+
+Qwen4 workers now keep up to 12 text-prefix slots under `%LOCALAPPDATA%\WarpDrive61\prefix-v1`. The worker still tries live state and four RAM checkpoints. A longer SSD match can win after project switches, retries or worker restarts. Check the worker log for `SSD prefix hit` and compare `cached_tokens` with `prompt_tokens`. The worker never hydrates KV for a count. An immediately repeated request can reuse the count's tokenization and plan.
+
+**Tested on the P4000 with Huihui Q4_K_S.** These are individual observations. The Work fixture uses the real server adapter with the Pi envelope, reasoning and two successive Python Worker instances. It does not invoke the Pi CLI. The data below predates the final previous-cut retention change. The fixture uses eight CPU threads, one GPU expert layer, batch 128 and automatic hot experts. Model loading took 11.08 and 11.61 seconds separately. A release build ran concurrently with part of the test. Use the timings to evaluate reuse, not to compare decoding rates.
+
+| JavaScript fixture | Reused / prompt | Worker prefill | Whole request | Answer |
+|---|---:|---:|---:|---:|
+| Cold read | 0 / 9,985 | 74.489 s | 75.851 s | 29 |
+| Add 100 declarations | 10,018 / 11,345 | 10.977 s | 12.062 s | 816 |
+| Return after another project | 11,337 / 11,345 | 0.287 s | 1.151 s | 816 |
+| Reopen after 32,768 → 49,152 context resize | 11,337 / 11,345 | 0.432 s | 1.806 s | 816 |
+| Follow-up after reopen | 11,369 / 11,393 | 0.393 s | 1.402 s | 817 |
+
+The cold read processed 134 tokens/s. Only credit uncached tokens toward prefill throughput. Whole request includes reasoning, generation and adapter overhead. The worker's prefill includes reading a matching checkpoint, and excludes tokenization. The second fixture, `prefix_smoke.py`, times first emitted token from the pipe write. In the initial expanded run, the same 1,788-token prompt took 13.097 s cold, 0.125 s from RAM and 0.168 s returning from another prompt. Two new requests with the same tool definitions reused 778 of 797 and 778 of 796 tokens. An edited tool definition, changed initial message and corrupted KV each forced replay. An uncommitted suffix was ignored after a restart.
+
+The release candidate also restored the earlier branch after the context resize, reusing 1,780 of 1,788 tokens in 0.217 s to first token. The final same-prompt comparison took 12.962 s cold, 0.127 s from RAM and 0.168 s from SSD after switching. These are warm filesystem results. A physical SSD read after a Windows reboot may take longer.
+
+### Storage and controls
+
+- Set `WARP_Q4_CACHE_MIB` before launching. Default 4096, maximum 65536, 0 disables both disk features. No new snapshot is started if the projected write leaves less than 2 GiB free. A temporary state file needs about 63 MiB of headroom. The slot budget covers committed inference files. A 100K text prefix costs roughly 2.1 GiB plus an optional previous state. Older slots are evicted by last use. No time-based expiry.
+- `WARP_Q4_CACHE_DIR` overrides the parent directory. Use a private local SSD. Concurrent writers cannot open the same inference store. Model shard canonical paths, sizes and modification times, sparse mode and format version scope matches. Replacement with identical metadata requires clearing the store. Bump the format version when numerical semantics or layouts change.
+- Only matching text prefixes are serialized. The engine hashes the generated base bytes and exact input IDs separately. An image can follow the cached text. Checkpoints containing image positions remain in RAM. The server's vision embedding cache is separate.
+- The system/tool block can get a separate checkpoint from 512 tokens. Long reads save progress at approximately 8K intervals. Rolling saves require at least 512 tokens of growth, append KV and complete sparse groups, and atomically replace the recurrent-state file. With room and hard-link support, one prior state shares the KV file for late edits. A stop or crash can lose recent unsaved work. Invalid data causes replay. Checksums cover accidental damage.
+- The engine stores sensitive, **unencrypted** model state and hashes. The separate `pi-v1.dpapi` file stores Windows-user-encrypted tool and text replay data so Pi can reconstruct exact prompts across restarts. It is capped at 16 MiB before encryption. Set `WARP_Q4_PI_RESUME=0` to disable this file. Pi keeps up to 24 text continuations in RAM. DPAPI failures fall back to memory. These settings do not erase existing files. With the server stopped, remove only the dedicated `prefix-v1` directory and `pi-v1.dpapi` to clear these two caches.
+
+### Reproduction and next tests
+
+From `moe`, set `WARP_TEST_Q4_HEADER` and `WARP_TEST_Q4_TABLE` to the two shard paths, then build the Qwen release into `target/qwen4-build`. With the GPU idle, run the following sequentially. Both use temporary stores.
+
+```powershell
+python -B research/qwen4/prefix_smoke.py
+python -B research/qwen4/prefix_work.py
+```
+
+Use `WARP_Q4_CACHE_MIB=0` on the **server** for cold controls such as `live_bench.py`. Next measure mixed 30K/50K/100K projects, eviction under disk pressure, power-loss recovery, and first reply after real Pi tool chains. Track bytes written per turn and p50/p95 wait time. Test a projector-bound vision checkpoint format before enabling disk reuse past images. Continue cold prefill experiments separately.
+
 ## 22 December, deployment notes
 
 The ordinary generation target is 50 tok/s and the prompt target is 200 tok/s. The table covers greedy inference with the Huihui Q4_K_S shards at 80,000 allocated positions, two GPU expert layers, batch 128 and automatic hot cache. Input lengths are actual processed positions. Timing excludes load, repeated branch tests and checkpoint overhead. The initial generation column uses the original projection graph. The last two columns pool 192 ordinary steps per side from two warm paired branches, excluding the first pair. Faster repeated generations benefit from hot experts.

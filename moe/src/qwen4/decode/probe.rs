@@ -1,6 +1,45 @@
 //! Direct long-context measurements on one growing prefix. Each reply
 //! branches from exactly the same state as the next prefix extension.
 use super::*;
+use crate::worker::cache::{invalid, Stream};
+
+// Serialize only complete pooled groups. Partial groups are in the mutable
+// tail. Recompute layer strides for the current context allocation.
+pub(super) fn transfer(
+    r: &Runner,
+    s: &mut Stream,
+    from: usize,
+    to: usize,
+    load: bool,
+) -> std::io::Result<()> {
+    let mut buf = vec![0.; (to - from).min(4096) * 512];
+    let mut copy = |mut addr: u64, mut n: usize| -> std::io::Result<()> {
+        while n > 0 {
+            let count = buf.len().min(n);
+            let data = &mut buf[..count];
+            if load {
+                s.get_floats(data)?;
+                r.g.floats(addr, data);
+            } else {
+                r.g.read(addr, data);
+                s.put_floats(data)?;
+            }
+            addr += (count * 4) as u64;
+            n -= count;
+        }
+        Ok(())
+    };
+    for i in 0..10 {
+        copy(r.kv + ((i * r.ctx + from) * 2048) as u64, (to - from) * 512)?;
+        if let Some(sp) = &r.sparse {
+            copy(
+                sp.pooled + ((i * sp.groups + from / 4) * 512) as u64,
+                (to / 4 - from / 4) * 128,
+            )?;
+        }
+    }
+    Ok(())
+}
 pub(super) struct Checkpoint {
     history: History,
     at: usize,
@@ -9,14 +48,63 @@ pub(super) struct Checkpoint {
     buffers: Vec<(u64, Vec<f32>)>,
 }
 impl Checkpoint {
-    pub(super) fn save(r: &Runner) -> Self {
+    pub(super) fn write(&self, s: &mut Stream) -> std::io::Result<()> {
+        for v in self.history.0 {
+            s.put32(v.unwrap_or(u32::MAX))?;
+        }
+        s.put32(self.mpos as u32)?;
+        for v in self.tail_pos3.iter().flatten() {
+            s.put32(*v as u32)?;
+        }
+        for (_, v) in &self.buffers {
+            s.put_floats(v)?;
+        }
+        Ok(())
+    }
+    pub(super) fn read(r: &Runner, s: &mut Stream, at: usize) -> std::io::Result<Self> {
+        let mut history = History([None; 2]);
+        for id in &mut history.0 {
+            let v = s.get32()?;
+            if v != u32::MAX {
+                if v >= 248320 {
+                    return Err(invalid());
+                }
+                *id = Some(v);
+            }
+        }
+        let mpos = s.get32()? as usize;
+        if mpos != at {
+            return Err(invalid());
+        }
+        let mut tail_pos3 = [[0; 3]; 3];
+        for v in tail_pos3.iter_mut().flatten() {
+            *v = s.get32()? as i32;
+        }
+        let mut buffers = Vec::new();
+        for (ptr, n) in Self::regions(r) {
+            let mut v = vec![0.; n];
+            s.get_floats(&mut v)?;
+            buffers.push((ptr, v));
+        }
+        Ok(Self {
+            history,
+            at,
+            mpos,
+            tail_pos3,
+            buffers,
+        })
+    }
+    fn regions(r: &Runner) -> Vec<(u64, usize)> {
         // KV and complete groups are append-only, and causal bounds hide
         // stale suffixes after rewind. Save only mutable state.
         let mut regions = vec![(r.recurrent, STATE), (r.ple_state, 10 * 8192)];
         if let Some(s) = &r.sparse {
             regions.push((s.tail, 10 * 384));
         }
-        let buffers = regions
+        regions
+    }
+    pub(super) fn save(r: &Runner) -> Self {
+        let buffers = Self::regions(r)
             .into_iter()
             .map(|(ptr, n)| {
                 let mut buf = vec![0.; n];

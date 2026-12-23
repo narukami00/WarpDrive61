@@ -1,6 +1,7 @@
 //! Private pipe protocol. A request is a length-prefixed UTF-8 prompt with
 //! explicit control tokens. Only the HTTP adapter inserts these boundaries.
 use crate::engine::Engine;
+pub(crate) mod cache;
 use std::{
     collections::{HashMap, VecDeque},
     io::{self, BufRead, Write},
@@ -17,6 +18,15 @@ pub trait Backend {
     type Snapshot;
     fn snapshot(&self) -> Self::Snapshot;
     fn restore(&mut self, state: &Self::Snapshot);
+    fn read_state(&self, _: &mut cache::Stream, _: usize) -> io::Result<Self::Snapshot> {
+        Err(cache::invalid())
+    }
+    fn write_state(&self, _: &mut cache::Stream, _: &Self::Snapshot) -> io::Result<()> {
+        Err(cache::invalid())
+    }
+    fn transfer(&self, _: &mut cache::Stream, _: usize, _: usize, _: bool) -> io::Result<()> {
+        Err(cache::invalid())
+    }
     fn ctx(&self) -> usize;
     fn batch(&self) -> usize;
     fn vocab(&self) -> &crate::token::Tokenizer;
@@ -304,7 +314,10 @@ struct ImageBlob {
     embd: Vec<f32>,
 }
 
-pub fn serve(mut e: impl Backend) {
+pub fn serve(e: impl Backend) {
+    serve_cached(e, None)
+}
+pub fn serve_cached(mut e: impl Backend, mut disk: Option<cache::Store>) {
     let cancel = Arc::new(AtomicUsize::new(0));
     let flag = cancel.clone();
     let (tx, rx) = mpsc::channel();
@@ -342,7 +355,13 @@ pub fn serve(mut e: impl Backend) {
                 blobs.push(ImageBlob { sha, nx, ny, embd });
             }
             if tx
-                .send((seq, limit, requested, String::from_utf8(data).unwrap(), blobs))
+                .send((
+                    seq,
+                    limit,
+                    requested,
+                    String::from_utf8(data).unwrap(),
+                    blobs,
+                ))
                 .is_err()
             {
                 break;
@@ -356,6 +375,9 @@ pub fn serve(mut e: impl Backend) {
     let mut image_cache: HashMap<String, (usize, usize, Vec<f32>)> = HashMap::new();
     let mut image_lru: VecDeque<String> = VecDeque::new();
     let mut pos = 0;
+    // Pi often sends an exact count immediately before generation. A count
+    // never changes the timeline, so its token IDs and slot can be reused.
+    let mut counted: Option<(String, Plan, Option<cache::Hit>)> = None;
     for (seq, limit, requested, prompt, blobs) in rx {
         for b in blobs {
             if !image_cache.contains_key(&b.sha) {
@@ -368,14 +390,64 @@ pub fn serve(mut e: impl Backend) {
             }
             image_cache.insert(b.sha, (b.nx, b.ny, b.embd));
         }
-        let plan = plan(&anchors, &history, pos, &prompt, |text| encode_mm(&e, text));
+        let (mut selected, slot) =
+            if let Some((_, p, slot)) = counted.take().filter(|(s, _, _)| s == &prompt) {
+                (p, slot)
+            } else {
+                let mut p = plan(&anchors, &history, pos, &prompt, |text| encode_mm(&e, text));
+                let slot = disk.as_ref().and_then(|s| s.lookup(&e, &prompt, &mut p));
+                (p, slot)
+            };
+        if limit == 0 {
+            let total = selected.pos + selected.ids.len() - selected.skip;
+            writeln!(out, "count {total}").unwrap();
+            if total <= e.ctx() && prompt.len() <= 4 << 20 {
+                counted = Some((prompt, selected, slot));
+            }
+            continue;
+        }
+        let start = Instant::now();
+        let mut hydrated = false;
+        if let Some(store) = disk.as_mut() {
+            if let Some(slot) = slot {
+                let total = selected.pos + selected.ids.len() - selected.skip;
+                let n = limit.min(e.ctx() - total);
+                if limit > 0 && (requested == 0 || budget(e.ctx(), n, requested) > 0) {
+                    // Even an unsuccessful load may overwrite old KV rows.
+                    anchors.clear();
+                    pos = 0;
+                    history.clear();
+                    match store.restore(&mut e, slot) {
+                        Ok(state) => {
+                            anchors.push(Anchor {
+                                base: prompt[..selected.base_len].to_owned(),
+                                tail: selected.ids[..selected.skip].to_vec(),
+                                tail_images: vec![],
+                                pos: selected.pos,
+                                state,
+                            });
+                            selected.anchor = Some(0);
+                            hydrated = true;
+                            eprintln!(
+                                "SSD prefix hit: {} tokens in {:.3}s",
+                                selected.pos,
+                                start.elapsed().as_secs_f64()
+                            );
+                        }
+                        Err(err) => {
+                            store.failed(slot);
+                            eprintln!("SSD prefix rejected, replaying: {err}");
+                            selected =
+                                plan(&anchors, &history, pos, &prompt, |text| encode_mm(&e, text));
+                        }
+                    }
+                }
+            }
+        }
+        let plan = selected;
         let ids = &plan.ids[plan.skip..];
         let cached = plan.pos;
         let total = cached + ids.len();
-        if limit == 0 {
-            writeln!(out, "count {total}").unwrap();
-            continue;
-        }
         if cached + ids.len() >= e.ctx() || ids.is_empty() {
             writeln!(out, "overflow {}", cached + ids.len()).unwrap();
             continue;
@@ -388,11 +460,15 @@ pub fn serve(mut e: impl Backend) {
         }
         writeln!(out, "begin {total} {cached} {cap} {n}").unwrap();
         let stopped = || cancel.load(Ordering::Relaxed) == seq;
-        let start = Instant::now();
+        if let Some(store) = disk.as_mut() {
+            store.rewind(cached);
+        }
         if let Some(i) = plan.anchor {
             anchors.truncate(i + 1);
             e.restore(&anchors[i].state);
-            eprintln!("Rewound to {cached} tokens");
+            if !hydrated {
+                eprintln!("Rewound to {cached} tokens");
+            }
         } else if cached == 0 {
             anchors.clear();
             e.reset_state();
@@ -475,9 +551,25 @@ pub fn serve(mut e: impl Backend) {
         } else {
             ids.len()
         };
+        // Capture the common tool schema independently of project-specific
+        // messages. Never cut a tool definition or image at a byte offset.
+        let shared = if disk.is_some() && cached == 0 && prompt.starts_with("\x01Ssystem\n") {
+            ids.iter()
+                .position(|&id| id == 248046)
+                .map(|i| i + 1)
+                .filter(|&n| n >= 512 && n < split && plan.images.iter().all(|im| im.start >= n))
+        } else {
+            None
+        };
         while done < ids.len() && !stopped() {
             let left = ids.len() - done;
-            let span = if done < split { split - done } else { left };
+            let span = if let Some(n) = shared.filter(|&n| done < n) {
+                n - done
+            } else if done < split {
+                split - done
+            } else {
+                left
+            };
             let count = span.div_ceil(span.div_ceil(e.batch()));
             id = if use_mm {
                 e.ingest_mm(
@@ -493,9 +585,15 @@ pub fn serve(mut e: impl Backend) {
             };
             done += count;
             pos += count;
+            let common = shared == Some(done);
+            // Persist progress on long reads, including a suffix after reuse.
+            let durable = disk.is_some() && done / 8192 > (done - count) / 8192;
             if done < ids.len()
                 && !in_image(plan.skip + done)
-                && (done == split || crossed_checkpoint(total, cached, done - count, done))
+                && (common
+                    || durable
+                    || done == split
+                    || crossed_checkpoint(total, cached, done - count, done))
             {
                 save(
                     &mut anchors,
@@ -505,6 +603,9 @@ pub fn serve(mut e: impl Backend) {
                     tail_imgs_before(plan.skip + done),
                     pos,
                 );
+                if common || durable || (done == split && n >= 512) {
+                    persist(&mut disk, &e, anchors.last(), common);
+                }
             }
             writeln!(out, "progress {pos}").unwrap();
         }
@@ -589,6 +690,20 @@ pub fn serve(mut e: impl Backend) {
             start.elapsed().as_secs_f64()
         )
         .unwrap();
+        persist(&mut disk, &e, anchors.last(), false);
+    }
+}
+fn persist<E: Backend>(
+    disk: &mut Option<cache::Store>,
+    e: &E,
+    anchor: Option<&Anchor<E::Snapshot>>,
+    shared: bool,
+) {
+    if let (Some(store), Some(a)) = (disk.as_mut(), anchor) {
+        if let Err(err) = store.save(e, a, shared) {
+            eprintln!("Disabling SSD cache for this worker: {err}");
+            *disk = None;
+        }
     }
 }
 #[cfg(test)]
