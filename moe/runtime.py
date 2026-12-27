@@ -94,7 +94,7 @@ class Runtime:
         self.error = ""
         self.closed = False
         self.mutex = threading.Lock()
-        self.log = deque(maxlen=36)
+        self.log = deque(maxlen=200)
         self.launch(self.current)
 
     def launch(self, settings):

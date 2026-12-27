@@ -217,11 +217,11 @@ def exercise(s):
         data.view_release.set()
         page.wait_for_timeout(250)
         assert page.inner_text("#fileText") == "two.js"
-        click("#sessionList button:first-child")
+        click("#sessionList .projectLine:first-child button:first-child")
         assert data.switch_entered.wait(2)
         assert page.inner_text("#projectName") == "Sample"
         # A more recent selection wins even if the earlier response arrives last.
-        click("#sessionList button:last-child")
+        click("#sessionList .projectLine:last-child button:first-child")
         data.switch_release.set()
         page.wait_for_timeout(500)
         assert page.inner_text("#projectName") == "Sample"
@@ -237,7 +237,7 @@ def exercise(s):
         data.active = "one"
         click("#workMode")
         last = page.locator("#workTurns article").last
-        last.locator("details[open]").wait_for()
+        last.locator("details.piActivity[open]").wait_for()
         assert last.locator(".result").text_content() == ""
         stopped["state"] = "stopped"
         data.active = None

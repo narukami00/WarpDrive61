@@ -1,0 +1,42 @@
+{
+  "benchmarks": {
+    "svg_astrolabe": {
+      "title": "Vintage Brass Celestial Astrolabe & Compass Rose (Standalone SVG)",
+      "domain": "svg",
+      "seedFiles": [],
+      "prompt": "Create a detailed standalone SVG illustration (astrolabe.svg) of a vintage brass celestial astrolabe and mariner's compass rose with concentric degree scales, star pointers, ornate suspension ring/bezel, engraved markings, and crisp typography.",
+      "settings": {
+        "mode": "build",
+        "budget": "256",
+        "tokens": 12288,
+        "steps": 36,
+        "minutes": 20,
+        "repair": true,
+        "dynamicTest": true,
+        "visionReview": true,
+        "webSearch": false,
+        "allowCommands": false,
+        "projectRules": false
+      }
+    },
+    "3d_bonsai": {
+      "title": "3D Japanese Cherry Blossom Bonsai in Glazed Pot (Three.js)",
+      "domain": "3d",
+      "seedFiles": ["three.min.js"],
+      "prompt": "Create an interactive 3D Japanese cherry blossom bonsai tree in a glazed ceramic pot on a sculpted wooden display stand using the local three.min.js bundle. Include orbit controls, layered organically curved trunk and branches, rich pink blossom canopy, gentle falling petals, and clean warm sunlit studio lighting with a subtle minimal HUD.",
+      "settings": {
+        "mode": "build",
+        "budget": "256",
+        "tokens": 12288,
+        "steps": 44,
+        "minutes": 25,
+        "repair": true,
+        "dynamicTest": true,
+        "visionReview": true,
+        "webSearch": false,
+        "allowCommands": false,
+        "projectRules": false
+      }
+    }
+  }
+}

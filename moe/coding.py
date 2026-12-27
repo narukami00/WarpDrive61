@@ -70,8 +70,8 @@ def svg_document(output):
 
 
 def pi_settings(context):
-    reserve = min(context // 3, max(5120, context // 5))
-    keep = min(16384, context // 4)
+    reserve = min(context // 3, max(5120, min(10240, context // 5)))
+    keep = min(6144, context // 8)
     return {
         "compaction": {
             "enabled": True,

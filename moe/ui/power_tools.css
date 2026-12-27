@@ -1,0 +1,214 @@
+/* Power-user ergonomics: SSD prefix cache inspector, alert toggles, command palette */
+
+#ssdCacheSection {
+  border: 1px solid var(--theme-line, var(--line, #292e35));
+  border-radius: 10px;
+  background: var(--theme-rail, var(--panel, #181c22));
+  padding: 8px 12px;
+  margin: 10px 0;
+}
+
+#ssdCacheSection > summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--theme-ink, var(--ink, #f2f4f6));
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 0;
+  user-select: none;
+}
+
+#ssdCacheSection > summary::-webkit-details-marker {
+  display: none;
+}
+
+#ssdCacheSection > summary::after {
+  content: "▸";
+  font-size: 11px;
+  color: var(--theme-muted, var(--muted, #969da8));
+  transition: transform 0.15s ease;
+}
+
+#ssdCacheSection[open] > summary::after {
+  transform: rotate(90deg);
+}
+
+#ssdCacheMeta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font: 12px var(--mono, Consolas, monospace);
+  color: var(--theme-muted, var(--muted, #969da8));
+  margin: 8px 0 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--theme-line, var(--line, #292e35));
+}
+
+.ssdCacheMetaText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+
+.ssdCacheRefresh {
+  font: 12px 'Segoe UI', system-ui, sans-serif;
+  padding: 4px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--theme-line, var(--line, #292e35));
+  background: var(--raised, #1c2128);
+  color: var(--theme-ink, var(--ink, #f2f4f6));
+}
+
+.ssdCacheRefresh:hover {
+  border-color: var(--accent, #78f5d0);
+  color: var(--accent, #78f5d0);
+}
+
+#ssdCacheList {
+  display: grid;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.ssdCacheRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--raised, #1c2128);
+  border: 1px solid var(--theme-line, var(--line, #292e35));
+}
+
+.ssdCacheRow.pinned {
+  border-color: var(--accent, #78f5d0);
+}
+
+.ssdCacheInfo {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ssdCachePrimary {
+  font: 12px var(--mono, Consolas, monospace);
+  color: var(--theme-ink, var(--ink, #f2f4f6));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ssdCacheBadges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ssdCacheBadge {
+  font: 10px var(--mono, Consolas, monospace);
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--theme-line, var(--line, #292e35));
+  color: var(--theme-muted, var(--muted, #969da8));
+}
+
+.ssdCacheBadge.shared {
+  color: var(--accent, #78f5d0);
+  border-color: var(--accent, #78f5d0);
+}
+
+.ssdCacheBadge.pinned {
+  background: var(--accent, #78f5d0);
+  color: var(--onAccent, #0f3029);
+  border-color: var(--accent, #78f5d0);
+  font-weight: 600;
+}
+
+.ssdCacheActions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+
+.ssdCacheActions button {
+  padding: 4px 8px;
+  font-size: 12px;
+  border-radius: 6px;
+  border: 1px solid var(--theme-line, var(--line, #292e35));
+  background: var(--theme-base, var(--panel, #101318));
+  color: var(--theme-muted, var(--muted, #969da8));
+}
+
+.ssdCacheActions button:hover {
+  color: var(--theme-ink, var(--ink, #f2f4f6));
+  border-color: var(--theme-muted, var(--muted, #969da8));
+}
+
+.ssdCacheActions button.ssdPinBtn[aria-pressed="true"] {
+  color: var(--accent, #78f5d0);
+  border-color: var(--accent, #78f5d0);
+}
+
+.ssdCacheActions button.ssdEvictBtn:hover {
+  color: var(--warning, #e6b56e);
+  border-color: var(--warning, #e6b56e);
+}
+
+.ssdCacheEmpty,
+.ssdCacheError {
+  font-size: 12px;
+  color: var(--theme-muted, var(--muted, #969da8));
+  padding: 8px 4px;
+}
+
+.ssdCacheError {
+  color: var(--warning, #e6b56e);
+}
+
+#workspaceActions #alertToggleButton[data-sound="false"] {
+  opacity: 0.55;
+}
+
+#preferences .warpAlertRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--theme-ink, var(--ink, #f2f4f6));
+}
+
+#preferences .warpAlertRow:hover {
+  background: var(--hover, #ffffff0c);
+}
+
+#preferences .warpAlertRow input[type="checkbox"] {
+  accent-color: var(--accent, #78f5d0);
+  width: 16px;
+  height: 16px;
+  cursor: pointer;
+}
+
+#commandResults button.powerCmd {
+  justify-content: space-between;
+  width: 100%;
+  text-align: left;
+}
