@@ -2,12 +2,12 @@
 
 **Native Rust + CUDA local LLM inference, multimodal Agent Studio, and remote Hermes integration engineered for an 8 GiB NVIDIA Quadro P4000 (Pascal SM 6.1).**
 
-[![Hardware](https://img.shields.io/badge/GPU-Quadro%20P4000%208%20GiB%20(SM%206.1)-76b900?style=flat-square)](#qwen4-35b-a3b-performance)
-[![Engine](https://img.shields.io/badge/Engine-Native%20Rust%20%2B%20CUDA%20(No%20llama.cpp)-c2410c?style=flat-square)](#pascal--moe-engine-optimizations)
-[![Model](https://img.shields.io/badge/Active%20Model-Qwen4--35B--A3B%20%2B%20Native%20Vision-0f766e?style=flat-square)](#qwen4-35b-a3b-performance)
-[![Context](https://img.shields.io/badge/Context-80K%20Default%20%C2%B7%20120K%20Exp.-2563eb?style=flat-square)](#50k--120k-context-parity-matrix)
-[![Hermes](https://img.shields.io/badge/Hermes%20Local%20Stress-9%2F9%20Pass%20%C2%B7%20100%25%20Warm%20KV-6d28d9?style=flat-square)](#hermes-agent--telegram-integration)
-[![Tests](https://img.shields.io/badge/Offline%20Test%20Gate-324%20Passed%20%C2%B7%200%20Failed-15803d?style=flat-square)](#automated-test-suite)
+[![GPU: Quadro P4000 8 GiB SM 6.1](moe/docs/badges/gpu.svg)](#qwen4-35b-a3b-performance)
+[![Engine: Native Rust + CUDA, No llama.cpp](moe/docs/badges/engine.svg)](#pascal--moe-engine-optimizations)
+[![Model: Qwen4-35B-A3B + Native Vision](moe/docs/badges/model.svg)](#qwen4-35b-a3b-performance)
+[![Context: 80K Default, 120K Exp.](moe/docs/badges/context.svg)](#50k--120k-context-parity-matrix)
+[![Hermes: 9/9 Stress, 100% Warm KV](moe/docs/badges/hermes.svg)](#hermes-agent--telegram-integration)
+[![Tests: 324 Offline Passed](moe/docs/badges/tests.svg)](#automated-test-suite)
 
 WarpDrive61 runs **Qwen4-35B-A3B** (plus **Cyber-Tiel-Coder 35B A3B** and dense **Gemma 4 E4B**) from scratch on a 2017 Windows laptop (**Quadro P4000 8 GiB**, **Core i7-7820HQ 4C/8T**, **32 GiB RAM**) with **zero `llama.cpp` dependency**. Rust memory-maps GGUF weights directly, lock-free AVX2 workers evaluate offloaded MoE experts, custom NVRTC Pascal CUDA kernels saturate GDDR5 bandwidth, a zero-VRAM CPU ViT runs native `mmproj` vision, and an integrated browser **Agent Studio + OpenAI `/v1` Server + WSL2 Hermes Bridge** turns the machine into a full-stack local coding, research, academic document, and remote Telegram workstation.
 
