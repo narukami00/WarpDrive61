@@ -1,0 +1,6 @@
+Reservation ledger, Python 3.11+
+replay(stock, events) -> (available, held, rejected).
+stock maps SKU strings to non-negative unit counts. Copy it. Each event is a dict. Valid input has a nonempty string id (unique event key), a nonempty string ref (reservation), and op among hold/release/ship. Missing, empty or wrong-typed required fields reject the event. Ignore duplicate valid string ids silently after their first occurrence, even if the first occurrence was rejected. Invalid ids never enter the seen set. Record rejected events as their zero-based input indices in order.
+hold needs sku in stock and qty a positive int, never bool. Fail on insufficient stock or any previously successful ref including closed ones. Deduct stock. Store open reservations as held[ref]=(sku,remaining).
+release or ship use only ref and optional qty, default remaining. Reject unknown/closed ref, bad qty or excess without partial effects. release returns units to stock. ship permanently consumes held units. Delete closed entries. Rejected holds do not consume a ref.
+summary(stock, events, prices) uses replay. Return a list of (sku, available_units, held_units, held_value_cents) tuples sorted by sku, including zero-stock SKUs. prices maps each SKU to integer cents. Held value is just current held units times unit price. No changes to inputs.

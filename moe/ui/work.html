@@ -1,0 +1,250 @@
+<nav id="modes" aria-label="Workspace">
+<span id="modePill" aria-hidden="true"></span>
+<button id="chatMode" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 1-8 8H5l-3 2 2-6a9 9 0 1 1 16-4Z"/></svg>Chat</button>
+<button id="workMode" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 6h6l2-3h4l2 3h4v14H3zM9 11l-2 2 2 2m6-4 2 2-2 2"/></svg>Work</button>
+</nav>
+<button id="engineOpen" title="Local engine settings and worker log" aria-label="Engine settings"><svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 9h6v6H9z"/></svg><span></span></button>
+<div id="projects">
+<button id="pickProject" class="pick"><svg viewBox="0 0 24 24"><path d="M3 6V4h7l3 3h9v13H3zM3 10h19"/></svg>Open folder</button>
+<button id="playground"><svg viewBox="0 0 24 24"><path d="M9 3h6m-5 0v5l-5 9a2 2 0 0 0 1.7 3h10.6a2 2 0 0 0 1.7-3l-5-9V3"/></svg>New sandbox</button>
+<button class="upper" id="showRecentWork" title="Open project home">Work sessions ↗</button>
+<div id="projectFilter"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input id="projectQuery" placeholder="Search projects" aria-label="Search projects"></div><div id="sessionList"></div><p id="projectNone" hidden>No matching projects</p>
+<div id="sideNote"><strong id="piVersion">Pi</strong><small>Local files · Review before apply</small></div>
+</div>
+<section id="workApp">
+<div id="workMain">
+<div id="landing">
+<svg class="blueprint" viewBox="0 0 260 126" aria-hidden="true">
+<defs><pattern id="dotgrid" width="13" height="13" patternUnits="userSpaceOnUse"><circle cx="3" cy="3" r="1" stroke="none" fill="var(--muted)" opacity=".34"/></pattern><linearGradient id="folderInk" x2=".85" y2="1"><stop stop-color="var(--accent)" stop-opacity=".46"/><stop offset="1" stop-color="var(--panel)"/></linearGradient></defs>
+<rect width="260" height="126" fill="url(#dotgrid)" stroke="none"/>
+<path d="M75 87V38q0-6 6-6h33l10 10h53q7 0 7 7v48H82q-7 0-7-10Z" fill="var(--panel)" stroke="var(--accent)"/>
+<path d="M94 61V24l62-6 7 43" fill="var(--raised,#1c232c)" stroke="var(--muted)"/><path d="m106 35 38-4m-36 13 24-2" stroke="var(--muted)"/>
+<path d="M75 93l10-35q1-4 6-4h98q5 0 4 5l-10 35q-2 6-7 6H81q-7 0-6-7Z" fill="url(#folderInk)" stroke="var(--accent)"/>
+<path d="m128 70-8 7 7 6m20-13 6 7-9 6m-4-16-8 19" stroke="var(--ink)" stroke-width="2.6"/>
+</svg>
+<h1>Work with Pi</h1><p>Open a trusted folder to explore code, plan changes, run live browser &amp; code tests, and review diffs.</p>
+<div><button id="pickStart" class="primary">Open folder</button> <button id="emptyStart">Start empty</button></div>
+<div id="recentWork" class="recentWork" hidden><h2>Recent projects</h2><div id="recentWorkList"></div></div><small>Pi works in a private copy. Your files change only when you apply a diff.</small>
+</div>
+<div id="workSession" hidden>
+<div id="projectBar" hidden>
+<div class="projectCrumb">
+  <div class="projectCrumbTop">
+    <b id="projectName" title="Double-click to rename project"></b>
+    <span id="sandboxBadge" class="sandboxBadge" hidden>Sandbox</span>
+    <button id="promoteQuick" type="button" class="promoteQuick" hidden title="Save this sandbox as a real project folder on disk">Promote →</button>
+    <span class="crumbSep" aria-hidden="true">/</span>
+    <button id="threadPickerBtn" type="button" class="threadPickerBtn" popovertarget="threadPickerMenu" title="Switch or create chat threads in this project"><span id="activeThreadTitle">Main thread</span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button>
+  </div>
+  <small id="projectRoot"></small>
+</div>
+<div id="threadPickerMenu" popover class="composerMenu threadPickerMenu" aria-label="Project threads"></div>
+<div class="barTools" role="toolbar" aria-label="Project controls">
+<button id="goalOpen" type="button" class="barIconBtn" title="Autonomous Goal &amp; Milestone Map" aria-label="Autonomous Goal &amp; Map"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5"/></svg><span class="barPill" hidden></span></button>
+<button id="livePreview" type="button" class="barIconBtn" hidden title="Live preview" aria-label="Live preview"><svg viewBox="0 0 24 24"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg></button>
+<button id="inspectFiles" type="button" class="barIconBtn" title="Files and changes" aria-label="Files and changes"><svg viewBox="0 0 24 24"><path d="M3 6a2 2 0 012-2h5l2 3h7a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg><span class="barCount" hidden></span></button>
+<button id="sessionMenu" type="button" class="barIconBtn" title="Project settings &amp; memory" aria-label="Project settings &amp; memory"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg></button>
+</div>
+</div>
+<div id="workFeed"><div id="workTurns"></div></div>
+<div id="workDock">
+<div id="goalBanner" hidden>
+<i class="goalDot"></i><div class="goalBannerText"><strong id="goalBannerTitle"></strong><small id="goalBannerMeta"></small></div>
+<button id="goalBannerPause" type="button" class="iconBtn" title="Pause after current cycle" aria-label="Pause goal"><svg viewBox="0 0 24 24"><path d="M7 5h3v14H7zM14 5h3v14h-3z"/></svg></button>
+<button id="goalBannerResume" type="button" class="iconBtn" hidden title="Resume autonomous goal" aria-label="Resume goal"><svg viewBox="0 0 24 24"><path d="M7 5l12 7-12 7z"/></svg></button>
+<button id="goalBannerStop" type="button" class="iconBtn dangerIcon" title="Stop goal immediately" aria-label="Stop goal"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg></button>
+<button id="goalBannerMap" type="button" class="iconBtn" title="Open Goal & Map panel" aria-label="Open Goal Map"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5"/></svg></button>
+</div>
+<div id="approvalBanner" hidden role="alertdialog" aria-label="Command approval">
+<div class="approvalHead"><svg viewBox="0 0 24 24"><path d="M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7l8-4z"/></svg><strong>Command permission</strong><small id="approvalReason"></small></div>
+<code id="approvalCmd"></code>
+<div class="approvalBtns">
+<button id="approveOnce" type="button" class="primary">Allow once</button>
+<button id="approvePrefix" type="button"></button>
+<button id="approveAll" type="button" title="Allow all commands in this session without asking">Allow all</button>
+<button id="approveDeny" type="button" class="dangerBtn">Deny</button>
+</div>
+</div>
+<div id="questionBanner" hidden role="dialog" aria-label="Clarification question">
+<div class="questionHead"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.7 2.2c-.8.4-1.2 1-1.2 1.8m0 3.2h.01"/></svg><strong id="questionTitle">Quick clarification</strong><small id="questionCount"></small></div>
+<div id="questionBody"></div>
+<div class="questionFoot">
+<button id="questionSkip" type="button">Use defaults</button>
+<button id="questionSubmit" type="button" class="primary">Continue →</button>
+</div>
+</div>
+<div id="reviewNotice" hidden></div>
+<div id="mentionMenu" hidden role="listbox" aria-label="Mention file"></div>
+<div id="workComposer">
+<div id="workRefs" hidden aria-label="Attached references"></div>
+<input id="workFile" type="file" multiple hidden>
+<textarea id="workPrompt" aria-label="Pi task" title="Type @ to mention a file" rows="1" maxlength="12000" placeholder="Describe a task for this folder… (type @ to mention files)"></textarea>
+<div class="workTools">
+<button type="button" id="workAttach" aria-label="Attach reference images or files" title="Attach reference images, text or code. Use @ for project files."><svg viewBox="0 0 24 24"><path d="M21 11.5 12 20.4a6.2 6.2 0 0 1-8.8-8.8L13 1.9a4.1 4.1 0 0 1 5.8 5.8l-9.7 9.7a2 2 0 1 1-2.9-2.9L15 5.8"/></svg></button>
+<select id="workKind" aria-label="Pi permissions"><option value="plan">Plan</option><option value="build">Build</option></select>
+<button type="button" class="trayButton" id="workToolsButton" aria-label="Tools" popovertarget="workToolsMenu"><svg viewBox="0 0 24 24"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"/></svg></button>
+<div id="workToolsMenu" popover class="composerMenu" aria-label="Pi tools">
+<button id="toggleDirector" type="button" class="iconToggle" aria-pressed="true" aria-label="Guided director" title="Guided Director (Auto): upfront blueprint + visual polish pass in Build (click to toggle; configure Auto / Always / Legacy in Controls)"><svg viewBox="0 0 24 24"><polygon points="12 3 21 8 12 13 3 8 12 3"/><path d="M3 13l9 5 9-5M3 18l9 5 9-5"/></svg>Guided workflow</button>
+<button id="toggleWeb" type="button" class="iconToggle" aria-pressed="true" aria-label="Live web search" title="Live web search & doc fetch (web_search, web_fetch)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>Web search</button>
+<button id="toggleTest" type="button" class="iconToggle" aria-pressed="true" aria-label="Dynamic tests" title="Dynamic browser inspection, screenshots, and Python/Node/MV3 tests"><svg viewBox="0 0 24 24"><path d="M9 3h6m-5 0v5l-5 9a2 2 0 0 0 1.7 3h10.6a2 2 0 0 0 1.7-3l-5-9V3"/></svg>Dynamic tests</button>
+<button id="toggleCmd" type="button" class="iconToggle" aria-pressed="true" aria-label="Command runner" title="Command runner in Build (click to toggle; configure Ask / Allow all in Controls)"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m5 0h5"/></svg><i class="policyDot" hidden></i>Command runner</button>
+</div>
+<button type="button" id="workLevel" class="trayButton thinkingPicker" popovertarget="workLevelMenu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3c0 6-3 9-9 9 6 0 9 3 9 9 0-6 3-9 9-9-6 0-9-3-9-9Z"/></svg><span></span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button><div popover id="workLevelMenu" class="composerMenu thinkingMenu" aria-label="Thinking level"></div><button id="taskSettings" title="Reasoning, output tokens and task controls" aria-label="Pi controls"><svg viewBox="0 0 24 24"><path d="M3 7h4m5 0h9M3 17h9m5 0h4M7 5h5v4H7zM12 15h5v4h-5z"/></svg></button>
+<button id="workSteer" type="button" hidden title="Send steering note to Pi mid-run" aria-label="Steer Pi mid-run"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h7m6-2 4 2-4 2"/></svg></button>
+<button id="workSend" class="primary iconSend" aria-label="Run task" title="Run task"><svg viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
+</div></div>
+<div id="workHint"></div>
+</div>
+</div>
+</div>
+<div id="inspector" hidden>
+<div class="inspectBar"><button id="fileList">Files</button><button id="changeList">Changes</button><button id="importFilesBtn" type="button" class="iconBtn" title="Add external files to draft" aria-label="Add files"><svg viewBox="0 0 24 24"><path d="M12 16V4m-5 5 5-5 5 5M4 17v3h16v-3"/></svg></button><button id="newFileBtn" type="button" class="iconBtn" title="Create new file in draft" aria-label="New file"><svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M12 18v-6m-3 3h6"/></svg></button><button id="closeInspector" title="Close file inspector" aria-label="Close file inspector">✕</button></div>
+<input id="fileQuery" placeholder="Filter files" aria-label="Filter files">
+<small id="fileCount"></small><div id="fileItems"></div>
+<div id="filePreview" hidden><div class="inspectBar"><b id="fileName"></b><button id="viewDiff" class="iconBtn" title="Show diff" aria-label="Show diff"><svg viewBox="0 0 24 24"><path d="M12 4v16M4 8h5M6.5 5.5v5M15 16h5"/></svg></button><button id="viewFile" class="iconBtn" title="Show full source" aria-label="Show full source"><svg viewBox="0 0 24 24"><path d="m7 6-6 6 6 6m10-12 6 6-6 6M14 4l-4 16"/></svg></button><button id="useFile" class="iconBtn" title="Mention file in prompt (@)" aria-label="Mention file"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M16 12v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-4 7.5"/></svg></button><button id="revertFile" class="iconBtn" hidden title="Revert this file to disk snapshot" aria-label="Revert file"><svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg></button><button id="runBrowser" class="iconBtn" hidden title="Open draft in Chrome" aria-label="Open in Chrome"><svg viewBox="0 0 24 24"><path d="M14 4h6v6m0-6-9 9M10 6H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4"/></svg></button><button id="previewFile" class="iconBtn" title="Live preview in canvas" aria-label="Preview file"><svg viewBox="0 0 24 24"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg></button></div><div id="fileImageWrap" hidden><img id="fileImage" alt="Image preview"></div><pre id="fileText"></pre></div>
+<div id="reviewActions"><small id="checks"></small><div><button id="discardChanges" title="Discard all pending changes">Discard</button><button id="promoteToSaveBtn" type="button" class="promoteSaveBtn" hidden title="Promote this sandbox to a real folder on disk">Promote to save on disk →</button><button id="applyChanges" class="primary">Apply changes</button></div></div>
+</div>
+<div id="goalPanel" hidden>
+<div class="inspectBar">
+<button id="goalTabMapBtn" type="button" class="selected">Map</button>
+<button id="goalTabNotesBtn" type="button">Notes</button>
+<button id="goalTabJournalBtn" type="button">Journal</button>
+<button id="goalSetupToggle" type="button" class="iconBtn" title="New or edit goal" aria-label="Configure goal"><svg viewBox="0 0 24 24"><path d="M4 16 17 3l4 4L8 20l-5 1zM14 6l4 4"/></svg></button>
+<button id="closeGoal" type="button" title="Close Goal & Map panel" aria-label="Close Goal panel">✕</button>
+</div>
+<form id="goalSetup">
+<p class="goalIntro">Set an overarching objective for multi-cycle autonomous execution. Pi plans a Milestone Map, researches &amp; builds iteratively, rotates context automatically, and verifies every criterion before completing.</p>
+<label for="goalTitleInput">Title <small>(optional)</small></label>
+<input id="goalTitleInput" placeholder="e.g. Build & benchmark local vector search engine" maxlength="140">
+<label for="goalObjectiveInput">Overarching goal</label>
+<textarea id="goalObjectiveInput" rows="4" maxlength="8000" required placeholder="Describe the complete end state, deliverables, research depth, or engineering requirements…"></textarea>
+<label for="goalKindInput">Workflow mode</label>
+<select id="goalKindInput">
+<option value="auto">Auto (code + research as needed)</option>
+<option value="code">Software &amp; Engineering</option>
+<option value="research">Deep Research &amp; Report</option>
+<option value="hybrid">Hybrid (Research + Implementation)</option>
+</select>
+<label for="goalCriteriaInput">Acceptance criteria <small>(one per line, or leave blank for Pi to propose)</small></label>
+<textarea id="goalCriteriaInput" rows="3" maxlength="3000" placeholder="Unit tests pass&#10;Live browser check passes with zero errors&#10;Findings documented in REPORT.md"></textarea>
+<div class="fields">
+<label>Max cycles <small>(0 = unlimited)</small><input id="goalMaxCycles" type="number" min="0" max="1000" value="50"></label>
+<label>Max hours <small>(0 = unlimited, 168 = 1 wk)</small><input id="goalMaxHours" type="number" min="0" max="168" value="24"></label>
+<label>Calls / cycle<input id="goalCycleSteps" type="number" min="4" max="48" value="36"></label>
+<label>Fresh context every <small>(cycles)</small><input id="goalFreshEvery" type="number" min="1" max="20" value="8"></label>
+<label>Reasoning / step<select id="goalBudget"><option value="off">Off</option><option value="adaptive">Auto+ (Adaptive)</option><option value="128">128</option><option value="256">256</option><option value="512">512</option><option value="1024" selected>1024</option><option value="2048">2048</option><option value="4096">4096</option></select></label>
+<label>Cooldown <small>(sec)</small><input id="goalCooldown" type="number" min="0" max="300" value="5"></label>
+</div>
+<label class="switch"><input type="checkbox" id="goalCritic">Require a fresh read-only Pi review before completion (manual Apply only)</label>
+<label class="switch"><input type="checkbox" id="goalVision">Use the local vision critic for this goal’s browser checks</label>
+<label for="goalCmdPolicy">Command permissions during autonomous cycles</label>
+<select id="goalCmdPolicy">
+<option value="allow_all">Allow all commands (unattended multi-hour runs)</option>
+<option value="ask">Ask per command kind</option>
+</select>
+<label class="switch" style="margin-top:8px"><input type="checkbox" id="goalAutoApply">Auto-apply verified changes to disk after each completed milestone</label>
+<div class="goalFormFoot">
+<button id="goalSetupCancel" type="button" hidden>Back to Map</button>
+<button id="goalStartBtn" type="submit" class="primary">Start Autonomous Goal</button>
+</div>
+</form>
+<div id="goalView" hidden>
+<div class="goalHeadCard">
+<div class="goalHeadTop">
+<strong id="goalViewTitle"></strong>
+<span id="goalStatusPill" class="goalPill"></span>
+</div>
+<small id="goalViewMeta"></small>
+<div class="goalBarTrack"><div id="goalBarFill"></div></div>
+<div class="goalControls">
+<button id="goalPauseBtn" type="button" class="iconBtn" title="Pause after current cycle" aria-label="Pause goal"><svg viewBox="0 0 24 24"><path d="M7 5h3v14H7zM14 5h3v14h-3z"/></svg></button>
+<button id="goalResumeBtn" type="button" class="iconBtn primaryIcon" title="Resume autonomous goal" aria-label="Resume goal"><svg viewBox="0 0 24 24"><path d="M7 5l12 7-12 7z"/></svg></button>
+<button id="goalStopBtn" type="button" class="iconBtn dangerIcon" title="Stop goal immediately" aria-label="Stop goal"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg></button>
+<button id="goalExportBtn" type="button" class="iconBtn" title="Export Markdown report to draft (GOAL_REPORT.md)" aria-label="Export report"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg></button>
+<button id="goalClearBtn" type="button" class="iconBtn dangerIcon" title="Clear goal from this session" aria-label="Clear goal"><svg viewBox="0 0 24 24"><path d="M4 7h16m-10 4v6m4-6v6M6 7l1 13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-13M9 7V4h6v3"/></svg></button>
+</div>
+</div>
+<div id="goalTabMap" class="goalTabPane">
+<div id="goalSummaryBox" hidden></div>
+<div class="goalSectionHead">Milestone Map</div>
+<div id="goalMilestones"></div>
+<div class="goalSectionHead">Acceptance Criteria</div>
+<div id="goalCriteriaList"></div>
+<form id="goalDirectiveForm" class="goalDirectiveForm">
+<input id="goalDirectiveInput" placeholder="Send directive or add steering note to goal…" maxlength="1500" aria-label="Goal directive">
+<button type="submit" class="iconBtn" title="Queue directive for Pi" aria-label="Send directive"><svg viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
+</form>
+</div>
+<div id="goalTabNotes" class="goalTabPane" hidden>
+<div id="goalNotesList"></div>
+</div>
+<div id="goalTabJournal" class="goalTabPane" hidden>
+<div id="goalJournalList"></div>
+</div>
+</div>
+</div>
+</section>
+<dialog id="sessionActions"><h2 id="sessionTitle">Project session</h2><p id="activeFolder"></p>
+<div id="contextBreakdown" class="small" style="margin:0 0 10px;opacity:.88"></div>
+<button id="openProject" hidden>Open draft in Chrome</button>
+<button id="compactSession">Compact session context</button>
+<button id="distillMemory">Distill memory to WARP.md</button>
+<button id="rewindLast">Undo last prompt</button>
+<button id="newWorktree">Isolate in a new Git worktree</button>
+<button id="forkSession">New session from disk</button>
+<button id="renameSession">Rename session</button>
+<button id="refreshProject">Refresh files from disk</button>
+<button id="undoApply">Undo last apply</button>
+<button id="exportWork">Save task history</button>
+<button id="forgetProject">Remove session</button>
+<footer><button data-dismiss>Close</button></footer></dialog>
+<dialog id="piOptions"><form id="piForm"><h2>Pi controls</h2>
+<p>Limits apply to this session. Each Pi request shares its output budget between reasoning and the reply. Presets add thinking to 15,000 answer tokens. Short contexts may reduce the total.</p>
+<div class="fields"><label>Reasoning tokens per request<select id="piBudget"><option value="adaptive">Auto+ (Adaptive per step)</option><option value="auto">Automatic (unbounded)</option><option value="off">Off</option><option value="128">128</option><option value="256">256</option><option value="512">512</option><option value="1024">1024</option><option value="2048">2048</option><option value="4096">4096</option><option value="8192">8192</option></select></label>
+<label>Max output tokens per request<input id="piTokens" type="number" required min="128" max="32768"></label>
+<label>Tool calls per task<input id="piSteps" type="number" required min="1" max="128"></label>
+<label>Minutes per task<input id="piMinutes" type="number" required min="1" max="120"></label>
+<label>Build workflow<select id="piGuided"><option value="auto">Guided · Auto (visual &amp; new builds)</option><option value="always">Guided · Always (force blueprint + polish)</option><option value="off">Legacy · Direct unguided Build</option></select></label>
+<label>Visual polish passes<select id="piPolish"><option value="0">0 (Blueprint only)</option><option value="1" selected>1 pass</option><option value="2">2 passes</option><option value="3">3 passes</option></select></label></div>
+<div class="switchStack">
+<label class="switch"><input type="checkbox" id="piVision">Review browser captures with the local vision model</label>
+<label class="switch"><input type="checkbox" id="piDynamic">Enable dynamic browser &amp; code testing in Build (browser_check + run_test)</label>
+<label class="switch"><input type="checkbox" id="piWebSearch">Enable live web search &amp; doc fetch (web_search + web_fetch)</label>
+<label class="switch"><input type="checkbox" id="piCommands">Enable command execution in Build (run_command)</label>
+<label class="switch"><input type="checkbox" id="piAskUser">Allow Pi to ask clarification questions when requirements are open-ended (ask_user)</label>
+<label class="switch"><input type="checkbox" id="piProjectRules">Auto-load project conventions (AGENTS.md / WARP.md)</label>
+<label class="switch"><input type="checkbox" id="piRepair">Retry once after a failed check or malformed tool call</label>
+</div>
+<label>Command permission policy<select id="piCmdPolicy"><option value="ask">Ask per command kind (remember allowed prefixes)</option><option value="allow_all">Allow all commands automatically in this session</option></select></label>
+<div id="prefixBox" hidden><small>Always-allowed command prefixes in this session:</small><div id="prefixChips"></div></div>
+<label for="piAllowed">Limit edits to these files</label><textarea id="piAllowed" rows="3" placeholder="src/main.py&#10;tests/test_main.py"></textarea>
+<small>One exact relative path per line. Leave blank for supported files in the review copy. Plan always runs read-only.</small>
+<div class="ruleHead">Required text checks<button id="addRule" type="button">＋ Add check</button></div>
+<div id="piRules"></div>
+<small>Build can verify exact text in up to eight files. Checks run on the draft before Apply. They do not run your code.</small>
+<label for="webEntry">Automatic Chrome smoke test after Build (optional)</label>
+<input id="webEntry" placeholder="index.html" maxlength="450">
+<small>Enter an HTML path only for trusted projects to force an automatic post-Build Chrome check. When Dynamic testing is on, Pi can also call browser_check on any HTML file interactively.</small>
+<footer><button type="button" data-dismiss>Cancel</button><button class="primary">Save controls</button></footer></form></dialog>
+<dialog id="shotDialog">
+<div class="engineTitle"><h2 id="shotTitle">Browser capture</h2><button type="button" data-dismiss aria-label="Close screenshot">✕</button></div>
+<p id="shotMeta" class="small"></p>
+<nav id="captureStrip" aria-label="Screenshot gallery"></nav><div class="shotChoices"><label>Before <select id="shotBefore"></select></label><label>After <select id="shotAfter"></select></label></div><div id="shotFrame"><div id="shotCompare"><img id="shotImg" alt="Before capture"><div id="shotOverlay"><img id="shotAfterImg" alt="After capture"></div></div></div><label class="shotSlider">Compare captures <input id="shotSplit" type="range" min="0" max="100" value="50" aria-label="Comparison position"></label>
+<footer><button type="button" id="attachCapture" hidden>Attach to prompt</button><button type="button" data-dismiss class="primary">Close</button></footer>
+</dialog>
+<dialog id="engineDialog"><form id="engineForm">
+<div class="engineTitle"><h2>Local engine</h2><button type="button" data-dismiss aria-label="Close engine">✕</button></div>
+<div class="machineCard"><strong id="engineName"></strong><span id="engineStatus"></span></div>
+<label for="engineCtx">Context window <small>tokens</small></label>
+<div class="presets"><button type="button" data-ctx="8192">8K</button><button type="button" data-ctx="32768">32K</button><button type="button" data-ctx="65536">64K</button><button type="button" data-ctx="102400">100K</button><input id="engineCtx" type="number" aria-label="Context tokens" required min="1024" max="131072"></div>
+<div class="fields">
+<label>CPU threads<input type="number" id="engineThreads" required min="1" max="8"></label>
+<label>GPU expert layers<select id="engineGpu"><option value="-1">Automatic</option></select></label>
+<label>Prefill batch<input type="number" id="engineBatch" min="0" max="8192" required><small>0 uses the engine default</small></label>
+<div><label class="switch"><input type="checkbox" id="engineCache">Expert cache</label><label class="switch"><input type="checkbox" id="engineLazy">Skip disk warmup</label></div>
+</div>
+<details><summary>Worker log and launch flags</summary><pre id="engineLog"></pre></details>
+<p>Reloading clears the model cache for all clients. Chats and work sessions stay here. Successful settings become the next startup defaults.</p>
+<div id="engineError" role="alert"></div>
+<footer><button id="engineDefaults" type="button">Defaults</button><button id="restartServer" type="button" title="Restart Python server & worker cleanly">Restart server</button><button id="unloadModel" type="button">Unload</button><button class="primary" id="restartModel">Save & reload</button></footer>
+</form></dialog>

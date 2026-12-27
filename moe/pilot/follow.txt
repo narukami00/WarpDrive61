@@ -1,0 +1,1 @@
+Using the earlier KESTREL result from this session, apply this change only: lower cap by 17, increase reserve by 4. Status is still GREEN. Return ONLY JSON with keys site, owner, cap, reserve, usable and proceed. Threshold remains 160. No tools or explanation.

@@ -1,0 +1,521 @@
+/* WarpDrive61 — Image Lightbox & Interactive Canvas Annotator */
+/* Pure CSS matching WarpDrive61 design tokens; zero external assets */
+
+.warpImgChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 240px;
+  padding: 3px 4px 3px 3px;
+  border: 1px solid var(--edge, var(--theme-line, #303944));
+  border-radius: 10px;
+  background: var(--raised, #1a1f27);
+  color: var(--ink, var(--theme-ink, #f2f4f6));
+  transition: border-color 0.15s ease, background 0.15s ease;
+  vertical-align: middle;
+}
+
+.warpImgChip:hover,
+.warpImgChip:focus-within {
+  border-color: color-mix(in srgb, var(--accent, #78f5d0) 48%, var(--edge, var(--theme-line, #303944)));
+  background: var(--tint, var(--hover, #212832));
+}
+
+.warpImgChipMain {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+  padding: 2px 5px 2px 2px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.2;
+}
+
+.warpImgChipMain:hover {
+  background: transparent;
+  color: var(--ink, #f2f4f6);
+}
+
+.warpImgChipThumb {
+  width: 30px;
+  height: 30px;
+  object-fit: cover;
+  border-radius: 6px;
+  border: 1px solid var(--line, var(--theme-line, #292e35));
+  background: var(--bg, var(--theme-base, #0f1318));
+  flex: none;
+  display: block;
+}
+
+.warpImgChipName {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--ink, var(--theme-ink, #edf2f7));
+}
+
+.warpImgChipIconBtn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted, var(--theme-muted, #969da8));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.warpImgChipIconBtn svg {
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.85;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.warpImgChipEdit:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent, #78f5d0) 16%, transparent);
+  color: var(--accent, #78f5d0);
+}
+
+.warpImgChipRemove:hover:not(:disabled) {
+  background: rgba(255, 59, 48, 0.18);
+  color: #ff6b63;
+}
+
+.warpImgChipIconBtn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+/* Shared Dialog Chrome */
+dialog.warpModalDialog {
+  box-sizing: border-box;
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--edge, var(--theme-line, #333c48));
+  border-radius: 16px;
+  background: var(--panel, #161b22);
+  color: var(--ink, var(--theme-ink, #f2f4f6));
+  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.62);
+  overflow: hidden;
+  max-height: 94dvh;
+}
+
+dialog.warpModalDialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.warpModalDialog::backdrop {
+  background: rgba(5, 8, 12, 0.78);
+  backdrop-filter: blur(5px);
+}
+
+.warpModalHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--line, var(--theme-line, #28303b));
+  background: var(--raised, #1a2028);
+  flex: none;
+}
+
+.warpModalTitleGroup {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.warpModalTitle {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.warpModalMeta {
+  font: 11px var(--mono, Consolas, monospace);
+  color: var(--muted, var(--theme-muted, #969da8));
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line, var(--theme-line, #2e3743));
+  background: var(--bg, var(--theme-base, #10141a));
+  white-space: nowrap;
+  flex: none;
+}
+
+.warpModalClose {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 8px;
+  border: 0;
+  background: transparent;
+  color: var(--muted, var(--theme-muted, #969da8));
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  flex: none;
+}
+
+.warpModalClose:hover {
+  background: var(--tint, var(--hover, rgba(255, 255, 255, 0.08)));
+  color: var(--ink, #fff);
+}
+
+.warpModalFoot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--line, var(--theme-line, #28303b));
+  background: var(--raised, #1a2028);
+  flex: none;
+  flex-wrap: wrap;
+}
+
+.warpModalFootLeft {
+  margin-right: auto;
+  font-size: 12px;
+  color: var(--muted, var(--theme-muted, #8e98a6));
+}
+
+.warpBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 13px;
+  border-radius: 9px;
+  border: 1px solid var(--edge, var(--theme-line, #323c48));
+  background: var(--panel, #171c23);
+  color: var(--ink, var(--theme-ink, #f2f4f6));
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.warpBtn:hover:not(:disabled) {
+  background: var(--tint, var(--hover, rgba(255, 255, 255, 0.07)));
+  border-color: var(--muted, #5c6674);
+}
+
+.warpBtn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.warpBtn svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.85;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.warpBtnPrimary {
+  background: var(--accent, #78f5d0);
+  border-color: var(--accent, #78f5d0);
+  color: var(--onAccent, #0b241d);
+  font-weight: 600;
+}
+
+.warpBtnPrimary:hover:not(:disabled) {
+  background: var(--theme-accent, #9effe0);
+  border-color: var(--theme-accent, #9effe0);
+  color: var(--onAccent, #0b241d);
+}
+
+.warpBtnDanger {
+  color: #ff7b72;
+  border-color: rgba(255, 59, 48, 0.35);
+}
+
+.warpBtnDanger:hover:not(:disabled) {
+  background: rgba(255, 59, 48, 0.15);
+  border-color: rgba(255, 59, 48, 0.65);
+  color: #ff948c;
+}
+
+/* Lightbox Dialog */
+#warpLightboxDialog {
+  width: min(92vw, 1080px);
+}
+
+.warpLightboxStage {
+  flex: 1;
+  min-height: 240px;
+  max-height: calc(94dvh - 130px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  background: var(--bg, var(--theme-base, #0b0e12));
+  overflow: auto;
+}
+
+.warpLightboxImg {
+  max-width: 100%;
+  max-height: calc(94dvh - 170px);
+  width: auto;
+  height: auto;
+  border-radius: 8px;
+  border: 1px solid var(--line, var(--theme-line, #262e38));
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
+  display: block;
+}
+
+/* Annotator Dialog */
+#warpAnnotateDialog {
+  width: min(96vw, 1200px);
+}
+
+.warpAnnotateToolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--line, var(--theme-line, #262e38));
+  background: var(--panel, #141920);
+  flex-wrap: wrap;
+  flex: none;
+}
+
+.warpToolGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px;
+  border-radius: 9px;
+  border: 1px solid var(--line, var(--theme-line, #29323e));
+  background: var(--bg, var(--theme-base, #0d1117));
+}
+
+.warpToolBtn {
+  height: 30px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted, var(--theme-muted, #9aa4b2));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.warpToolBtn:hover:not(:disabled) {
+  background: var(--tint, var(--hover, rgba(255, 255, 255, 0.08)));
+  color: var(--ink, #f2f4f6);
+}
+
+.warpToolBtn[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent, #78f5d0) 18%, transparent);
+  color: var(--accent, #78f5d0);
+}
+
+.warpToolBtn svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.warpSwatchGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 9px;
+  border: 1px solid var(--line, var(--theme-line, #29323e));
+  background: var(--bg, var(--theme-base, #0d1117));
+}
+
+.warpSwatchBtn {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+  transition: transform 0.12s ease, border-color 0.12s ease;
+}
+
+.warpSwatchBtn:hover {
+  transform: scale(1.12);
+}
+
+.warpSwatchBtn[aria-pressed="true"] {
+  border-color: #ffffff;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.28);
+}
+
+.warpWidthBtn {
+  min-width: 30px;
+  height: 28px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted, #9aa4b2);
+  font: 11px var(--mono, Consolas, monospace);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.warpWidthBtn:hover {
+  background: var(--tint, var(--hover, rgba(255, 255, 255, 0.08)));
+  color: var(--ink, #f2f4f6);
+}
+
+.warpWidthBtn[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent, #78f5d0) 18%, transparent);
+  color: var(--accent, #78f5d0);
+}
+
+.warpToolbarSpacer {
+  flex: 1;
+}
+
+.warpAnnotateStage {
+  position: relative;
+  flex: 1;
+  min-height: 280px;
+  max-height: calc(94dvh - 188px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background:
+    radial-gradient(circle at 1px 1px, rgba(255, 255, 255, 0.06) 1px, transparent 0) 0 0 / 18px 18px,
+    var(--bg, var(--theme-base, #0b0e12));
+  overflow: auto;
+}
+
+.warpCanvasFrame {
+  position: relative;
+  display: inline-flex;
+  max-width: 100%;
+  max-height: 100%;
+  line-height: 0;
+  border-radius: 8px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.52);
+  border: 1px solid var(--line, var(--theme-line, #2a333e));
+  background: #000;
+}
+
+#warpAnnotateCanvas {
+  display: block;
+  max-width: 100%;
+  max-height: calc(94dvh - 224px);
+  width: auto;
+  height: auto;
+  border-radius: 7px;
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none;
+}
+
+#warpAnnotateCanvas[data-tool="text"] {
+  cursor: text;
+}
+
+.warpTextInputWrap {
+  position: absolute;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 6px;
+  border-radius: 9px;
+  background: rgba(12, 16, 22, 0.92);
+  border: 1px solid var(--accent, #78f5d0);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  transform: translate(-4px, -50%);
+}
+
+.warpTextInput {
+  width: 190px;
+  padding: 4px 6px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: #f8fafc;
+  font: 600 13px 'Segoe UI', system-ui, sans-serif;
+}
+
+.warpTextConfirm {
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 0;
+  background: var(--accent, #78f5d0);
+  color: var(--onAccent, #0b241d);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* Subtle button injected next to #attachCapture in #shotDialog */
+#warpAnnotateCapture {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+#warpAnnotateCapture[hidden] {
+  display: none !important;
+}
+
+@media (max-width: 720px) {
+  .warpAnnotateToolbar {
+    gap: 6px;
+    padding: 8px 10px;
+  }
+  .warpToolBtn span {
+    display: none;
+  }
+  .warpModalFootLeft {
+    display: none;
+  }
+}

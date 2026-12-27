@@ -5,11 +5,13 @@
 !/.gitattributes
 !/README.md
 !/start-pascal-*.bat
+!/start-warp61-*.bat
 !/pascal/
 !/moe/
 **/.commandcode/
 **/.cache/
 **/.toolchain/
+**/todos/
 **/target/
 **/__pycache__/
 **/*.gguf

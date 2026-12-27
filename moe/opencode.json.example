@@ -1,0 +1,34 @@
+{
+  "model": "warp/cyber-tiel",
+  "small_model": "warp/cyber-tiel",
+  "enabled_providers": [
+    "warp"
+  ],
+  "provider": {
+    "warp": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "WarpDrive61",
+      "options": {
+        "baseURL": "http://127.0.0.1:8787/v1",
+        "apiKey": "local"
+      },
+      "models": {
+        "cyber-tiel": {
+          "name": "Cyber-Tiel",
+          "limit": {
+            "context": 32768,
+            "output": 4096
+          },
+          "tool_call": true
+        }
+      }
+    }
+  },
+  "permission": {
+    "*": "deny",
+    "read": "allow",
+    "edit": "allow",
+    "external_directory": "deny"
+  },
+  "autoupdate": false
+}

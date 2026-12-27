@@ -1,0 +1,7 @@
+client,attempt,mode,wall_seconds,first_input,uncached_input,cached_input,generated,reasoning,html_bytes,checks_passed,checks_total
+Codex CLI,1,Native tools,521.3,4176,43079,0,8548,1015,9447,26,26
+OpenCode,1,Native tools,196.09,1688,1710,5162,3711,573,8361,25,26
+Pi,1,Native tools,161.58,1499,1520,4705,3345,292,8883,19,26
+Oh My Pi,1,Native tools,176.43,1416,1416,,,384,0,,26
+Pi,2,HTML only,176.77,404,404,0,3740,384,9534,26,26
+Oh My Pi,2,HTML + continuation,230.95,696,4781,0,4574,384,11580,11,26
