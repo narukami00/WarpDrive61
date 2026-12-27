@@ -31,7 +31,7 @@ Use **Engine** in the header of either mode. The first launch uses 32,768 tokens
 
 - The log shows the running flags, CPU/GPU expert split, memory estimates and warmup progress. GPU layers default to automatic. The P4000 profile exposes 0–10 manual layers, 1–8 CPU threads and prefill batches up to 8,192 tokens. Batch 0 selects the native default. Expert cache needs eight threads and a batch of at least 192. Skipping warmup can slow the first request.
 - Finish active requests before changing the worker. On a failed settings change the controller attempts to reload the previous working configuration. If a saved profile fails at startup, choose **Defaults → Load model**. The last successful reload writes `moe/target/workbench/engine.json`. Defaults, model location and port are local to this installation.
-- The web panel controls this engine's supported Cyber-Tiel model. You can still override context at launch, for example from the repo root.
+- The web panel controls whichever MoE engine is loaded (`qwen4` via `start-pascal-qwen4-server.bat` / `start-warp61-sunna.bat`, or `cyber-tiel` via `start-pascal-server.bat`). You can still override context at launch, for example from the repo root.
 
 ```powershell
 .\start-pascal-server.bat --ctx 102400
@@ -55,11 +55,65 @@ The same server launcher provides both modes. Work requires Node, the Windows Pi
 
 **Trusted web drafts only.** Install Chrome and `python -m pip install --user playwright==1.66.1`. In Pi controls, enter a relative HTML path such as `index.html` to enable `browser_check` and an automatic check after Build. Leave blank to disable. Plan never runs the check. The browser loads draft web assets in a temporary profile with intercepted requests, tries a start button and canvas keys, and reports load and runtime errors. It does not validate game rules, visual quality or external dependencies. Verified refers only to these checks. Review failures before applying, as browser failures are advisory. For a project with an index.html or configured entry point, open **••• → Open draft in Chrome**. For manual testing of another page, choose a draft HTML file and **Open in Chrome**. Close that window when done. This runs JavaScript and is intended for trusted projects only.
 
-**Local data and scope.** The server accepts control requests from the loopback page with a per-process token and checks the configured API key. Choose only trusted folders. This is a local desktop tool, not a multi-user sandbox. Supported UTF-8 source and document files are copied up to 512 KiB each, 3,000 files or 64 MiB total. Hidden paths, links, common dependency, build and credential paths are skipped. The filter cannot detect every secret. The allowlist is in [projects.py](projects.py). Deleting and renaming originals are outside this profile.
+**Local data and scope.** The loopback page uses a per-process control token and the configured API key. Choose only trusted folders. Work copies up to 3,000 files or 64 MiB total. The usual file limit is 4 MiB. Some media, databases, fonts, PDFs and model assets can be up to 24 MiB each. Hidden paths, links, common dependency, build and credential paths are skipped. The filter cannot detect every secret. Check [projects.py](projects.py) for the allowlist. A Work session can contain a copy of a local database or other sensitive file. Review file changes before applying them.
 
 Active tasks survive a browser refresh. Stop ends the Pi process, and the model can take a moment to finish its current batch. A server restart marks unfinished tasks interrupted and rescans their drafts. Private copies, Pi history, the latest 50 displayed tasks and rollback files are under `moe/target/workbench/sessions`. Browser controls are saved per session in local storage. A fresh server process requires refreshing any old tabs. Keep the server local and avoid sharing chat or task exports.
 
-**Regression tests.** From `moe`, run `python -m unittest test_chat test_workbench` and `node --test test_pi.mjs`. With Playwright and Chrome installed, run `python test_ui.py` and `python test_work_stream.py`. The streaming suite uses scripted snapshots, including delayed responses, and requires no model. With Pi installed, `python test_work_ui.py` exercises the real client with scripted responses, a temporary folder in place of the native picker, and no GPU.
+**Regression tests.** From `moe`, run `python -B -m unittest discover -p "test_*.py"` (excluding opt-in `test_studio_live.py`) and `node --test test_pi.mjs test_capture.mjs`. With Playwright and Chrome installed, run `python test_ui.py`, `python test_work_stream.py`, `python test_work_refs.py`, `python test_preview.py`, and `python test_work_ui.py` (uses scripted responses and requires no GPU).
+
+
+### Isolated changes and fresh review
+
+In **Work**, open a trusted, clean Git repository root and choose **Isolate in a new Git worktree** from the session menu. Confirm the new sibling directory. Warp creates a local `warp/review-…` branch at the current commit. Apply targets that checkout. The original checkout keeps its own working files. Untracked changes must be resolved first, and ignored local dependencies may need installing in the new directory. Forgetting the session leaves the branch and worktree in place. Inspect them with `git worktree list`. A worktree separates edits but shares repository metadata and does not sandbox terminal commands.
+
+For an autonomous Goal, set explicit acceptance criteria and enable the fresh read-only review before completion. After the normal verification gates pass, a separate Pi session reads the draft and gives a verdict for every criterion. Missing reads, inconclusive verdicts, changed criteria and failures block approval. Feedback returns to the builder. This uses the same underlying model with a fresh conversation and can take extra prefill time. Apply stays manual. The reviewer cannot run tests, so ask the builder for test evidence.
+
+### Inspecting UI, SVG and 3D work
+
+See [Work preview guide](STUDIO.md) for **Mark up**, **Visual review**, **Design inspector**, **Record a bug**, **Version history**, **Frame lab**, **Run & terminal** and the additional document, data, media, diagram and 3D viewers.
+
+Open **Work → Preview** to inspect the review copy. Use the filename menu to switch between HTML/HTM pages, SVGs, images, Markdown, JSON and CSV/TSV tables. This tab remembers the selected file for each session. The first visit uses the configured web entry when available, then looks for index, popup, nested index and custom HTML pages before other artifacts. The **Files** inspector opens the same canvas.
+
+- Choose **Fit**, **Phone**, **Tablet** or **Desktop**. Rotate switches the viewport dimensions. These are layout sizes, with your browser's existing input devices and user agent.
+- Select **Point** and click an element or a spot on an image. Work adds a reference to the prompt, including the viewport and selector when available. Press Escape to cancel. **Ask Pi** adds the current view without picking a spot. Edit the prompt before sending or steering.
+- Open the issue count for missing resources, blocked requests and JavaScript errors. **Add to prompt** includes up to five messages as untrusted text. Review them before sending. For visual feedback, open a browser capture and choose **Attach to prompt** while Pi is idle and native vision is enabled. In comparison view this uses the After image.
+- **Live** follows Pi's draft writes. Pause it to keep a game or animation running across edits. Opening **Source** also pauses updates. Source edits stay in the canvas. Download them before leaving, or reset and resume live updates.
+
+The static frame resolves local paths, including common root-relative tags, stylesheet URLs, module imports and string fetches. External CDNs remain blocked. Manifest V3 popups can use simulated extension APIs. For projects with a build step, server routes or package imports, choose **Run → Review launch**. Read the command and approve only trusted code. The process uses your OS account and can access files and the network. The managed browser uses a separate Chrome profile limited to the app origin.
+
+Enable dynamic tests in Build. For reproducible views pass the optional browser_check field `query="seed=61&time=4"` separately from the HTML entry path. Ask Pi to use `browser_check` with locally bundled dependencies. Headless WebGL checks use software rendering. A camera helper must exist in the page if the test calls it. For example, a page exposing `window.setView` can request these actions in one check.
+
+```json
+[
+  {"type":"screenshot","selector":"canvas","label":"front"},
+  {"type":"eval","expression":"window.setView('side')"},
+  {"type":"wait","ms":250},
+  {"type":"screenshot","selector":"canvas","label":"side"}
+]
+```
+
+Up to four labeled captures and a final full viewport are available. A selector clips to the visible part of an element. The report includes palette, dominant color, luminance span, flat tiles and changed pixels for comparable frames. A blank-looking render or repeated view merits inspection. Similar colors can also be intentional. Use Pillow in the server Python environment for these measurements.
+
+### Local vision on Windows
+
+Enable **Local vision** for a Build or Goal. On this machine Warp starts the CPU-only Qwen3.5-2B observer on demand and stops it after the task or Goal loop. The main model stays on WarpDrive. No model files are downloaded by the server.
+
+| Setting | Default |
+| --- | --- |
+| `WARP_VISION_DIR` | `F:\AI Models\WarpDrive-Vision\Qwen3.5-2B` containing `Qwen3.5-2B-Q4_K_M.gguf` and `mmproj-F16.gguf` |
+| `WARP_VISION_EXE` | `%USERPROFILE%\.lmstudio\llamacpp-runtime\bin-cpu\llama-server.exe` |
+| `WARP_VISION_PORT` | 8790 on 127.0.0.1 |
+| `WARP_VISION_MODEL` | Unset for managed startup. Set to an already running local OpenAI-compatible vision model ID to manage the service yourself. |
+
+Each check sends up to five distinct JPEG views, 640 pixels on the long edge, to the optional external/sidecar vision endpoint. Images can contain project data. The observer receives numbered screenshots without the builder's captions or the design brief. Pi compares the observations to the goal. Look for contradictory observations and false positives. *(Note: On Qwen4 with `mmproj-F16.gguf`, native multimodal vision runs directly inside `qwen4_vision.py` + `warp-qwen4.exe` with 3D IMRoPE and multimodal SSD prefix caching, so the separate Qwen3.5-2B sidecar is only needed as an optional fallback or on text-only Cyber-Tiel.)*
+
+Use `drag` or `wheel` actions with a selector and pixel offsets `dx`, `dy` for real pointer events. Short eval probes support expressions or statement bodies up to 4096 characters. The tool rejects oversized probes instead of cutting them off. Captures appear in a collapsible scrollable row. Click the last capture for the visual feedback. Open a specific session directly with `http://127.0.0.1:8787/#work/<session-id>`.
+
+Vision-enabled Goals require fresh evidence for the current render files. A goal requesting both desktop and mobile must check both sizes after a render edit. Screenshots are session artifacts outside the draft. The reviewer gets the recorded observations, action outcomes, viewport sizes and change measurements. A browser smoke check alone cannot mark a Goal complete.
+
+A fresh independent review must read a file and return exactly one result per criterion. Only an exact `PASS` counts. A single final JSON object may follow review notes. Rejected criteria reopen with their specific reasons. Malformed verdicts and repeated rejection of the same checks on unchanged files block the loop for inspection. Check the Goal panel for feedback before resuming. A blocked review does not apply the draft.
+
+For cited research, request `research_search` with `source="crossref"` and a DOI or title. Only send public search terms. Check returned metadata and BibTeX against the publication before use.
 
 ## Work from the terminal
 
@@ -147,13 +201,24 @@ $body = @{
 (Invoke-RestMethod http://127.0.0.1:8787/v1/chat/completions -Method Post -ContentType application/json -Body $body).choices[0].message
 ```
 
-- GET `/health` reports load state, context size and recent timing. GET `/v1/models` and `/v1/models/cyber-tiel` expose discovery.
-- POST `/v1/chat/completions` supports plain JSON and SSE, `stream_options.include_usage`, text messages, `stop`, `max_tokens` or `max_completion_tokens`, and function tools. The request body limit is 4 MiB.
-- Pass tool definitions and return the assistant message with its tool calls followed by tool results using role `tool` and matching `tool_call_id`. The server converts model XML to structured calls and leaves execution to the client. Validate arguments and permissions before running a tool. Required or named tool choice uses prompting and validation, without constrained decoding.
-- Send the full history each turn. A single worker serializes requests. It reuses only an exact continuation of the latest rendered history. Switching conversations, changing system instructions or cancelling can require a fresh prefill. The usage field `prompt_tokens_details.cached_tokens` reports reuse.
-- Optional `enable_thinking: true` on Chat Completions opens the native thinking section. Read `reasoning_content` separately from `content` in messages or streaming deltas. Preserve it for prefix reuse. Set `reasoning_budget` to `"auto"` or a positive integer up to 131072. Usage includes `completion_tokens_details.reasoning_tokens`, `reasoning_budget` and `reasoning_capped`. Add `warp_progress: true` to streaming chat requests for `delta.warp_progress` prompt counters. POST `/v1/token-count` with chat `messages` and `enable_thinking` counts a chat prompt without advancing model state. You can also include tool definitions. With `continue_final_message: true`, end the message array with a partial assistant answer and disable thinking and tools. The response contains only the new suffix.
+- GET `/health` reports load state, context size, `nativeVision` status, queued request count (`queued`), and recent timing. GET `/v1/models` and `/v1/models/cyber-tiel` (or `/v1/models/qwen4`) expose discovery.
+- POST `/v1/chat/completions` supports plain JSON and SSE, `stream_options.include_usage`, text messages, `stop`, `max_tokens` or `max_completion_tokens`, `parallel_tool_calls: false` (enforced via single strict retry or explicit error — never silently dropping calls), function tools, and (on Qwen4 when `mmproj-F16.gguf` is present) OpenAI `image_url` (`data:image/...;base64,...`) multimodal content parts in `user` and `tool` messages. The request body limit is 24 MiB.
+- Pass tool definitions and return the assistant message with its tool calls followed by tool results using role `tool` and matching `tool_call_id`. Multi-call batches validate and reorder tool results strictly by `tool_call_id` (rejecting unknown, duplicate, or missing IDs with HTTP 400 while preserving legacy single-call and truncated history boundaries), and canonicalize `tool_calls` prior keys so re-serialized client payloads keep KV prefix reuse. The server converts model XML to structured calls and leaves execution to the client. Validate arguments and permissions before running a tool. Required or named tool choice uses prompting and validation, without constrained decoding.
+- Send the full history each turn. A single worker serializes requests with bounded queue admission (`WARP_MAX_QUEUE`, default `6`; optional `WARP_QUEUE_TIMEOUT_S` and `X-Warp-No-Wait: 1` returning HTTP `503` with `Retry-After` without cancelling active turns). Plain `/v1` thinking turns also use bounded `HarnessHistory` and SSD prefix resume when a client omits `reasoning_content` on follow-up turns. The usage field `prompt_tokens_details.cached_tokens` reports reuse.
+- Optional `enable_thinking: true` on Chat Completions opens the native thinking section. Read `reasoning_content` separately from `content` in messages or streaming deltas. Preserve it for prefix reuse (or rely on automatic server-side `HarnessHistory` recovery for exact continuations). Set `reasoning_budget` to `"auto"`, `"adaptive"`, or a positive integer up to 131072. Usage includes `completion_tokens_details.reasoning_tokens`, `reasoning_budget` and `reasoning_capped`. Add `warp_progress: true` to streaming chat requests for `delta.warp_progress` prompt counters. POST `/v1/token-count` with chat `messages` and `enable_thinking` counts a chat prompt without advancing model state. You can also include tool definitions. With `continue_final_message: true`, end the message array with a partial assistant answer and disable thinking and tools. The response contains only the new suffix.
 - Coding profiles use `/reason/auto/v1`, `/reason/off/v1` or `/reason/384/v1` as their base URL. The server handles reasoning internally for those routes and sends the client the answer and tool calls.
 - POST `/v1/responses` implements a stateless text subset for local coding clients. Send full input history including function calls and outputs. It returns text or calls as JSON or streamed events. There is no stored response retrieval, hosted tool execution or `previous_response_id` chaining.
-- Greedy decoding only. Sampling options are ignored. No input images, structured JSON mode, embeddings or multiple choices. Chat rendering supports common inline Markdown and fenced code. The UI is for text chat, while CLI harnesses handle agent loops.
+- Greedy decoding only. Sampling options are ignored. No structured JSON mode (`response_format` must be omitted, `null`, or `{"type":"text"}`), embeddings or multiple choices. Input images are supported natively on Qwen4 (`mmproj-F16.gguf` via `qwen4_vision.py` + `warp-qwen4.exe` 3D IMRoPE) across Chat UI (file attach, drag-and-drop, clipboard paste), OpenAI `/v1/chat/completions`, and Work/Goal `browser_check`; Cyber-Tiel remains text-only. Chat rendering supports common inline Markdown, image thumbnails, and fenced code.
 
-Run `python -m unittest test_chat` in `moe` for the message and tool-format tests. With Playwright for Python and Chrome installed, `python test_ui.py` checks the browser without loading the GPU.
+### Private WSL2 ↔ Windows Loopback Bridge (Windows 10 / NAT)
+
+On Windows 10 (where WSL2 `networkingMode=mirrored` is unavailable) or any NAT WSL2 setup without `sshd`, run [`wsl_bridge.py`](wsl_bridge.py) inside WSL2 to expose Windows `127.0.0.1:8787` privately on WSL2 `127.0.0.1:8787` over a single persistent multiplexed WSL2-interop stdio pipe — with zero LAN exposure, zero firewall rules, and `Host: 127.0.0.1:8787` preserved natively:
+
+```bash
+python3 "/mnt/f/__Projects/_Research/Warp Drive 61/moe/wsl_bridge.py" --check
+python3 "/mnt/f/__Projects/_Research/Warp Drive 61/moe/wsl_bridge.py" --port 8787
+```
+
+For one-command daily startup from Windows, run `start-pascal-qwen4-hermes.bat` (server + WSL2 bridge) or `start-warp61-sunna.bat` (server + Web Harness browser UI + WSL2 bridge [`start-warp61-bridge.sh`](start-warp61-bridge.sh) + WSL2 Hermes gateway [`start-warp61-gateway.sh`](start-warp61-gateway.sh)).
+
+Run `python -B -m unittest test_chat test_hermes` in `moe` for the message, tool-format, OpenAI HTTP/SSE, and bridge tests. With Playwright for Python and Chrome installed, `python test_ui.py` checks the browser without loading the GPU.
