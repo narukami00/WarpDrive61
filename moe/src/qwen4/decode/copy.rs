@@ -6,12 +6,13 @@ use std::collections::HashMap;
 const MIN_MATCH: usize = 5;
 const MAX_MATCH: usize = 48;
 const MAX_ROWS: usize = 32;
-const BACKUP: usize = (STATE + 10 * 8192 + 10 * 384) * 4;
+pub(super) const BACKUP: usize = (STATE + 10 * 8192 + 10 * 384) * 4;
 
 pub(super) struct Copier {
     prompt: Vec<u32>,
     ends: HashMap<[u32; MIN_MATCH], Vec<usize>>,
     rows: usize,
+    min_req: usize,
     proposed: usize,
     accepted: usize,
     attempts: usize,
@@ -21,6 +22,10 @@ pub(super) struct Copier {
 
 impl Copier {
     pub(super) fn new(prompt: &[u32], rows: usize) -> Self {
+        Self::with_min(prompt, rows, MIN_MATCH)
+    }
+
+    pub(super) fn with_min(prompt: &[u32], rows: usize, min_req: usize) -> Self {
         let mut ends: HashMap<_, Vec<_>> = HashMap::new();
         for (i, key) in prompt.windows(MIN_MATCH).enumerate() {
             let k: [u32; MIN_MATCH] = key.try_into().unwrap();
@@ -30,6 +35,7 @@ impl Copier {
             prompt: prompt.to_vec(),
             ends,
             rows,
+            min_req: min_req.max(MIN_MATCH),
             proposed: 0,
             accepted: 0,
             attempts: 0,
@@ -39,14 +45,14 @@ impl Copier {
     }
 
     fn continuation(&self, output: &[u32], limit: usize) -> &[u32] {
-        if limit < 2 || output.len() < MIN_MATCH {
+        if limit < 2 || output.len() < self.min_req {
             return &[];
         }
         let key: &[u32; MIN_MATCH] = output.last_chunk().unwrap();
         let Some(ends) = self.ends.get(key) else {
             return &[];
         };
-        let mut best = 0;
+        let mut best = self.min_req - 1;
         let mut found = &[][..];
         // Prefer the latest match among equal-length prefixes. Cap the
         // search on highly repetitive inputs, never the model context.
@@ -76,16 +82,23 @@ impl Copier {
         found
     }
 
-    pub(super) fn next(&mut self, r: &mut Runner, output: &[u32], remaining: usize) -> Vec<u32> {
-        let current = *output.last().unwrap();
+    /// Attempt prompt-copy speculation if a prompt continuation matches; returns None
+    /// on cooldown or no match so a unified caller can fall back to blk.40 MTP drafting.
+    pub(super) fn try_next(
+        &mut self,
+        r: &mut Runner,
+        output: &[u32],
+        remaining: usize,
+    ) -> Option<Vec<u32>> {
         if self.cooldown > 0 {
             self.cooldown -= 1;
-            return vec![r.advance(current)];
+            return None;
         }
         let draft = self.continuation(output, self.rows.min(remaining));
         if draft.is_empty() {
-            return vec![r.advance(current)];
+            return None;
         }
+        let current = *output.last().unwrap();
         let mut inputs = Vec::with_capacity(draft.len() + 1);
         inputs.push(current);
         inputs.extend_from_slice(draft);
@@ -100,7 +113,13 @@ impl Copier {
                 self.cooldown = 8;
             }
         }
-        predictions
+        Some(predictions)
+    }
+
+    pub(super) fn next(&mut self, r: &mut Runner, output: &[u32], remaining: usize) -> Vec<u32> {
+        let current = *output.last().unwrap();
+        self.try_next(r, output, remaining)
+            .unwrap_or_else(|| vec![r.advance(current)])
     }
 
     pub(super) fn worker_block(
@@ -145,7 +164,7 @@ impl Copier {
 // rows are masked by position. Speculative rows are overwritten on reuse.
 // Store the snapshot in the unused end of the prefill arena. Neither the
 // single-token graph nor the head uses this arena.
-fn checkpoint(r: &Runner, backup: u64, restore: bool) {
+pub(super) fn checkpoint(r: &Runner, backup: u64, restore: bool) {
     let mut offset = backup;
     let mut transfer = |address, bytes| {
         if restore {
@@ -165,7 +184,7 @@ fn checkpoint(r: &Runner, backup: u64, restore: bool) {
 
 // Reuse the tiled vocabulary weights across four positions. The residual
 // rows remain at the front of the prefill workspace until all heads finish.
-fn heads(r: &mut Runner, streams: u64, backup: u64, n: usize) -> Vec<u32> {
+fn heads(r: &mut Runner, streams: u64, backup: u64, n: usize) -> (Vec<u32>, u64) {
     let b = n as u32;
     let mut p = streams + (n * 8192 * 4) as u64;
     let mut alloc = |width: usize| {
@@ -209,10 +228,15 @@ fn heads(r: &mut Runner, streams: u64, backup: u64, n: usize) -> Vec<u32> {
         &mut [w["output_hc_up.weight"], packed, gate, 256, 8192, n as u64],
     );
     g.launch("q4_hc_mix", 8, b, 256, &mut [xn, gate, norm]);
+    let (head_k, head_y) = match b {
+        2 => ("q4_copy_head2", 1u32),
+        3 => ("q4_copy_head3", 1u32),
+        _ => ("q4_copy_head4", b.div_ceil(4)),
+    };
     g.launch(
-        "q4_copy_head4",
+        head_k,
         248320 / 8,
-        b.div_ceil(4),
+        head_y,
         256,
         &mut [
             w["output.weight"],
@@ -259,25 +283,101 @@ fn heads(r: &mut Runner, streams: u64, backup: u64, n: usize) -> Vec<u32> {
         eprintln!("copy head audit: {n} rows matched all logits");
     }
     r.g.copy(r.logits, logits + ((n - 1) * 248320 * 4) as u64, 248320 * 4);
-    ids
+    (ids, logits)
 }
 
-fn verify(r: &mut Runner, inputs: &[u32]) -> Vec<u32> {
+pub(super) fn verify(r: &mut Runner, inputs: &[u32]) -> Vec<u32> {
     let n = inputs.len();
     assert!((2..=MAX_ROWS).contains(&n) && r.at + n <= r.ctx);
-    let (streams, backup) = r.workspace.draft_space(n, BACKUP);
-    let (start, start_mpos, start_tail, history) = (r.at, r.mpos, r.tail_pos3, r.history);
-    checkpoint(r, backup, false);
-    r.ingest_prompt(inputs, n);
+    let rewind_bytes = prefill::RewindTrace::bytes(n);
+    let use_fast_rewind = r.mpos == r.at
+        && std::env::var_os("WARP_Q4_SLOW_REWIND").is_none()
+        && ((n + 1) << 20) + BACKUP + rewind_bytes <= r.workspace.bytes;
     let grouped = std::env::var_os("WARP_Q4_COMPACT_HEAD").is_none()
         && std::env::var_os("WARP_Q4_COPY_SERIAL").is_none();
-    let predictions = grouped.then(|| heads(r, streams, backup, n));
+    let use_vgraph = use_fast_rewind
+        && grouped
+        && n <= 8
+        && r.profile.is_none()
+        && std::env::var_os("WARP_Q4_AUDIT_COPY").is_none()
+        && std::env::var_os("WARP_Q4_NO_VGRAPH").is_none();
+    let (start, start_mpos, start_tail, history) = (r.at, r.mpos, r.tail_pos3, r.history);
+    if use_vgraph {
+        let hot_min = if std::env::var_os("WARP_Q4_NO_HOT_PREFILL").is_none() {
+            r.hot.as_ref().map_or(40, HotCache::min_layer)
+        } else {
+            40
+        };
+        let sp_grp = r.sparse.as_ref().is_some_and(|s| s.grouped_prefill);
+        let key = (n, hot_min, sp_grp);
+        if !r.vgraphs.contains_key(&key) {
+            if let Some(vg) = vgraph::VerifyGraph::capture(r, n) {
+                r.vgraphs.insert(key, vg);
+            }
+        }
+        if let Some(vg) = r.vgraphs.remove(&key) {
+            let ids = vg.run(r, inputs);
+            let mut output = Vec::with_capacity(n);
+            for row in 0..n {
+                let id = ids[row];
+                output.push(id);
+                if row + 1 < n && inputs[row + 1] != id {
+                    let used = row + 1;
+                    r.g.copy(r.streams, vg.streams + (row * 8192 * 4) as u64, 8192 * 4);
+                    r.g.copy(r.logits, vg.logits + (row * 248320 * 4) as u64, 248320 * 4);
+                    checkpoint(r, vg.backup, true);
+                    r.at = start;
+                    r.mpos = start_mpos;
+                    r.tail_pos3 = start_tail;
+                    r.history = history;
+                    r.weights.table.advance_history(&mut r.history, &inputs[..used]);
+                    let old = start_tail;
+                    for j in 0..3 {
+                        let idx = used as isize - 3 + j as isize;
+                        r.tail_pos3[j] = if idx < 0 {
+                            old[(3 + idx) as usize]
+                        } else {
+                            [(start_mpos + idx as usize) as i32; 3]
+                        };
+                    }
+                    r.apply_rewind(&vg.rewind, start, start_mpos, used);
+                    r.at = start + used;
+                    r.mpos = start_mpos + used;
+                    if let Some(hot) = r.hot.as_mut() {
+                        hot.pump_verify_uploads(&r.g, &r.weights.experts, used);
+                    }
+                    r.vgraphs.insert(key, vg);
+                    return output;
+                }
+            }
+            if let Some(hot) = r.hot.as_mut() {
+                hot.pump_verify_uploads(&r.g, &r.weights.experts, n);
+            }
+            r.vgraphs.insert(key, vg);
+            return output;
+        }
+    }
+    let (streams, backup, rewind) = if use_fast_rewind {
+        let (s, tail) = r.workspace.draft_space(n, BACKUP + rewind_bytes);
+        (s, tail + rewind_bytes as u64, Some(prefill::RewindTrace::at(tail, n)))
+    } else {
+        let (s, b) = r.workspace.draft_space(n, BACKUP);
+        (s, b, None)
+    };
+    let head_limit = if let Some(tr) = rewind { tr.qkv } else { backup };
+    checkpoint(r, backup, false);
+    if let Some(tr) = rewind {
+        r.ingest_prompt_rewind(inputs, &tr);
+    } else {
+        r.ingest_prompt(inputs, n);
+    }
+    let predictions = grouped.then(|| heads(r, streams, head_limit, n));
     let mut output = Vec::with_capacity(n);
     // A successful batch commits n inputs and yields n next IDs including
     // the bonus prediction. On rejection, keep only the matching prefix
     // and the first corrected prediction. Never emit an unchecked ID.
     for row in 0..n {
-        let id = if let Some(ids) = &predictions {
+        let id = if let Some((ids, _)) = &predictions {
             ids[row]
         } else {
             r.g.copy(r.streams, streams + (row * 8192 * 4) as u64, 8192 * 4);
@@ -285,32 +385,66 @@ fn verify(r: &mut Runner, inputs: &[u32]) -> Vec<u32> {
         };
         output.push(id);
         if row + 1 < n && inputs[row + 1] != id {
-            checkpoint(r, backup, true);
-            r.at = start;
-            r.mpos = start_mpos;
-            r.tail_pos3 = start_tail;
-            r.history = history;
             let used = row + 1;
-            let replay = if used == 1 {
-                r.advance(inputs[0])
+            if let Some(tr) = rewind {
+                // Fast <2ms bit-exact rewind: copy accepted row's streams & logits BEFORE
+                // apply_rewind reuses workspace.base as scratch, restore backup, and roll
+                // only DeltaNet + PLE + sparse tail forward by `used` tokens!
+                r.g.copy(r.streams, streams + (row * 8192 * 4) as u64, 8192 * 4);
+                if let Some((_, logits_ptr)) = &predictions {
+                    r.g.copy(r.logits, logits_ptr + (row * 248320 * 4) as u64, 248320 * 4);
+                }
+                checkpoint(r, backup, true);
+                r.at = start;
+                r.mpos = start_mpos;
+                r.tail_pos3 = start_tail;
+                r.history = history;
+                r.weights.table.advance_history(&mut r.history, &inputs[..used]);
+                let old = start_tail;
+                for j in 0..3 {
+                    let idx = used as isize - 3 + j as isize;
+                    r.tail_pos3[j] = if idx < 0 {
+                        old[(3 + idx) as usize]
+                    } else {
+                        [(start_mpos + idx as usize) as i32; 3]
+                    };
+                }
+                r.apply_rewind(&tr, start, start_mpos, used);
+                r.at = start + used;
+                r.mpos = start_mpos + used;
             } else {
-                r.extend(&inputs[..used], used).0
-            };
-            assert_eq!(id, replay, "rejected prefix changed greedy prediction");
+                checkpoint(r, backup, true);
+                r.at = start;
+                r.mpos = start_mpos;
+                r.tail_pos3 = start_tail;
+                r.history = history;
+                let replay = if used == 1 {
+                    r.advance(inputs[0])
+                } else {
+                    r.extend(&inputs[..used], used).0
+                };
+                assert_eq!(id, replay, "rejected prefix changed greedy prediction");
+            }
+            if let Some(hot) = r.hot.as_mut() {
+                hot.pump_verify_uploads(&r.g, &r.weights.experts, used);
+            }
             return output;
         }
     }
     if let Some(hot) = r.hot.as_mut() {
-        hot.pump_uploads(&r.g, &r.weights.experts, true);
+        hot.pump_verify_uploads(&r.g, &r.weights.experts, n);
     }
     output
 }
 
 pub(super) fn worker(r: &Runner, text: &str, limit: usize) -> Option<Copier> {
-    let rows = std::env::var("WARP_Q4_WORK_COPY")
-        .ok()?
-        .parse::<usize>()
-        .ok()?;
+    let rows = if let Ok(v) = std::env::var("WARP_Q4_WORK_COPY") {
+        v.parse::<usize>().ok()?
+    } else if std::env::var("WARP_Q4_WORK_SPEC").as_deref() != Ok("0") {
+        24usize
+    } else {
+        return None;
+    };
     if !(2..=MAX_ROWS).contains(&rows) || limit < 16 || text.len() < 128 {
         return None;
     }

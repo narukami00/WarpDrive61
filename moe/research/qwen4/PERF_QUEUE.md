@@ -2,6 +2,77 @@
 
 Run from the repository's `moe` directory on the `moe` branch. Keep generated logs and local models out of Git. The UI server and test worker share the GPU. Run only one inference worker at a time.
 
+## 25 December, 300 cold prefill & 50K–120K decode / native blk.40 MTP push
+
+Promoted verified build to `target/release/warp-qwen4.exe` (`target/release/warp-qwen4.exe.pre-perf-push.bak` and `.pre-vision.bak` preserved). All optimizations below preserve exact greedy token IDs, `WARP_Q4_VERIFY=1` 0-differing-bit state/logit parity, native `mmproj` vision, SSD prefix caching, and Pi Work recovery. Ordinary 1-token decode and exact speculative decode (Prompt-Copy + native `blk.40` NextN/MTP) are reported separately.
+
+### What changed (all bit-exact, 0 differing bits)
+
+1. **Cold prefill toward 300+ tok/s (`qwen4.cu`, `src/expert.rs`, `src/qwen4/decode/prefill.rs`, `src/qwen4/decode/hot.rs`)**:
+   - **P1 single-pass multi-route CPU kernel** (`apply_many` in `src/expert.rs`, with direct `dot_rows` fast path for `m <= 4`): reads each compressed expert weight block once across up to 64 routed tokens (~37% less CPU DDR4 traffic).
+   - **P2 double-buffered pinned HtoD + `grp32` GPU prefill hot tiles**: `q4_hot_gu12/23_grp32` & `q4_hot_down13_grp32` (4-way unrolled), `q4_make_tiles32`, and zero-sync pinned `pinned_miss`/`pinned_map` uploads (`send` dropped `234 → 5.1 ms`).
+   - **P3.2 / P3.3 balanced PCIe expert streaming + direct cold `HotCache` admission + split-K Q8 GEMM**:
+     - Added bit-exact 32×64 4-group split-K `q4_mm8_w4` (`qkv_gate` 2.18×, `attn_q` 2.27×, `out` 1.70×) and 64×64 2-pass `q4_mm8_exact64_k256` (`hc_up` 1.85×, explicit `__fadd_rn`), plus `q4_mvf_t8` (2.51×), `q4_scan_delta` (2.05×), and `q4_bf16_rows` (6.6×).
+     - Added direct cold-start `HotCache::claim_direct_slot` (`STREAM_DIRECT_WAVE=32`) and balanced GPU streaming (`target_gpu_pct=73`, `min_routes=3`, tunable via `WARP_Q4_GPU_PCT`) over a 29 MiB double-buffered `UploadStream` ring overlapped with CPU light misses (`start/finish_masked_ranks_into`).
+     - Automatic RAM-aware placement (`auto` prefers `40 CPU / 0 GPU` standalone for maximum hot slots, or `38 CPU / 2 GPU` under `server.py` with `mmproj-F16.gguf` via a 3 GiB worker RAM reserve + single-pass `warm_experts` including `blk.40` so Windows file cache never pages).
+2. **Ordinary 1-token decode (`qwen4.cu`, `src/expert.rs`, `src/qwen4/decode/sparse.rs`, `src/qwen4/decode.rs`)**:
+   - Added 4-pool-per-warp `q4_qsa_score4` (4× fewer CTAs at 50K–120K, exact `W+32*j` order, 0 differing bits) and used `qsa_score_tile` for all `b >= 2`.
+   - Added lock-free 8-thread dynamic work-stealing `steal_decode` (256-row gate/up halves + 512-row down quarters for `count=2..8` misses) and enabled the combined `grouped` (`q4_multi_mv8` + `q4_conv_l2` + `q4_shared_pack`) + `tuned` (`q4_hc_down8` + `q4_mv8_pair`) + `steal_decode` stack by default (`WARP_Q4_*=0` opt-outs).
+3. **Exact speculative decode: CUDA-graphed `VerifyGraph(n=2..8)`, `<2 ms` DeltaNet rewind, & graphed native `blk.40` NextN/MTP (`src/qwen4/decode/vgraph.rs`, `mtp.rs`, `copy.rs`, `hot.rs`, `src/expert.rs`, `src/worker.rs`)**:
+   - **`<2 ms` bit-exact DeltaNet-only rewind** (`RewindTrace`, `apply_rewind`): captures pre-conv `(qkv, beta, alpha)`, Layer 1 PLE `padded`, and sparse `raw` keys during verify; on rejection, restores checkpoint and rolls only `scan_conv + l2 + scan_delta + ple_state + qsa_tail` forward by `used` tokens (eliminating ~50 ms 40-layer replay).
+   - **CUDA-graphed `VerifyGraph(n=2..8)`**: eliminates ~18.5 ms of WDDM `cuLaunchKernel` overhead per verify; uses fused `*_packed_rows`, 4-row `q4_hc_down8_t2..5`, `q4_mm8_s2..5`/`t2..5`, fused `q4_finish_ffn_hot_rows`, and 4 KiB smem `q4_copy_head2..5` (6 blocks/SM vs 1 block/SM with 32 KiB smem).
+   - **CPU `StealBatchJob`**: row-split lock-free work-stealing + `_MM_HINT_T0` prefetch for `n <= 8` verify misses (~1.5× lower CPU miss latency).
+   - **Native `blk.40` NextN/MTP drafter (`mtp.rs`)**: loads all 27 dense `blk.40.*` tensors (`38.4 MiB`) + 2,048-slot dense KV (`4 MiB`) + `6 MiB` scratch (`48 MiB` VRAM total) and runs `blk.40`'s 256 routed Q5_K experts (`528 MiB`) on CPU. Captured into 2 CUDA graphs (`pre` with fused `q4_mv13_eh4` + overlapped `shared_expert`; `post` with `q4_six_head_v2` + `q4_argmax_prob` exact softmax probability) for **~4.9–5.1 ms/draft**. Confidence-gated early exit (`cum_p < 0.78`, skip verify if `p_0 < 0.25`, tunable via `WARP_Q4_MTP_THRESH`) unified with 8-token-match Prompt-Copy (`spec` mode, default-on in `--worker` with `WARP_Q4_WORK_SPEC=0` opt-out, CLI opt-in via `WARP_Q4_SPEC=1` or `WARP_Q4_MTP=1..8`).
+   - **Fixed `HotCache` verify adaptation** (`observe_verify_layer`, `pump_verify_uploads` with bounded cold-fill `<=128` and token-cadence step/decay) and 512-batch worker interior checkpointing (`crossed_checkpoint`).
+
+### Full 50K / 80K / 100K / 120K context parity matrix (promoted binary, `batch=512`, `WARP_Q4_VERIFY=1`, `WARP_Q4_PROBE_SPEC=1`)
+
+Every depth verified **`recall=true`** ("amber falcon"), **`different logits 0, finite=true`** vs 1-token sequential replay of the final 50 tokens, and **`exact_match=true`** (all 97 greedy token IDs identical between ordinary and speculative `spec` decode).
+
+| Context `--ctx` | Probe depth | Placement (CPU/GPU + fixed hot) | 10K cold PP | Cumulative cold PP | Ordinary TG (96 tok) | Speculative `spec` TG (96 tok) | MTP accept | Log |
+|---:|---:|---|---:|---:|---:|---:|---:|---|
+| 50,000 | 49,900 | 40/0 + 1,828 fixed | 317.09 tok/s | **310.06 tok/s** | **24.13 tok/s** | **35.30 tok/s** (+46.3%) | 70.8% (63/89) | `target/perf-step6-matrix-20261225-141000/probe50k.log` |
+| 80,000 | 50,000 | 40/0 + 1,481 fixed | 316.03 tok/s | **309.74 tok/s** | **23.72 tok/s** | **33.32 tok/s** (+40.5%) | 67.8% (61/90) | `target/perf-step6-matrix-20261225-141000/probe80k.log` |
+| 80,000 | 79,900 | 40/0 + 1,481 fixed | 316.03 tok/s | **299.10 tok/s** | **23.92 tok/s** | **34.14 tok/s** (+42.7%) | 70.5% (62/88) | `target/perf-step6-matrix-20261225-141000/probe80k.log` |
+| 120,000 | 100,000 | 40/0 + 1,018 fixed | 314.90 tok/s | **294.36 tok/s** | **23.52 tok/s** | **30.30 tok/s** (+28.8%) | 64.8% (59/91) | `target/perf-step6-matrix-20261225-141000/probe120k.log` |
+| 120,000 | 119,900 | 40/0 + 1,018 fixed | 314.90 tok/s | **286.49 tok/s** | **23.45 tok/s** | **32.60 tok/s** (+39.0%) | 68.1% (62/91) | `target/perf-step6-matrix-20261225-141000/probe120k.log` |
+
+### Paired 80K short/medium workload comparison (`--ctx 80000 --gpu 0`, `WARP_Q4_VERIFY=1`, 0 differing bits)
+
+| Workload | Baseline PP (`base80k.log`) | Final Cold PP | Baseline Ordinary TG | Final Ordinary TG (`dec`) | Final Unified `spec` TG (`thresh=0.78`) | Spec Accept | Log |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `mixed` (3,376 tok, batch 512) | 177.19 tok/s | **291.36–293.54 tok/s** (+65.7%) | 23.76 tok/s | **27.02 tok/s** (+13.7%) | **30.68 tok/s** (+29.1%) | 60.0% (66/110) | `target/perf-step5g-thresh-20261225-135800/t78.log` |
+| `source` (1,689 tok, batch 512) | 152.60 tok/s | **280.47–285.98 tok/s** (+87.4%) | 24.95 tok/s | **27.71 tok/s** (+11.1%) | **31.54 tok/s** (+26.4%) | 54.3% (69/127) | `target/perf-step5g-thresh-20261225-135800/t78.log` |
+| `code` (43 tok, 64 out, cold cache) | 72.6 tok/s | 79.5 tok/s | 24.52 tok/s | **27.10 tok/s** (warm **31.91** in `smoke.py`) | **36.37 tok/s** (+34.2% vs cold) | 82.1% (46/56) | `target/perf-step5g-thresh-20261225-135800/t78.log` |
+| `novel` (51 tok, 128 out, cold cache) | 76.6 tok/s | 79.2 tok/s | 26.36 tok/s | **27.86 tok/s** | **33.54 tok/s** (+20.4%) | 63.1% (82/130) | `target/perf-step5g-thresh-20261225-135800/t78.log` |
+| `echo` (244 tok, 64 out) | 106.3 tok/s | 108.8 tok/s | 27.16 tok/s | **30.66 tok/s** (+12.9%) | **61.95–63.38 tok/s** (2.2×) | 95.0% (57/60) | `target/perf-step5g-thresh-20261225-135800/t78.log` |
+| `edit` (265 tok, 64 out) | 85.9 tok/s | 98.0 tok/s | 26.83 tok/s | **30.01 tok/s** | **76.83–84.11 tok/s** (2.6–3.1×) | 95.0% (57/60) | `target/perf-step5g-thresh-20261225-135800/t78.log` |
+
+### Regression gate (all green on promoted `target/release/warp-qwen4.exe`)
+
+- `cargo +stable-x86_64-pc-windows-gnu test --offline`: **17/17 passed** (`0` failed).
+- `cargo +stable-x86_64-pc-windows-gnu test --release --offline --features qwen4 --target-dir target/qwen4-build -- --include-ignored --test-threads=1`: **45/45 passed** (includes `batched_projection_parity` for `q4_mm8_w4`, `q4_mm8_exact64_k256`, `q4_mm8_s2..5`, `q4_mm8_t2..5`, `q4_hc_down8_t2..5`, plus all sparse, hot, fused, grouped, and multimodal SSD tests).
+- `python -B research/qwen4/smoke.py --tokens 64`: **PASS** (`64/64` reference tokens, **31.91 tok/s** ordinary coding median decode, **166.68 tok/s** 43-tok prompt).
+- `python -B research/qwen4/bench.py --paired-code --batch 128`: **PASS** (fused **31.58 tok/s** vs unfused 20.44 tok/s, +54.5%, 0 differing bits).
+- `python -B research/qwen4/prefix_smoke.py`: **PASS** (297.8–300.8 tok/s worker prefill, SSD prefix hit in 0.051 s, tool call + MTP verified).
+- `python -B research/qwen4/prefix_work.py`: **PASS** (`30.2–34.2 tok/s` worker decode with `spec_mtp` during reasoning, SSD prefix + relaunch + follow-up).
+- Live HTTP `server.py --ctx 80000 --no-browser` (`38 CPU / 2 GPU` auto with `mmproj-F16.gguf`, zero paging): **`server_smoke.py` PASS**, **`recovery_smoke.py` PASS** (**311.6 tok/s** cold 3.2K HTTP prefill, **33.68 tok/s** HTTP decode, interior rewind at `2,754/3,201`), **native multimodal vision PASS** (`' red'` on 64×64 PNG).
+- `python -B -m unittest test_chat test_workbench`: **61/61 passed**.
+
+### Abandoned / negative ideas (do not repeat)
+
+- `q4_mm8_t64`, `q4_mm8_exact64`, `q4_mm8_w8` — superseded & removed by `q4_mm8_w4` + `q4_mm8_exact64_k256`.
+- Raising `WARP_Q4_GPU_PCT` > 75% with `min_routes=2` — regressed `284 → 210 tok/s` (streaming 2-route experts wastes PCIe to save tiny CPU work).
+- Host pinned bounce buffer for `stream_dma` — double-touched DDR4, regressed `source` `285 → 256 tok/s` (direct pageable `dma.copy_async` won).
+- `WARP_Q4_MTP_ROPE_SHIFT=-1` — lowered `code mtp3` acceptance `80.7% → 74.1%` (`rope_shift=0` is exact).
+- Cold-fill `fill=512` inside `pump_verify_uploads` — starved DDR4 for 3–4 verify steps before publishing (`fill<=128` won).
+- `q4_mm8_s4` (`R=1`) on large `rows >= 2048` — lost 4× activation reuse vs `q4_mm8_t4` (`R=4`); keep `s2..5` for `rows <= 512` and `t2..5` for `rows > 512`.
+
+### Next performance ideas (optional future work)
+
+- **Warm `blk.40` MTP KV on the final 64–128 prompt tokens**: `blk.40` starts decode with `kv_len=0`, giving 82% acceptance on short prompts (`code`) vs 54–60% on long prompt-quoting tasks (`source`, `mixed`). A ~10 ms pre-decode KV fill of `blk.40` on the last 64 prompt tokens (or using `blk.40` batched prefill on the final chunk) could lift `source`/`mixed` acceptance from ~58% → ~75%+, pushing speculative decode into the **40–48+ tok/s** range even on long-context prose/code explanation.
+- **Per-token `q4_hot_gu/down` specialization for `n = 2..5` verify**: Currently `VerifyGraph` runs `q4_enqueue_hot` + `q4_make_tiles8` + `q4_hot_gu/down_grp`; on high-hit warmed steps, `hot_expert` overruns CPU by ~4 ms (`wait` rises from 20.1 → 24.3 ms). Adding a 2-way/4-way unrolled `q4_hot_gu/down_grp` for `valid <= 4` could reclaim ~2–3 ms/verify.
+
 ## 23 December, sustained mixed-source prefill
 
 The targets are 300 cold input tok/s and 50 ordinary greedy output tok/s. Use one 65,536-position reservation for quick iteration. Only expand the context sweep after a reproducible win. The live test uses the P4000, Huihui Q4_K_S, one permanently resident GPU expert layer, eight CPU threads, automatic hot experts, no vision and an empty prefix cache.

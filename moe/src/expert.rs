@@ -345,6 +345,150 @@ unsafe fn dot_impl<const K: usize, const L: usize, const FOUR: bool>(
         (hsum(acc[t]) as f32 * d - sub as f32 * m) * b[t].d
     })
 }
+// Pre-unpacked single 256-weight block reused across arbitrary token counts M.
+// Preserves exact AVX2 integer dot + FP32 scale/bias reduction order of dot_impl.
+#[repr(align(32))]
+struct UnpackedBlock {
+    q: [__m256i; 8],
+    sc: [__m256i; 8],
+    mins: __m256i,
+    d: f32,
+    m: f32,
+}
+#[inline(always)]
+unsafe fn unpack_block<const K: usize>(w: *const u8) -> UnpackedBlock {
+    let mask = _mm256_set1_epi8(15);
+    let mut q = [_mm256_setzero_si256(); 8];
+    let mut sc = [_mm256_setzero_si256(); 8];
+    if K == 23 {
+        let lut = _mm256_setr_epi8(
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113, -127, -104,
+            -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+        );
+        let hi = w.add(2).cast::<u16>().read_unaligned() as i32;
+        for j in 0..8 {
+            let low = (*w.add(4 + j / 2) >> (4 * (j % 2))) & 15;
+            let scale = (low as i32 | ((hi >> (2 * j)) & 3) << 4) - 32;
+            let packed = _mm_loadu_si128(w.add(8 + j * 16).cast());
+            let both = _mm256_set_m128i(_mm_srli_epi16::<4>(packed), packed);
+            q[j] = _mm256_shuffle_epi8(lut, _mm256_and_si256(both, mask));
+            sc[j] = _mm256_set1_epi16(scale as i16);
+        }
+        return UnpackedBlock {
+            q,
+            sc,
+            mins: _mm256_setzero_si256(),
+            d: half(w.cast::<u16>().read_unaligned()),
+            m: 0.,
+        };
+    }
+    let a = w.add(4);
+    let packed = _mm_loadu_si128(a.cast());
+    let lo = _mm_and_si128(packed, _mm_set1_epi8(63));
+    let bits = _mm_and_si128(_mm_srli_epi16::<2>(packed), _mm_set1_epi8(48));
+    let tail = _mm_srli_si128::<8>(packed);
+    let hi = _mm_or_si128(
+        bits,
+        _mm_and_si128(
+            _mm_unpacklo_epi32(tail, _mm_srli_epi16::<4>(tail)),
+            _mm_set1_epi8(15),
+        ),
+    );
+    let params = _mm_shuffle_epi32::<0xd8>(_mm_unpacklo_epi64(lo, hi));
+    let mins = _mm256_cvtepu8_epi16(_mm_unpackhi_epi8(params, params));
+    let scales = _mm256_broadcastsi128_si256(params);
+    let h = if K == 13 {
+        _mm256_loadu_si256(w.add(16).cast())
+    } else {
+        _mm256_setzero_si256()
+    };
+    let mut v = _mm256_setzero_si256();
+    for j in 0..8 {
+        sc[j] = _mm256_shuffle_epi8(scales, _mm256_set1_epi16(0x8000u16 as i16 | j as i16));
+        if j % 2 == 0 {
+            v = _mm256_loadu_si256(w.add(if K == 13 { 48 } else { 16 }).add(j / 2 * 32).cast());
+        }
+        let mut qj = _mm256_and_si256(
+            if j % 2 == 0 {
+                v
+            } else {
+                _mm256_srli_epi16::<4>(v)
+            },
+            mask,
+        );
+        if K == 13 {
+            let bit = _mm256_set1_epi8((1u8 << j) as i8);
+            let has = _mm256_cmpeq_epi8(_mm256_and_si256(h, bit), bit);
+            qj = _mm256_or_si256(qj, _mm256_and_si256(has, _mm256_set1_epi8(16)));
+        }
+        q[j] = qj;
+    }
+    UnpackedBlock {
+        q,
+        sc,
+        mins,
+        d: half(w.cast::<u16>().read_unaligned()),
+        m: half(w.add(2).cast::<u16>().read_unaligned()),
+    }
+}
+#[inline(always)]
+unsafe fn dot_unpacked<const K: usize, const L: usize>(
+    u: &UnpackedBlock,
+    b: [&Block; L],
+) -> [f32; L] {
+    let mut acc = [_mm256_setzero_si256(); L];
+    if K == 23 {
+        for j in 0..8 {
+            let wj = u.q[j];
+            let sj = u.sc[j];
+            for t in 0..L {
+                let x = _mm256_loadu_si256(b[t].q.as_ptr().add(j * 32).cast());
+                let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(x), _mm256_sign_epi8(wj, x));
+                acc[t] = _mm256_add_epi32(acc[t], _mm256_madd_epi16(pairs, sj));
+            }
+        }
+        if L == 4 || L == 8 {
+            let mut out = [0.; L];
+            let dv = _mm_set1_ps(u.d);
+            for i in (0..L).step_by(4) {
+                let sum = four_sums([acc[i], acc[i + 1], acc[i + 2], acc[i + 3]]);
+                let scales = _mm_setr_ps(b[i].d, b[i + 1].d, b[i + 2].d, b[i + 3].d);
+                _mm_storeu_ps(out.as_mut_ptr().add(i), _mm_mul_ps(_mm_mul_ps(sum, dv), scales));
+            }
+            return out;
+        }
+        return std::array::from_fn(|t| hsum(acc[t]) as f32 * u.d * b[t].d);
+    }
+    for j in 0..8 {
+        let qj = u.q[j];
+        let sj = u.sc[j];
+        for t in 0..L {
+            let x = _mm256_load_si256(b[t].q.as_ptr().add(j * 32).cast());
+            let pair = _mm256_maddubs_epi16(qj, x);
+            acc[t] = _mm256_add_epi32(acc[t], _mm256_madd_epi16(pair, sj));
+        }
+    }
+    if L == 4 || L == 8 {
+        let mut out = [0.; L];
+        let dv = _mm_set1_ps(u.d);
+        let mv = _mm_set1_ps(u.m);
+        for i in (0..L).step_by(4) {
+            let sum = four_sums([acc[i], acc[i + 1], acc[i + 2], acc[i + 3]]);
+            let bias = four_sums(std::array::from_fn(|t| {
+                _mm256_madd_epi16(_mm256_loadu_si256(b[i + t].sum.as_ptr().cast()), u.mins)
+            }));
+            let diff = _mm_sub_ps(_mm_mul_ps(sum, dv), _mm_mul_ps(bias, mv));
+            let scales = _mm_setr_ps(b[i].d, b[i + 1].d, b[i + 2].d, b[i + 3].d);
+            _mm_storeu_ps(out.as_mut_ptr().add(i), _mm_mul_ps(diff, scales));
+        }
+        return out;
+    }
+    std::array::from_fn(|t| {
+        let sums = _mm256_loadu_si256(b[t].sum.as_ptr().cast());
+        let sub = hsum(_mm256_madd_epi16(sums, u.mins));
+        (hsum(acc[t]) as f32 * u.d - sub as f32 * u.m) * b[t].d
+    })
+}
 #[inline(always)]
 unsafe fn dot<const K: usize>(w: *const u8, b: &Block) -> f32 {
     dot_rows::<K, 1>(w, [b])[0]
@@ -528,14 +672,137 @@ fn project_group<const K: usize, const N: usize, const L: usize, const M: usize>
         let mut sum = [0.; L];
         for (k, block) in data.chunks_exact(bytes).enumerate() {
             let ptr = block.as_ptr();
-            let dots = unsafe { dot_rows::<K, L>(ptr, std::array::from_fn(|j| &x[j][k])) };
-            for j in 0..L {
-                sum[j] += dots[j];
+            unsafe {
+                prefetch_block::<_MM_HINT_T0, 4096>(ptr, bytes);
+                let dots = dot_rows::<K, L>(ptr, std::array::from_fn(|j| &x[j][k]));
+                for j in 0..L {
+                    sum[j] += dots[j];
+                }
             }
         }
         for j in 0..L {
             out[j][row] = sum[j];
         }
+    }
+}
+#[cfg(feature = "qwen4")]
+fn project_group_slice<const K: usize, const N: usize, const L: usize>(
+    w: &[u8],
+    x: [&[Block]; L],
+    out: &mut [[f32; 256]; L],
+) {
+    let bytes = match K {
+        12 => 144,
+        13 => 176,
+        14 => 210,
+        23 => 136,
+        _ => unreachable!(),
+    };
+    assert_eq!(w.len(), 256 * N * bytes);
+    for (row, data) in w.chunks_exact(N * bytes).enumerate() {
+        let mut sum = [0.; L];
+        for (k, block) in data.chunks_exact(bytes).enumerate() {
+            let ptr = block.as_ptr();
+            unsafe {
+                prefetch_block::<_MM_HINT_T0, 4096>(ptr, bytes);
+                let dots = dot_rows::<K, L>(ptr, std::array::from_fn(|j| &x[j][k]));
+                for j in 0..L {
+                    sum[j] += dots[j];
+                }
+            }
+        }
+        for j in 0..L {
+            out[j][row] = sum[j];
+        }
+    }
+}
+#[cfg(feature = "qwen4")]
+fn mv_slice_group<const L: usize>(
+    t: Tensor,
+    map: &Map,
+    id: usize,
+    row_start: usize,
+    x: [&[Block]; L],
+    out: &mut [[f32; 256]; L],
+) {
+    let bytes = match t.kind {
+        12 => 144,
+        13 => 176,
+        14 => 210,
+        23 => 136,
+        _ => unreachable!(),
+    };
+    let size = t.len / 256;
+    let row_bytes = 8 * bytes;
+    let start = id * size + row_start * row_bytes;
+    let w = &t.bytes(map)[start..start + 256 * row_bytes];
+    match t.kind {
+        12 => project_group_slice::<12, 8, L>(w, x, out),
+        13 => project_group_slice::<13, 8, L>(w, x, out),
+        14 => project_group_slice::<14, 8, L>(w, x, out),
+        23 => project_group_slice::<23, 8, L>(w, x, out),
+        _ => unreachable!(),
+    }
+}
+#[cfg(feature = "qwen4")]
+fn project_group_down_slice<const K: usize, const L: usize>(
+    w: &[u8],
+    x: [&[Block]; L],
+    dsts: [*mut f32; L],
+) {
+    let bytes = match K {
+        12 => 144,
+        13 => 176,
+        14 => 210,
+        23 => 136,
+        _ => unreachable!(),
+    };
+    assert_eq!(w.len(), 512 * 2 * bytes);
+    for (row, data) in w.chunks_exact(2 * bytes).enumerate() {
+        let mut sum = [0.; L];
+        for (k, block) in data.chunks_exact(bytes).enumerate() {
+            let ptr = block.as_ptr();
+            unsafe {
+                prefetch_block::<_MM_HINT_T0, 4096>(ptr, bytes);
+                let dots = dot_rows::<K, L>(ptr, std::array::from_fn(|j| &x[j][k]));
+                for j in 0..L {
+                    sum[j] += dots[j];
+                }
+            }
+        }
+        unsafe {
+            for j in 0..L {
+                *dsts[j].add(row) = sum[j];
+            }
+        }
+    }
+}
+#[cfg(feature = "qwen4")]
+fn mv_down_slice_group<const L: usize>(
+    t: Tensor,
+    map: &Map,
+    id: usize,
+    row_start: usize,
+    x: [&[Block]; L],
+    dsts: [*mut f32; L],
+) {
+    let bytes = match t.kind {
+        12 => 144,
+        13 => 176,
+        14 => 210,
+        23 => 136,
+        _ => unreachable!(),
+    };
+    let size = t.len / 256;
+    let row_bytes = 2 * bytes;
+    let start = id * size + row_start * row_bytes;
+    let w = &t.bytes(map)[start..start + 512 * row_bytes];
+    match t.kind {
+        12 => project_group_down_slice::<12, L>(w, x, dsts),
+        13 => project_group_down_slice::<13, L>(w, x, dsts),
+        14 => project_group_down_slice::<14, L>(w, x, dsts),
+        23 => project_group_down_slice::<23, L>(w, x, dsts),
+        _ => unreachable!(),
     }
 }
 fn batch_mv<const N: usize, const L: usize, const M: usize>(
@@ -566,8 +833,9 @@ struct GroupJob {
     weights: [Tensor; 3],
     input: Vec<Block>,
     optimized: bool,
+    single_pass: bool,
     // Each task is (expert_id, offset_in_slot_pool, len)
-    tasks: Vec<(u16, u32, u8)>,
+    tasks: Vec<(u16, u32, u16)>,
     slot_pool: Vec<Slot>,
     cursor: AtomicUsize,
     // Flat output buffer: slot * 2048 .. (slot + 1) * 2048. Every slot is unique.
@@ -577,6 +845,249 @@ struct GroupJob {
 }
 unsafe impl Send for GroupJob {}
 unsafe impl Sync for GroupJob {}
+
+const MAX_SINGLE_PASS: usize = 64;
+const TILE_R: usize = 32;
+
+struct ManyScratch {
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    hidden: Vec<Block>,
+    tile: [[f32; TILE_R]; MAX_SINGLE_PASS],
+}
+impl ManyScratch {
+    fn new() -> Self {
+        Self {
+            gate: vec![0.; MAX_SINGLE_PASS * 512],
+            up: vec![0.; MAX_SINGLE_PASS * 512],
+            hidden: vec![
+                Block {
+                    q: [0; 256],
+                    sum: [0; 16],
+                    d: 0.,
+                };
+                MAX_SINGLE_PASS * 2
+            ],
+            tile: [[0.; TILE_R]; MAX_SINGLE_PASS],
+        }
+    }
+}
+thread_local! {
+    static MANY_SCRATCH: std::cell::RefCell<ManyScratch> = std::cell::RefCell::new(ManyScratch::new());
+}
+
+// Single-pass projection for arbitrary M in 1..=MAX_SINGLE_PASS tokens routed to one expert.
+// Reads each compressed weight row once from DRAM (with 4 KiB lookahead prefetch), unpacks
+// each 256-weight block once across all M tokens, and writes contiguous 32-float (128 B) strips.
+fn project_many_kind<const K: usize, const N: usize, const M_ROWS: usize>(
+    w: &[u8],
+    x_ptrs: &[*const Block],
+    mut store_strip: impl FnMut(usize, usize, &[f32; TILE_R]),
+    tile: &mut [[f32; TILE_R]; MAX_SINGLE_PASS],
+) {
+    let bytes = match K {
+        12 => 144,
+        13 => 176,
+        14 => 210,
+        23 => 136,
+        _ => unreachable!(),
+    };
+    let m = x_ptrs.len();
+    debug_assert!(m > 0 && m <= MAX_SINGLE_PASS && M_ROWS % TILE_R == 0);
+    let row_bytes = N * bytes;
+    assert_eq!(w.len(), M_ROWS * row_bytes);
+    let mut row_acc = [0f32; MAX_SINGLE_PASS];
+    for r0 in (0..M_ROWS).step_by(TILE_R) {
+        for dr in 0..TILE_R {
+            let row = r0 + dr;
+            let row_ptr = unsafe { w.as_ptr().add(row * row_bytes) };
+            for t in 0..m {
+                row_acc[t] = 0.;
+            }
+            for k in 0..N {
+                unsafe {
+                    let blk_ptr = row_ptr.add(k * bytes);
+                    prefetch_block::<_MM_HINT_T0, 4096>(blk_ptr, bytes);
+                    if m <= 4 || K == 14 {
+                        let mut off = 0;
+                        while off < m {
+                            match m - off {
+                                r if r >= 4 => {
+                                    let d = dot_rows::<K, 4>(
+                                        blk_ptr,
+                                        std::array::from_fn(|j| &*x_ptrs[off + j].add(k)),
+                                    );
+                                    for j in 0..4 {
+                                        row_acc[off + j] += d[j];
+                                    }
+                                    off += 4;
+                                }
+                                3 => {
+                                    let d = dot_rows::<K, 3>(
+                                        blk_ptr,
+                                        std::array::from_fn(|j| &*x_ptrs[off + j].add(k)),
+                                    );
+                                    for j in 0..3 {
+                                        row_acc[off + j] += d[j];
+                                    }
+                                    off += 3;
+                                }
+                                2 => {
+                                    let d = dot_rows::<K, 2>(
+                                        blk_ptr,
+                                        std::array::from_fn(|j| &*x_ptrs[off + j].add(k)),
+                                    );
+                                    row_acc[off] += d[0];
+                                    row_acc[off + 1] += d[1];
+                                    off += 2;
+                                }
+                                _ => {
+                                    row_acc[off] += dot::<K>(blk_ptr, &*x_ptrs[off].add(k));
+                                    off += 1;
+                                }
+                            }
+                        }
+                    } else {
+                        let u = unpack_block::<K>(blk_ptr);
+                        let mut off = 0;
+                        while off + 8 <= m {
+                            let d = dot_unpacked::<K, 8>(
+                                &u,
+                                std::array::from_fn(|j| &*x_ptrs[off + j].add(k)),
+                            );
+                            for j in 0..8 {
+                                row_acc[off + j] += d[j];
+                            }
+                            off += 8;
+                        }
+                        if off + 4 <= m {
+                            let d = dot_unpacked::<K, 4>(
+                                &u,
+                                std::array::from_fn(|j| &*x_ptrs[off + j].add(k)),
+                            );
+                            for j in 0..4 {
+                                row_acc[off + j] += d[j];
+                            }
+                            off += 4;
+                        }
+                        match m - off {
+                            3 => {
+                                let d = dot_unpacked::<K, 3>(
+                                    &u,
+                                    std::array::from_fn(|j| &*x_ptrs[off + j].add(k)),
+                                );
+                                for j in 0..3 {
+                                    row_acc[off + j] += d[j];
+                                }
+                            }
+                            2 => {
+                                let d = dot_unpacked::<K, 2>(
+                                    &u,
+                                    std::array::from_fn(|j| &*x_ptrs[off + j].add(k)),
+                                );
+                                row_acc[off] += d[0];
+                                row_acc[off + 1] += d[1];
+                            }
+                            1 => {
+                                row_acc[off] += dot_unpacked::<K, 1>(&u, [&*x_ptrs[off].add(k)])[0];
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            for t in 0..m {
+                tile[t][dr] = row_acc[t];
+            }
+        }
+        for t in 0..m {
+            store_strip(t, r0, &tile[t]);
+        }
+    }
+}
+
+fn batch_mv_many<const N: usize, const M_ROWS: usize>(
+    t: Tensor,
+    map: &Map,
+    id: usize,
+    x_ptrs: &[*const Block],
+    store_strip: impl FnMut(usize, usize, &[f32; TILE_R]),
+    tile: &mut [[f32; TILE_R]; MAX_SINGLE_PASS],
+) {
+    let size = t.len / 256;
+    let w = &t.bytes(map)[id * size..(id + 1) * size];
+    match t.kind {
+        12 => project_many_kind::<12, N, M_ROWS>(w, x_ptrs, store_strip, tile),
+        13 => project_many_kind::<13, N, M_ROWS>(w, x_ptrs, store_strip, tile),
+        14 => project_many_kind::<14, N, M_ROWS>(w, x_ptrs, store_strip, tile),
+        23 => project_many_kind::<23, N, M_ROWS>(w, x_ptrs, store_strip, tile),
+        _ => unreachable!(),
+    }
+}
+
+fn apply_many(job: &GroupJob, map: &Map, id: usize, slots: &[Slot]) {
+    let m = slots.len();
+    debug_assert!(m > 0 && m <= MAX_SINGLE_PASS);
+    let mut x_ptrs = [std::ptr::null::<Block>(); MAX_SINGLE_PASS];
+    for (i, s) in slots.iter().enumerate() {
+        x_ptrs[i] = unsafe { job.input.as_ptr().add(s.row as usize * 8) };
+    }
+    MANY_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let sc = &mut *sc;
+        let gate_ptr = sc.gate.as_mut_ptr();
+        let up_ptr = sc.up.as_mut_ptr();
+        batch_mv_many::<8, 512>(
+            job.weights[0],
+            map,
+            id,
+            &x_ptrs[..m],
+            |t, r0, strip| unsafe {
+                std::ptr::copy_nonoverlapping(strip.as_ptr(), gate_ptr.add(t * 512 + r0), TILE_R);
+            },
+            &mut sc.tile,
+        );
+        batch_mv_many::<8, 512>(
+            job.weights[1],
+            map,
+            id,
+            &x_ptrs[..m],
+            |t, r0, strip| unsafe {
+                std::ptr::copy_nonoverlapping(strip.as_ptr(), up_ptr.add(t * 512 + r0), TILE_R);
+            },
+            &mut sc.tile,
+        );
+        let mut h_ptrs = [std::ptr::null::<Block>(); MAX_SINGLE_PASS];
+        for j in 0..m {
+            let g = &mut sc.gate[j * 512..(j + 1) * 512];
+            let u = &sc.up[j * 512..(j + 1) * 512];
+            for i in 0..512 {
+                let a = g[i];
+                g[i] = a / (1. + (-a).exp()) * u[i];
+            }
+            let pair = quant_fixed::<2>(g);
+            sc.hidden[j * 2] = pair[0];
+            sc.hidden[j * 2 + 1] = pair[1];
+            h_ptrs[j] = unsafe { sc.hidden.as_ptr().add(j * 2) };
+        }
+        let out_ptr = job.out_ptr;
+        let out_len = job.out_len;
+        batch_mv_many::<2, 2048>(
+            job.weights[2],
+            map,
+            id,
+            &h_ptrs[..m],
+            |t, r0, strip| {
+                let off = slots[t].dst as usize * 2048 + r0;
+                debug_assert!(off + TILE_R <= out_len);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(strip.as_ptr(), out_ptr.add(off), TILE_R);
+                }
+            },
+            &mut sc.tile,
+        );
+    });
+}
 
 fn apply<const L: usize>(job: &GroupJob, map: &Map, id: usize, slots: &[Slot]) {
     let x = std::array::from_fn(|i| &job.input[slots[i].row as usize * 8..][..8]);
@@ -637,8 +1148,8 @@ fn grouped(job: &GroupJob, map: &Map, lane: usize) {
             2 => apply::<2>(job, map, id as usize, slots),
             3 => apply::<3>(job, map, id as usize, slots),
             4 => apply::<4>(job, map, id as usize, slots),
-            8 => apply::<8>(job, map, id as usize, slots),
-            _ => unreachable!(),
+            8 if !job.single_pass => apply::<8>(job, map, id as usize, slots),
+            _ => apply_many(job, map, id as usize, slots),
         }
     }
     if let (Some(t), Some(s)) = (&job.timing, start) {
@@ -656,8 +1167,11 @@ struct MaskedJob {
     count: usize,  // number of miss experts (1..=8)
     split: usize,  // threads per miss expert (1, 2, or 4)
     active: usize, // total active threads (count * split, <= n)
+    steal: bool,   // dynamic 8-thread 256-row gate/up + 512-row down work-stealing
+    gu_cursor: AtomicUsize,
+    dn_cursor: AtomicUsize,
     out_ptr: *mut f32,
-    phase: [AtomicUsize; 4],
+    phase: [AtomicUsize; 8],
     q_ready: [AtomicBool; 4],
     pairs: bool,
     timing: Option<Arc<WorkerTiming>>,
@@ -669,21 +1183,21 @@ unsafe impl Sync for MaskedJob {}
 
 #[cfg(feature = "qwen4")]
 struct SplitBuf {
-    gate: [[f32; 512]; 4],
-    up: [[f32; 512]; 4],
-    hidden: [[Block; 2]; 4],
+    gate: [[f32; 512]; 8],
+    up: [[f32; 512]; 8],
+    hidden: [[Block; 2]; 8],
 }
 #[cfg(feature = "qwen4")]
 impl SplitBuf {
     fn new() -> Self {
         Self {
-            gate: [[0.; 512]; 4],
-            up: [[0.; 512]; 4],
+            gate: [[0.; 512]; 8],
+            up: [[0.; 512]; 8],
             hidden: [[Block {
                 q: [0; 256],
                 sum: [0; 16],
                 d: 0.,
-            }; 2]; 4],
+            }; 2]; 8],
         }
     }
 }
@@ -699,7 +1213,98 @@ fn work_masked(job: &MaskedJob, map: &Map, split_buf: &UnsafeCell<SplitBuf>, lan
         }
         Instant::now()
     });
-    if job.split == 1 {
+    if job.steal {
+        // Dynamic work-stealing across all active CPU threads for count = 2..=8 misses:
+        // Phase 1: 2*count independent 256-row gate+up+SiLU+quant_fixed::<1> tasks.
+        // Phase 2: 4*count independent 512-row down-projection tasks, pipelined per expert.
+        let sb = split_buf.get();
+        let total_gu = job.count * 2;
+        loop {
+            let t = job.gu_cursor.fetch_add(1, Ordering::Relaxed);
+            if t >= total_gu {
+                break;
+            }
+            let exp_slot = t >> 1;
+            let half = t & 1;
+            let h = job.ranks[exp_slot] as usize;
+            let id = job.route[h] as usize;
+            let gu_start = half * 256;
+            let (g_slice, u_slice) = unsafe {
+                (
+                    std::slice::from_raw_parts_mut(
+                        std::ptr::addr_of_mut!((*sb).gate[exp_slot]).cast::<f32>().add(gu_start),
+                        256,
+                    ),
+                    std::slice::from_raw_parts_mut(
+                        std::ptr::addr_of_mut!((*sb).up[exp_slot]).cast::<f32>().add(gu_start),
+                        256,
+                    ),
+                )
+            };
+            match job.prefetch {
+                _MM_HINT_T0 => {
+                    mv_slice::<8, _MM_HINT_T0>(job.weights[0], map, id, gu_start, &job.x, g_slice);
+                    mv_slice::<8, _MM_HINT_T0>(job.weights[1], map, id, gu_start, &job.x, u_slice);
+                }
+                _MM_HINT_T1 => {
+                    mv_slice::<8, _MM_HINT_T1>(job.weights[0], map, id, gu_start, &job.x, g_slice);
+                    mv_slice::<8, _MM_HINT_T1>(job.weights[1], map, id, gu_start, &job.x, u_slice);
+                }
+                _ => {
+                    mv_slice::<8, 0>(job.weights[0], map, id, gu_start, &job.x, g_slice);
+                    mv_slice::<8, 0>(job.weights[1], map, id, gu_start, &job.x, u_slice);
+                }
+            }
+            for i in 0..256 {
+                g_slice[i] = g_slice[i] / (1. + (-g_slice[i]).exp()) * u_slice[i];
+            }
+            let [block] = quant_fixed::<1>(g_slice);
+            unsafe {
+                std::ptr::addr_of_mut!((*sb).hidden[exp_slot][half]).write(block);
+            }
+            job.phase[exp_slot].fetch_add(1, Ordering::Release);
+        }
+        let total_dn = job.count * 4;
+        loop {
+            let d = job.dn_cursor.fetch_add(1, Ordering::Relaxed);
+            if d >= total_dn {
+                break;
+            }
+            let exp_slot = d >> 2;
+            let q = d & 3;
+            let mut spins = 0u32;
+            while job.phase[exp_slot].load(Ordering::Acquire) < 2 {
+                if spins < 8192 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    thread::yield_now();
+                }
+            }
+            let h = job.ranks[exp_slot] as usize;
+            let id = job.route[h] as usize;
+            let d_start = q * 512;
+            let (hidden_ref, d_slice) = unsafe {
+                (
+                    &(*sb).hidden[exp_slot],
+                    std::slice::from_raw_parts_mut(job.out_ptr.add(h * 2048 + d_start), 512),
+                )
+            };
+            match job.prefetch {
+                _MM_HINT_T0 => {
+                    mv_slice::<2, _MM_HINT_T0>(job.weights[2], map, id, d_start, hidden_ref, d_slice)
+                }
+                _MM_HINT_T1 => {
+                    mv_slice::<2, _MM_HINT_T1>(job.weights[2], map, id, d_start, hidden_ref, d_slice)
+                }
+                _ => mv_slice::<2, 0>(job.weights[2], map, id, d_start, hidden_ref, d_slice),
+            }
+            let scale = job.route[8 + h];
+            for v in d_slice.iter_mut() {
+                *v *= scale;
+            }
+        }
+    } else if job.split == 1 {
         // Each active lane processes 1 or more whole miss experts, writing
         // directly to out[h][0..2048] (disjoint ranks, zero reduction loop).
         let mut gate = [0.; 512];
@@ -837,11 +1442,135 @@ fn work_masked(job: &MaskedJob, map: &Map, split_buf: &UnsafeCell<SplitBuf>, lan
     }
 }
 
+#[cfg(feature = "qwen4")]
+struct StealBatchJob {
+    weights: [Tensor; 3],
+    input: Vec<Block>,
+    tasks: Vec<(u16, u32, u16)>,
+    slot_pool: Vec<Slot>,
+    hidden_ptr: *mut Block,
+    out_ptr: *mut f32,
+    gu_cursor: AtomicUsize,
+    dn_cursor: AtomicUsize,
+    phase: [AtomicUsize; 64],
+}
+#[cfg(feature = "qwen4")]
+unsafe impl Send for StealBatchJob {}
+#[cfg(feature = "qwen4")]
+unsafe impl Sync for StealBatchJob {}
+
+#[cfg(feature = "qwen4")]
+fn steal_batch_gu<const L: usize>(
+    job: &StealBatchJob,
+    map: &Map,
+    id: usize,
+    off: usize,
+    half: usize,
+) {
+    let slots = &job.slot_pool[off..off + L];
+    let x = std::array::from_fn(|j| &job.input[slots[j].row as usize * 8..][..8]);
+    let mut gate = [[0.; 256]; L];
+    let mut up = [[0.; 256]; L];
+    let gu_start = half * 256;
+    mv_slice_group::<L>(job.weights[0], map, id, gu_start, x, &mut gate);
+    mv_slice_group::<L>(job.weights[1], map, id, gu_start, x, &mut up);
+    for j in 0..L {
+        for i in 0..256 {
+            let a = gate[j][i];
+            gate[j][i] = a / (1. + (-a).exp()) * up[j][i];
+        }
+        let [blk] = quant_fixed::<1>(&gate[j]);
+        unsafe {
+            job.hidden_ptr.add((off + j) * 2 + half).write(blk);
+        }
+    }
+}
+
+#[cfg(feature = "qwen4")]
+fn steal_batch_dn<const L: usize>(
+    job: &StealBatchJob,
+    map: &Map,
+    id: usize,
+    off: usize,
+    q: usize,
+) {
+    let slots = &job.slot_pool[off..off + L];
+    let x = std::array::from_fn(|j| unsafe {
+        std::slice::from_raw_parts(job.hidden_ptr.add((off + j) * 2), 2)
+    });
+    let d_start = q * 512;
+    let dsts = std::array::from_fn(|j| unsafe {
+        job.out_ptr.add(slots[j].dst as usize * 2048 + d_start)
+    });
+    mv_down_slice_group::<L>(job.weights[2], map, id, d_start, x, dsts);
+}
+
+#[cfg(feature = "qwen4")]
+fn work_steal_batch(job: &StealBatchJob, map: &Map) {
+    let n_tasks = job.tasks.len();
+    let total_gu = n_tasks * 2;
+    loop {
+        let t = job.gu_cursor.fetch_add(1, Ordering::Relaxed);
+        if t >= total_gu {
+            break;
+        }
+        let task_idx = t >> 1;
+        let half = t & 1;
+        let (id, off, len) = job.tasks[task_idx];
+        let (id, off, len) = (id as usize, off as usize, len as usize);
+        match len {
+            1 => steal_batch_gu::<1>(job, map, id, off, half),
+            2 => steal_batch_gu::<2>(job, map, id, off, half),
+            3 => steal_batch_gu::<3>(job, map, id, off, half),
+            4 => steal_batch_gu::<4>(job, map, id, off, half),
+            5 => steal_batch_gu::<5>(job, map, id, off, half),
+            6 => steal_batch_gu::<6>(job, map, id, off, half),
+            7 => steal_batch_gu::<7>(job, map, id, off, half),
+            8 => steal_batch_gu::<8>(job, map, id, off, half),
+            _ => unreachable!(),
+        }
+        job.phase[task_idx].fetch_add(1, Ordering::Release);
+    }
+    let total_dn = n_tasks * 4;
+    loop {
+        let d = job.dn_cursor.fetch_add(1, Ordering::Relaxed);
+        if d >= total_dn {
+            break;
+        }
+        let task_idx = d >> 2;
+        let q = d & 3;
+        let mut spins = 0u32;
+        while job.phase[task_idx].load(Ordering::Acquire) < 2 {
+            if spins < 8192 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                thread::yield_now();
+            }
+        }
+        let (id, off, len) = job.tasks[task_idx];
+        let (id, off, len) = (id as usize, off as usize, len as usize);
+        match len {
+            1 => steal_batch_dn::<1>(job, map, id, off, q),
+            2 => steal_batch_dn::<2>(job, map, id, off, q),
+            3 => steal_batch_dn::<3>(job, map, id, off, q),
+            4 => steal_batch_dn::<4>(job, map, id, off, q),
+            5 => steal_batch_dn::<5>(job, map, id, off, q),
+            6 => steal_batch_dn::<6>(job, map, id, off, q),
+            7 => steal_batch_dn::<7>(job, map, id, off, q),
+            8 => steal_batch_dn::<8>(job, map, id, off, q),
+            _ => unreachable!(),
+        }
+    }
+}
+
 enum SharedTask {
     Idle,
     One(OneJob),
     #[cfg(feature = "qwen4")]
     Masked(MaskedJob),
+    #[cfg(feature = "qwen4")]
+    StealBatch(StealBatchJob),
     Batch(GroupJob),
 }
 
@@ -923,10 +1652,12 @@ struct BatchScratch {
     offsets: [u32; 257],
     cursor: [u32; 256],
     slot_pool: Vec<Slot>,
-    tasks: Vec<(u16, u32, u8)>,
+    tasks: Vec<(u16, u32, u16)>,
     out: Vec<f32>,
     #[cfg(feature = "qwen4")]
     slot_map: Vec<i32>,
+    #[cfg(feature = "qwen4")]
+    hidden: Vec<Block>,
 }
 impl BatchScratch {
     fn new() -> Self {
@@ -940,6 +1671,8 @@ impl BatchScratch {
             out: Vec::new(),
             #[cfg(feature = "qwen4")]
             slot_map: Vec::new(),
+            #[cfg(feature = "qwen4")]
+            hidden: Vec::new(),
         }
     }
 }
@@ -949,9 +1682,13 @@ pub struct Pool {
     #[cfg(feature = "qwen4")]
     wide: bool,
     #[cfg(feature = "qwen4")]
+    pub(crate) single_pass: bool,
+    #[cfg(feature = "qwen4")]
     pub(crate) direct_misses: bool,
     #[cfg(feature = "qwen4")]
     pub(crate) pairs: bool,
+    #[cfg(feature = "qwen4")]
+    pub(crate) steal_decode: bool,
     #[cfg(all(test, feature = "qwen4"))]
     adjacent_groups: bool,
     shared: Arc<Shared>,
@@ -1009,12 +1746,14 @@ impl Pool {
                             let limit_ns = s.spin_ns.load(Ordering::Relaxed);
                             if limit_ns > 0 {
                                 let t0 = Instant::now();
-                                while cur == seen
-                                    && !s.shutdown.load(Ordering::Relaxed)
-                                    && (t0.elapsed().as_nanos() as u64) < limit_ns
-                                {
-                                    thread::yield_now();
+                                let mut iters = 0u32;
+                                while cur == seen && !s.shutdown.load(Ordering::Relaxed) {
+                                    std::hint::spin_loop();
                                     cur = s.epoch.load(Ordering::Acquire);
+                                    iters += 1;
+                                    if iters & 63 == 0 && (t0.elapsed().as_nanos() as u64) >= limit_ns {
+                                        break;
+                                    }
                                 }
                             }
                             if cur == seen && !s.shutdown.load(Ordering::Acquire) {
@@ -1060,6 +1799,10 @@ impl Pool {
                                 SharedTask::Masked(job) => {
                                     work_masked(job, &s.map, &s.split_buf, worker_idx);
                                 }
+                                #[cfg(feature = "qwen4")]
+                                SharedTask::StealBatch(job) => {
+                                    work_steal_batch(job, &s.map);
+                                }
                                 SharedTask::Batch(job) => {
                                     grouped(job, &s.map, worker_idx);
                                 }
@@ -1081,10 +1824,14 @@ impl Pool {
             direct_misses: std::env::var_os("WARP_Q4_DIRECT_MISSES").is_some(),
             #[cfg(feature = "qwen4")]
             pairs: std::env::var("WARP_Q4_PAIR_RANKS").as_deref() == Ok("1"),
+            #[cfg(feature = "qwen4")]
+            steal_decode: std::env::var("WARP_Q4_STEAL_DECODE").as_deref() != Ok("0"),
             #[cfg(all(test, feature = "qwen4"))]
             adjacent_groups: false,
             #[cfg(feature = "qwen4")]
-            wide: std::env::var("WARP_Q4_WIDE").as_deref() == Ok("1"),
+            wide: std::env::var("WARP_Q4_WIDE").as_deref() != Ok("0"),
+            #[cfg(feature = "qwen4")]
+            single_pass: std::env::var("WARP_Q4_SINGLE_PASS").as_deref() != Ok("0"),
         }
     }
     pub fn batch(
@@ -1120,6 +1867,335 @@ impl Pool {
             Some(&mut sample),
         );
         (bytes, sample)
+    }
+    /// Non-blocking start for CPU light misses so the caller can simultaneously drive
+    /// GPU streaming waves on `UploadStream` while worker threads compute CPU misses.
+    /// Must be paired with `finish_masked_ranks_into`.
+    #[cfg(feature = "qwen4")]
+    pub fn start_masked_ranks_into(
+        &self,
+        weights: [Tensor; 3],
+        x: &[f32],
+        ids: &[f32],
+        present: &[u64],
+        dst_miss: &mut [f32],
+    ) -> (usize, usize, usize, bool) {
+        let rows = ids.as_chunks::<16>().0;
+        let n_rows = rows.len();
+        let total_slots = n_rows * 8;
+        let sc = unsafe { &mut *self.scratch.get() };
+        sc.counts.fill(0);
+        sc.slot_map.resize(total_slots, -1);
+        let mut miss_slots = 0usize;
+        for (row, v) in rows.iter().enumerate() {
+            for i in 0..8 {
+                let e = v[i] as usize;
+                let slot = row * 8 + i;
+                if present[e] != 0 {
+                    sc.slot_map[slot] = -1;
+                } else {
+                    sc.slot_map[slot] = miss_slots as i32;
+                    sc.counts[e] += 1;
+                    miss_slots += 1;
+                }
+            }
+        }
+        if miss_slots == 0 {
+            return (0, 0, total_slots, false);
+        }
+        assert!(dst_miss.len() >= miss_slots * 2048);
+        let mut acc = 0u32;
+        for e in 0..256 {
+            sc.offsets[e] = acc;
+            sc.cursor[e] = acc;
+            acc += sc.counts[e];
+        }
+        sc.offsets[256] = acc;
+        sc.slot_pool.resize(miss_slots, Slot::default());
+        for (row, v) in rows.iter().enumerate() {
+            for i in 0..8 {
+                let slot = row * 8 + i;
+                let m = sc.slot_map[slot];
+                if m >= 0 {
+                    let e = v[i] as usize;
+                    let pos = sc.cursor[e] as usize;
+                    sc.slot_pool[pos] = Slot {
+                        row: row as u32,
+                        dst: m as u32,
+                    };
+                    sc.cursor[e] = (pos + 1) as u32;
+                }
+            }
+        }
+        sc.tasks.clear();
+        for e in 0..256 {
+            let base = sc.offsets[e];
+            let mut rem = sc.counts[e];
+            if self.single_pass {
+                while rem > 0 {
+                    let take = rem.min(MAX_SINGLE_PASS as u32);
+                    rem -= take;
+                    sc.tasks.push((e as u16, base + rem, take as u16));
+                }
+            } else {
+                for count in [8u32, 4, 3, 2, 1] {
+                    if count == 8 && !self.wide {
+                        continue;
+                    }
+                    while rem >= count {
+                        rem -= count;
+                        sc.tasks.push((e as u16, base + rem, count as u16));
+                    }
+                }
+            }
+        }
+        let bytes = sc.tasks.len() * weights.iter().map(|t| t.len / 256).sum::<usize>();
+        sc.tasks.sort_by_key(|&(_, _, len)| std::cmp::Reverse(len));
+        quant_into(x, &mut sc.input);
+        let job = GroupJob {
+            optimized: true,
+            single_pass: self.single_pass,
+            weights,
+            input: std::mem::take(&mut sc.input),
+            tasks: std::mem::take(&mut sc.tasks),
+            slot_pool: std::mem::take(&mut sc.slot_pool),
+            cursor: AtomicUsize::new(0),
+            out_ptr: dst_miss.as_mut_ptr(),
+            out_len: miss_slots * 2048,
+            timing: None,
+        };
+        unsafe {
+            *self.shared.task.get() = SharedTask::Batch(job);
+        }
+        let next = self.epoch.get() + 1;
+        self.epoch.set(next);
+        self.shared.dispatch(next);
+        (bytes, miss_slots, total_slots, true)
+    }
+
+    #[cfg(feature = "qwen4")]
+    pub fn finish_masked_ranks_into(&self, total_slots: usize, dispatched: bool) -> &[i32] {
+        let sc = unsafe { &mut *self.scratch.get() };
+        if dispatched {
+            unsafe {
+                if let SharedTask::Batch(job) = &*self.shared.task.get() {
+                    grouped(job, &self.shared.map, 0);
+                }
+            }
+            self.shared.wait_workers();
+            unsafe {
+                if let SharedTask::Batch(job) =
+                    std::mem::replace(&mut *self.shared.task.get(), SharedTask::Idle)
+                {
+                    sc.input = job.input;
+                    sc.tasks = job.tasks;
+                    sc.slot_pool = job.slot_pool;
+                }
+            }
+        }
+        &sc.slot_map[..total_slots]
+    }
+
+    /// Write CPU miss results directly into a caller-provided destination slice (e.g., pinned host RAM),
+    /// eliminating both `copy_within` compaction and extra memcpy before async PCIe HtoD upload.
+    #[cfg(feature = "qwen4")]
+    pub fn batch_masked_ranks_into(
+        &self,
+        weights: [Tensor; 3],
+        x: &[f32],
+        ids: &[f32],
+        present: &[u64],
+        dst_miss: &mut [f32],
+        mut sample: Option<&mut BatchSample>,
+    ) -> (usize, usize, &[i32]) {
+        let t_total = sample.as_ref().map(|_| Instant::now());
+        let rows = ids.as_chunks::<16>().0;
+        let n_rows = rows.len();
+        let total_slots = n_rows * 8;
+        let sc = unsafe { &mut *self.scratch.get() };
+        sc.counts.fill(0);
+        sc.slot_map.resize(total_slots, -1);
+        let mut miss_slots = 0usize;
+        for (row, v) in rows.iter().enumerate() {
+            for i in 0..8 {
+                let e = v[i] as usize;
+                let slot = row * 8 + i;
+                if present[e] != 0 {
+                    sc.slot_map[slot] = -1;
+                } else {
+                    sc.slot_map[slot] = miss_slots as i32;
+                    sc.counts[e] += 1;
+                    miss_slots += 1;
+                }
+            }
+        }
+        if miss_slots == 0 {
+            if let (Some(s), Some(t0)) = (sample.as_deref_mut(), t_total) {
+                s.total_ns = t0.elapsed().as_nanos() as u64;
+                s.prep_ns = s.total_ns;
+                s.lanes = 0;
+            }
+            return (0, 0, &sc.slot_map[..total_slots]);
+        }
+        assert!(dst_miss.len() >= miss_slots * 2048);
+        let mut acc = 0u32;
+        for e in 0..256 {
+            sc.offsets[e] = acc;
+            sc.cursor[e] = acc;
+            acc += sc.counts[e];
+        }
+        sc.offsets[256] = acc;
+        sc.slot_pool.resize(miss_slots, Slot::default());
+        for (row, v) in rows.iter().enumerate() {
+            for i in 0..8 {
+                let slot = row * 8 + i;
+                let m = sc.slot_map[slot];
+                if m >= 0 {
+                    let e = v[i] as usize;
+                    let pos = sc.cursor[e] as usize;
+                    sc.slot_pool[pos] = Slot {
+                        row: row as u32,
+                        dst: m as u32,
+                    };
+                    sc.cursor[e] = (pos + 1) as u32;
+                }
+            }
+        }
+        sc.tasks.clear();
+        for e in 0..256 {
+            let base = sc.offsets[e];
+            let mut rem = sc.counts[e];
+            if self.single_pass {
+                while rem > 0 {
+                    let take = rem.min(MAX_SINGLE_PASS as u32);
+                    rem -= take;
+                    sc.tasks.push((e as u16, base + rem, take as u16));
+                }
+            } else {
+                for count in [8u32, 4, 3, 2, 1] {
+                    if count == 8 && !self.wide {
+                        continue;
+                    }
+                    while rem >= count {
+                        rem -= count;
+                        sc.tasks.push((e as u16, base + rem, count as u16));
+                    }
+                }
+            }
+        }
+        if let Some(s) = sample.as_deref_mut() {
+            for &(_, _, len) in &sc.tasks {
+                s.group_hist[(len as usize).min(8)] += 1;
+            }
+        }
+        let bytes = sc.tasks.len() * weights.iter().map(|t| t.len / 256).sum::<usize>();
+        sc.tasks.sort_by_key(|&(_, _, len)| std::cmp::Reverse(len));
+        quant_into(x, &mut sc.input);
+        if self.steal_decode && n_rows <= 8 && sc.tasks.len() <= 64 && sample.is_none() {
+            let zero_blk = Block {
+                q: [0; 256],
+                sum: [0; 16],
+                d: 0.,
+            };
+            sc.hidden.resize(miss_slots * 2, zero_blk);
+            let job = StealBatchJob {
+                weights,
+                input: std::mem::take(&mut sc.input),
+                tasks: std::mem::take(&mut sc.tasks),
+                slot_pool: std::mem::take(&mut sc.slot_pool),
+                hidden_ptr: sc.hidden.as_mut_ptr(),
+                out_ptr: dst_miss.as_mut_ptr(),
+                gu_cursor: AtomicUsize::new(0),
+                dn_cursor: AtomicUsize::new(0),
+                phase: std::array::from_fn(|_| AtomicUsize::new(0)),
+            };
+            unsafe {
+                *self.shared.task.get() = SharedTask::StealBatch(job);
+            }
+            let next = self.epoch.get() + 1;
+            self.epoch.set(next);
+            self.shared.dispatch(next);
+            unsafe {
+                if let SharedTask::StealBatch(job) = &*self.shared.task.get() {
+                    work_steal_batch(job, &self.shared.map);
+                }
+            }
+            self.shared.wait_workers();
+            unsafe {
+                if let SharedTask::StealBatch(job) =
+                    std::mem::replace(&mut *self.shared.task.get(), SharedTask::Idle)
+                {
+                    sc.input = job.input;
+                    sc.tasks = job.tasks;
+                    sc.slot_pool = job.slot_pool;
+                }
+            }
+            return (bytes, miss_slots, &sc.slot_map[..total_slots]);
+        }
+        let timing = sample.as_ref().map(|_| WorkerTiming::new());
+        if let (Some(s), Some(t0)) = (sample.as_deref_mut(), t_total) {
+            s.prep_ns = t0.elapsed().as_nanos() as u64;
+        }
+        let job = GroupJob {
+            optimized: true,
+            single_pass: self.single_pass,
+            weights,
+            input: std::mem::take(&mut sc.input),
+            tasks: std::mem::take(&mut sc.tasks),
+            slot_pool: std::mem::take(&mut sc.slot_pool),
+            cursor: AtomicUsize::new(0),
+            out_ptr: dst_miss.as_mut_ptr(),
+            out_len: miss_slots * 2048,
+            timing: timing.clone(),
+        };
+        unsafe {
+            *self.shared.task.get() = SharedTask::Batch(job);
+        }
+        let next = self.epoch.get() + 1;
+        self.epoch.set(next);
+        let t_send = sample.as_ref().map(|_| Instant::now());
+        self.shared.dispatch(next);
+        if let (Some(s), Some(ts)) = (sample.as_deref_mut(), t_send) {
+            s.send_ns = ts.elapsed().as_nanos() as u64;
+        }
+        unsafe {
+            if let SharedTask::Batch(job) = &*self.shared.task.get() {
+                grouped(job, &self.shared.map, 0);
+            }
+        }
+        let t_recv = sample.as_ref().map(|_| Instant::now());
+        self.shared.wait_workers();
+        unsafe {
+            if let SharedTask::Batch(job) =
+                std::mem::replace(&mut *self.shared.task.get(), SharedTask::Idle)
+            {
+                sc.input = job.input;
+                sc.tasks = job.tasks;
+                sc.slot_pool = job.slot_pool;
+            }
+        }
+        if let (Some(s), Some(tr)) = (sample.as_deref_mut(), t_recv) {
+            s.recv_wait_ns = tr.elapsed().as_nanos() as u64;
+        }
+        if let (Some(s), Some(t), Some(t0)) = (sample.as_deref_mut(), timing, t_total) {
+            s.merge_ns = 0;
+            s.total_ns = t0.elapsed().as_nanos() as u64;
+            let nw = self.shared.n;
+            s.lanes = nw as u32;
+            s.work_min_ns = u64::MAX;
+            for lane in 0..nw {
+                let w = t.work_ns[lane].load(Ordering::Relaxed);
+                s.work_min_ns = s.work_min_ns.min(w);
+                s.work_max_ns = s.work_max_ns.max(w);
+                s.work_sum_ns += w;
+                if lane > 0 {
+                    let wk = t.wake_ns[lane].load(Ordering::Relaxed);
+                    s.wake_max_ns = s.wake_max_ns.max(wk);
+                    s.wake_sum_ns += wk;
+                }
+            }
+        }
+        (bytes, miss_slots, &sc.slot_map[..total_slots])
     }
     /// Evaluate ONLY uncached experts (where `present[id] == 0`), writing each miss
     /// slot densely into internal scratch (returned as `(&[i32], &[f32])` = `(slot_map, cpu_miss)`).
@@ -1190,19 +2266,27 @@ impl Pool {
         for e in 0..256 {
             let base = sc.offsets[e];
             let mut rem = sc.counts[e];
-            for count in [8u32, 4, 3, 2, 1] {
-                if count == 8 && !self.wide {
-                    continue;
+            if self.single_pass {
+                while rem > 0 {
+                    let take = rem.min(MAX_SINGLE_PASS as u32);
+                    rem -= take;
+                    sc.tasks.push((e as u16, base + rem, take as u16));
                 }
-                while rem >= count {
-                    rem -= count;
-                    sc.tasks.push((e as u16, base + rem, count as u8));
+            } else {
+                for count in [8u32, 4, 3, 2, 1] {
+                    if count == 8 && !self.wide {
+                        continue;
+                    }
+                    while rem >= count {
+                        rem -= count;
+                        sc.tasks.push((e as u16, base + rem, count as u16));
+                    }
                 }
             }
         }
         if let Some(s) = sample.as_deref_mut() {
             for &(_, _, len) in &sc.tasks {
-                s.group_hist[len as usize] += 1;
+                s.group_hist[(len as usize).min(8)] += 1;
             }
         }
         let bytes = sc.tasks.len() * weights.iter().map(|t| t.len / 256).sum::<usize>();
@@ -1230,6 +2314,7 @@ impl Pool {
         }
         let job = GroupJob {
             optimized: true,
+            single_pass: self.single_pass,
             weights,
             input: std::mem::take(&mut sc.input),
             tasks: std::mem::take(&mut sc.tasks),
@@ -1360,21 +2445,33 @@ impl Pool {
         for e in 0..256 {
             let base = sc.offsets[e];
             let mut rem = sc.counts[e];
-            // A three-token remainder used to cost two passes over the same weights.
-            for count in [8u32, 4, 3, 2, 1] {
-                if (count == 8 && !wide) || (count == 3 && !optimized) {
-                    continue;
+            #[cfg(feature = "qwen4")]
+            let single = self.single_pass && optimized;
+            #[cfg(not(feature = "qwen4"))]
+            let single = false;
+            if single {
+                while rem > 0 {
+                    let take = rem.min(MAX_SINGLE_PASS as u32);
+                    rem -= take;
+                    sc.tasks.push((e as u16, base + rem, take as u16));
                 }
-                while rem >= count {
-                    rem -= count;
-                    sc.tasks.push((e as u16, base + rem, count as u8));
+            } else {
+                // A three-token remainder used to cost two passes over the same weights.
+                for count in [8u32, 4, 3, 2, 1] {
+                    if (count == 8 && !wide) || (count == 3 && !optimized) {
+                        continue;
+                    }
+                    while rem >= count {
+                        rem -= count;
+                        sc.tasks.push((e as u16, base + rem, count as u16));
+                    }
                 }
             }
         }
         #[cfg(feature = "qwen4")]
         if let Some(s) = sample.as_deref_mut() {
             for &(_, _, len) in &sc.tasks {
-                s.group_hist[len as usize] += 1;
+                s.group_hist[(len as usize).min(8)] += 1;
             }
         }
         // Logical compressed bytes visited, not hardware DRAM counters.
@@ -1393,8 +2490,13 @@ impl Pool {
         if let (Some(s), Some(t0)) = (sample.as_deref_mut(), t_total) {
             s.prep_ns = t0.elapsed().as_nanos() as u64;
         }
+        #[cfg(feature = "qwen4")]
+        let single_flag = self.single_pass && optimized;
+        #[cfg(not(feature = "qwen4"))]
+        let single_flag = false;
         let job = GroupJob {
             optimized,
+            single_pass: single_flag,
             weights,
             input: std::mem::take(&mut sc.input),
             tasks: std::mem::take(&mut sc.tasks),
@@ -1594,7 +2696,10 @@ impl Pool {
             }
         }
         let n = self.shared.n;
-        let (split, active) = if count == 1 && n >= 4 {
+        let steal = self.steal_decode && count >= 2 && n >= 4;
+        let (split, active) = if steal {
+            (2, n)
+        } else if count == 1 && n >= 4 {
             (4, 4)
         } else if count == 1 && n >= 2 {
             (2, 2)
@@ -1616,6 +2721,9 @@ impl Pool {
                 count,
                 split,
                 active,
+                steal,
+                gu_cursor: AtomicUsize::new(0),
+                dn_cursor: AtomicUsize::new(0),
                 out_ptr: out.as_mut_ptr().cast::<f32>(),
                 phase: std::array::from_fn(|_| AtomicUsize::new(0)),
                 q_ready: std::array::from_fn(|_| AtomicBool::new(false)),
@@ -2401,7 +3509,8 @@ mod tests {
         let body = PathBuf::from(std::env::var_os("WARP_TEST_Q4_HEADER").unwrap());
         let table = PathBuf::from(std::env::var_os("WARP_TEST_Q4_TABLE").unwrap());
         let weights = crate::qwen4::Weights::open(&body, &table).unwrap();
-        let pool = Pool::new(weights.body.clone(), 8);
+        let mut pool = Pool::new(weights.body.clone(), 8);
+        pool.single_pass = false;
         let data: Vec<_> = (0..128 * 2048).map(|i| (0.0021 * i as f32).cos()).collect();
         // Fixed synthetic routes. Two frequently chosen ranks, six spread
         // across the remaining experts, no duplicates within one token.

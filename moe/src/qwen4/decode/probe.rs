@@ -73,7 +73,7 @@ impl Checkpoint {
             }
         }
         let mpos = s.get32()? as usize;
-        if mpos != at {
+        if mpos == 0 || mpos > at {
             return Err(invalid());
         }
         let mut tail_pos3 = [[0; 3]; 3];
@@ -131,6 +131,9 @@ impl Checkpoint {
         r.mpos = self.mpos;
         r.tail_pos3 = self.tail_pos3;
         r.history = self.history;
+        if let Some(m) = r.mtp.as_mut() {
+            m.reset();
+        }
         r.g.sync();
     }
 }
@@ -196,8 +199,10 @@ pub(super) fn run(r: &mut Runner, probes: &[usize], batch: usize, n: usize) {
         let first = id;
         let t = Instant::now();
         let mut reply = Vec::new();
+        let mut ordinary_ids = Vec::with_capacity(n);
         let mut steps = 0;
         for i in 0..n {
+            ordinary_ids.push(id);
             if matches!(id, 248044 | 248046) {
                 break;
             }
@@ -228,6 +233,44 @@ pub(super) fn run(r: &mut Runner, probes: &[usize], batch: usize, n: usize) {
             first == single && diff == 0 && check.iter().chain(&logits).all(|x| x.is_finite()),
             "sparse suffix parity failed at {total}"
         );
+        if std::env::var("WARP_Q4_PROBE_SPEC").as_deref() == Ok("1") && r.mtp.is_some() && r.mtp_k > 0 {
+            cp.restore(r);
+            let (mut sid, _) = r.extend(&suffix, batch);
+            assert_eq!(sid, first, "spec suffix first token mismatch at {total}");
+            let mut prompt_tail = Vec::with_capacity(suffix.len() + 256);
+            prompt_tail.extend_from_slice(&corpus[end.saturating_sub(256)..end]);
+            prompt_tail.extend_from_slice(&suffix);
+            let mut copier = copy::Copier::with_min(&prompt_tail, 24.min(batch), 8);
+            let mut verified = Vec::new().into_iter();
+            let mut spec_ids = Vec::with_capacity(n);
+            let ts = Instant::now();
+            loop {
+                spec_ids.push(sid);
+                if matches!(sid, 248044 | 248046) || spec_ids.len() == n {
+                    break;
+                }
+                let rem = n - spec_ids.len();
+                sid = if verified.len() > 0 {
+                    verified.next().unwrap()
+                } else if let Some(pred) = copier.try_next(r, &spec_ids, rem) {
+                    verified = pred.into_iter();
+                    verified.next().unwrap()
+                } else {
+                    verified = r.mtp_next(sid, rem).into_iter();
+                    verified.next().unwrap()
+                };
+            }
+            let stg = ts.elapsed().as_secs_f64();
+            let ssteps = spec_ids.len() - 1;
+            assert_eq!(spec_ids, ordinary_ids, "probe spec token mismatch at {total}");
+            if let Some(m) = r.mtp.as_ref() {
+                m.report();
+            }
+            eprintln!(
+                "probe_spec {total}: decode {ssteps} in {stg:.3}s {:.2} tok/s exact_match=true",
+                ssteps as f64 / stg
+            );
+        }
         if let Some(pairs) = pairs {
             compare_mv(r, &cp, &suffix, batch, n, pairs);
         }

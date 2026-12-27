@@ -55,7 +55,7 @@ impl Sparse {
             scores: g.alloc(b * groups * 4),
             serial: std::env::var_os("WARP_Q4_SERIAL_SELECT").is_some(),
             tiled: std::env::var_os("WARP_Q4_PLAIN_SCORE").is_none(),
-            grouped_prefill: std::env::var("WARP_Q4_GROUP_ATTN").as_deref() == Ok("1"),
+            grouped_prefill: std::env::var("WARP_Q4_GROUP_ATTN").as_deref() != Ok("0"),
         }
     }
 }
@@ -76,13 +76,21 @@ pub(super) fn attend(
     partial: u64,
     qkv: u64,
     att: u64,
+    rewind_raw: Option<u64>,
 ) {
     let tiles = end.div_ceil(64).min(33) as u32;
     if let Some(s) = sparse {
         let [qw, kw, qn, kn] = s.weights[layer];
         let pooled = s.pooled + (layer * s.groups * 128 * 4) as u64;
         let tail = s.tail + (layer * 384 * 4) as u64;
-        g.launch("q4_bf16", 32, b, 128, &mut [kw, norm, s.raw]);
+        if b >= 8 && s.grouped_prefill {
+            g.launch("q4_bf16_rows", 4, b.div_ceil(8), 128, &mut [kw, norm, s.raw, b as u64]);
+        } else {
+            g.launch("q4_bf16", 32, b, 128, &mut [kw, norm, s.raw]);
+        }
+        if let Some(dst) = rewind_raw {
+            g.copy(dst, s.raw, (b as usize) * 128 * 4);
+        }
         if let Some((pos3, tail_pos3)) = mrope {
             g.launch(
                 "qsa_pool_mrope",
@@ -103,19 +111,31 @@ pub(super) fn attend(
         g.launch("qsa_tail", 1, 1, 128, &mut [pos, s.raw, tail, b as u64]);
         if end >= 2052 {
             let stride = end.div_ceil(4) as u32;
-            g.launch("q4_bf16", 128, b, 128, &mut [qw, norm, s.query]);
+            if b >= 8 && s.grouped_prefill {
+                g.launch("q4_bf16_rows", 16, b.div_ceil(8), 128, &mut [qw, norm, s.query, b as u64]);
+            } else {
+                g.launch("q4_bf16", 128, b, 128, &mut [qw, norm, s.query]);
+            }
             if let Some((pos3, _)) = mrope {
                 g.launch("qsa_query_mrope", 4, b, 128, &mut [pos3, s.query, qn]);
             } else {
                 g.launch("qsa_query", 4, b, 128, &mut [pos + 4, s.query, qn]);
             }
-            if b >= 4 && s.tiled {
+            if b >= 2 && s.tiled {
                 g.launch(
                     "qsa_score_tile",
                     stride.div_ceil(32),
                     b.div_ceil(4),
                     256,
                     &mut [pos, s.query, pooled, s.scores, stride as u64, b as u64],
+                );
+            } else if b == 1 && s.tiled {
+                g.launch(
+                    "q4_qsa_score4",
+                    stride.div_ceil(32),
+                    1,
+                    256,
+                    &mut [pos, s.query, pooled, s.scores, stride as u64],
                 );
             } else {
                 g.launch(

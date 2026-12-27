@@ -5,26 +5,67 @@ use super::*;
 pub(super) const MAX_STAGE: usize = 256;
 pub(super) const MAX_BATCH: usize = MAX_STAGE * 2;
 
+/// Device-side pre-conv/PLE/raw-key snapshot captured during speculative verify so
+/// rejected prefixes rewind DeltaNet + PLE + sparse tail in < 2 ms instead of replaying all 40 layers.
+#[derive(Clone, Copy)]
+pub(super) struct RewindTrace {
+    pub(super) qkv: u64,
+    pub(super) beta: u64,
+    pub(super) alpha: u64,
+    pub(super) ple: u64,
+    pub(super) raw: u64,
+    pub(super) n: usize,
+}
+impl RewindTrace {
+    pub(super) fn bytes(n: usize) -> usize {
+        let qkv = (30 * n * 8192 * 4).next_multiple_of(256);
+        let beta = (30 * n * 32 * 4).next_multiple_of(256);
+        let alpha = (30 * n * 32 * 4).next_multiple_of(256);
+        let ple = ((9 + n) * 8192 * 4).next_multiple_of(256);
+        let raw = (10 * n * 128 * 4).next_multiple_of(256);
+        qkv + beta + alpha + ple + raw
+    }
+    pub(super) fn at(base: u64, n: usize) -> Self {
+        let mut p = base;
+        let mut take = |sz: usize| {
+            let a = p;
+            p += sz.next_multiple_of(256) as u64;
+            a
+        };
+        let qkv = take(30 * n * 8192 * 4);
+        let beta = take(30 * n * 32 * 4);
+        let alpha = take(30 * n * 32 * 4);
+        let ple = take((9 + n) * 8192 * 4);
+        let raw = take(10 * n * 128 * 4);
+        debug_assert_eq!((p - base) as usize, Self::bytes(n));
+        Self { qkv, beta, alpha, ple, raw, n }
+    }
+}
+
 // A single stage always fits one MiB per row. A pipelined batch keeps
 // just the boundary values for both stages, plus one shared scratch area.
 pub(super) fn scratch_mib(rows: usize) -> usize {
     rows.min(MAX_STAGE)
 }
-// q4_make_tiles8 emits ceil(routes / 8) tiles per nonempty expert.
+// q4_make_tiles8/32 emits ceil(routes / tile) tiles per nonempty expert.
 // CPU layers already have the exact same routing rows as the GPU queue.
-fn hot_tiles(selected: &[f32], present: &[u64]) -> u32 {
+fn hot_tiles_n(selected: &[f32], present: &[u64], tile: u16) -> u32 {
     let mut counts = [0u16; 256];
     let mut tiles = 0;
     for row in selected.as_chunks::<16>().0 {
         for &id in &row[..8] {
             let e = id as usize;
             if present[e] != 0 {
-                tiles += u32::from(counts[e] % 8 == 0);
+                tiles += u32::from(counts[e] % tile == 0);
                 counts[e] += 1;
             }
         }
     }
     tiles
+}
+#[cfg(test)]
+fn hot_tiles(selected: &[f32], present: &[u64]) -> u32 {
+    hot_tiles_n(selected, present, 8)
 }
 
 // On GPU-only layers avoid a blocking D2H read. Rounding each expert
@@ -33,10 +74,57 @@ fn tile_bound(n: usize) -> u32 {
     (8 * n).min(n + 7 * 256 / 8) as u32
 }
 
+const STREAM_WAVE_SLOTS: usize = 8;
+const STREAM_DIRECT_WAVE: usize = 32;
+const STREAM_RING_SLOTS: usize = STREAM_WAVE_SLOTS * 2;
+const STREAM_SLOT_BYTES: usize = 1_900_544;
+const STREAM_UP_OFF: u64 = 589_824;
+const STREAM_DOWN_OFF: u64 = 1_179_648;
+
 pub(super) struct Workspace {
-    base: u64,
+    pub(super) base: u64,
     pub(super) capacity: usize,
     pub(super) bytes: usize,
+    pinned_miss: [*mut u8; 2],
+    pinned_map: [*mut u8; 2],
+    pinned_ev: [crate::gpu::Event; 2],
+    pinned_cap: usize,
+    // Double-buffered GPU streaming ring for heavy uncached prefill experts (16 slots = 29 MiB).
+    stream_ring: u64,
+    stream_tbl: [u64; 2],
+    stream_tbl_host: [*mut u8; 2],
+    stream_hot_tbl_host: *mut u8,
+    stream_up_ev: [crate::gpu::Event; 2],
+    stream_comp_ev: [crate::gpu::Event; 2],
+    stream_dma: Option<crate::gpu::UploadStream>,
+}
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        self.stream_dma.take();
+        for p in self.pinned_miss {
+            if !p.is_null() {
+                unsafe { cuMemFreeHost_shim(p); }
+            }
+        }
+        for p in self.pinned_map {
+            if !p.is_null() {
+                unsafe { cuMemFreeHost_shim(p); }
+            }
+        }
+        for p in self.stream_tbl_host {
+            if !p.is_null() {
+                unsafe { cuMemFreeHost_shim(p); }
+            }
+        }
+        if !self.stream_hot_tbl_host.is_null() {
+            unsafe { cuMemFreeHost_shim(self.stream_hot_tbl_host); }
+        }
+    }
+}
+#[link(name = "nvcuda", kind = "raw-dylib")]
+extern "system" {
+    #[link_name = "cuMemFreeHost"]
+    fn cuMemFreeHost_shim(p: *mut u8) -> i32;
 }
 impl Workspace {
     // Prefill stores the 8192-wide final streams at the front. The checked
@@ -65,10 +153,47 @@ impl Workspace {
                 capacity.max(1)
             );
         }
+        let base = if bytes > 0 { g.alloc(bytes) } else { 0 };
+        let stage_cap = capacity.min(MAX_STAGE);
+        let (pinned_miss, pinned_map, pinned_cap) = if stage_cap >= 16 {
+            let miss_bytes = stage_cap * 8 * 2048 * 4;
+            let map_bytes = stage_cap * 8 * 4;
+            (
+                [g.alloc_pinned(miss_bytes), g.alloc_pinned(miss_bytes)],
+                [g.alloc_pinned(map_bytes), g.alloc_pinned(map_bytes)],
+                stage_cap,
+            )
+        } else {
+            ([std::ptr::null_mut(); 2], [std::ptr::null_mut(); 2], 0)
+        };
+        let stream_bytes = STREAM_RING_SLOTS * STREAM_SLOT_BYTES;
+        let has_stream = stage_cap >= 64 && g.free() > stream_bytes + (200 << 20);
+        let (stream_ring, stream_tbl, stream_tbl_host, stream_hot_tbl_host, stream_dma) = if has_stream {
+            (
+                g.alloc(stream_bytes),
+                [g.alloc(256 * 8), g.alloc(256 * 8)],
+                [g.alloc_pinned(256 * 8), g.alloc_pinned(256 * 8)],
+                g.alloc_pinned(40 * 256 * 8),
+                Some(crate::gpu::UploadStream::new(g.context())),
+            )
+        } else {
+            (0, [0, 0], [std::ptr::null_mut(); 2], std::ptr::null_mut(), None)
+        };
         Self {
-            base: if bytes > 0 { g.alloc(bytes) } else { 0 },
+            base,
             capacity: capacity.max(1),
             bytes,
+            pinned_miss,
+            pinned_map,
+            pinned_ev: [g.event(), g.event()],
+            pinned_cap,
+            stream_ring,
+            stream_tbl,
+            stream_tbl_host,
+            stream_hot_tbl_host,
+            stream_up_ev: [g.event(), g.event()],
+            stream_comp_ev: [g.event(), g.event()],
+            stream_dma,
         }
     }
 }
@@ -113,10 +238,10 @@ impl Runner {
                 let p3: Vec<[i32; 3]> = (0..tokens.len())
                     .map(|r| [(self.mpos + r) as i32; 3])
                     .collect();
-                bytes += self.prefill_ex(tokens, ple, Some(&p3), None);
+                bytes += self.prefill_ex(tokens, ple, Some(&p3), None, None);
                 self.mpos += tokens.len();
             } else {
-                bytes += self.prefill_ex(tokens, ple, None, None);
+                bytes += self.prefill_ex(tokens, ple, None, None, None);
                 self.mpos += tokens.len();
             }
             if idx + 1 < total_chunks {
@@ -150,6 +275,7 @@ impl Runner {
                 &rows[start * 2048..end * 2048],
                 Some(&pos3[start..end]),
                 Some(&embds[start..end]),
+                None,
             );
             if idx + 1 < total_chunks {
                 if let Some(hot) = self.hot.as_mut() {
@@ -161,12 +287,68 @@ impl Runner {
         bytes
     }
 
+    pub(super) fn prompt_rewind(&mut self, ids: &[u32], rows: &[f32], trace: &RewindTrace) -> usize {
+        assert_eq!(ids.len(), trace.n);
+        assert_eq!(rows.len(), ids.len() * 2048);
+        let bytes = self.prefill_ex(ids, rows, None, None, Some(*trace));
+        self.mpos += ids.len();
+        bytes
+    }
+
+    /// Bit-exact <2ms state rewind after a speculative verify rejection:
+    /// rolls restored recurrent (conv + DeltaNet), PLE history, and sparse raw tail
+    /// forward by `used` tokens using saved pre-conv activations (zero 40-layer replay).
+    pub(super) fn apply_rewind(&mut self, trace: &RewindTrace, start_at: usize, start_mpos: usize, used: usize) {
+        assert!(used > 0 && used < trace.n);
+        let g = &mut self.g;
+        let weights = &self.device;
+        let history_bytes = 9 * 8192 * 4;
+        g.copy(self.ple_state, trace.ple + (used * 8192 * 4) as u64, history_bytes);
+        let scratch_temp = self.workspace.base;
+        let ub = used as u32;
+        for linear in 0..30usize {
+            let i = linear + linear / 3;
+            let h = self.recurrent + (linear * (4096 * 128 + 3 * 8192) * 4) as u64;
+            let qkv = trace.qkv + (linear * trace.n * 8192 * 4) as u64;
+            let beta = trace.beta + (linear * trace.n * 32 * 4) as u64;
+            let alpha = trace.alpha + (linear * trace.n * 32 * 4) as u64;
+            let w = |key: &str| weights[&format!("blk.{i}.{key}")];
+            g.launch("scan_conv", 32, 1, 256, &mut [qkv, w("ssm_conv1d.weight"), h, ub as u64]);
+            g.launch("l2", 32, ub, 128, &mut [qkv]);
+            g.launch(
+                "scan_delta",
+                512,
+                1,
+                DELTA_THREADS,
+                &mut [
+                    h + 3 * 8192 * 4,
+                    qkv,
+                    w("ssm_a"),
+                    w("ssm_dt.bias"),
+                    alpha,
+                    beta,
+                    scratch_temp,
+                    ub as u64,
+                ],
+            );
+        }
+        if let Some(s) = &self.sparse {
+            g.floats(self.pos, &[start_at as f32, start_mpos as f32]);
+            for a in 0..10usize {
+                let raw = trace.raw + (a * trace.n * 128 * 4) as u64;
+                let tail = s.tail + (a * 384 * 4) as u64;
+                g.launch("qsa_tail", 1, 1, 128, &mut [self.pos, raw, tail, ub as u64]);
+            }
+        }
+    }
+
     fn prefill_ex(
         &mut self,
         tokens: &[u32],
         ple: &[f32],
         pos3: Option<&[[i32; 3]]>,
         embds: Option<&[Option<&[f32]>]>,
+        rewind: Option<RewindTrace>,
     ) -> usize {
         let n = tokens.len();
         assert!(n > 0 && n <= self.workspace.capacity && self.at + n <= self.ctx);
@@ -178,7 +360,7 @@ impl Runner {
         let begin = timed.then(Instant::now);
         let (mut wait, mut cpu, mut send, mut misses) = (0u128, 0u128, 0u128, 0usize);
         let prof = self.profile.is_some();
-        let lanes = if self.pipeline && n >= 128 && pos3.is_none() && !prof {
+        let lanes = if self.pipeline && n >= (if self.fast_pp_gpu { 64 } else { 128 }) && pos3.is_none() && rewind.is_none() && !prof {
             2
         } else {
             1
@@ -311,22 +493,111 @@ impl Runner {
             )
         };
         g.launch("q4_expand_rows", 32, b, 256, &mut [sum, streams]);
+        let fast_pp_gpu = self.fast_pp_gpu;
+        let stream_pp = self.stream_pp && self.workspace.stream_dma.is_some() && !prof;
+        if stream_pp {
+            if let Some(hot) = self.hot.as_mut() {
+                if hot.free_slots() > 0 && hot.has_pending() {
+                    hot.drain(g);
+                }
+            }
+        }
+        let target_gpu_pct: usize = std::env::var("WARP_Q4_GPU_PCT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(73)
+            .clamp(40, 95);
+        let use_pinned = (fast_pp_gpu || stream_pp) && self.workspace.pinned_cap >= width && !prof;
+        let mut slab_idx = 0usize;
+        let mut slab_used = [false; 2];
+        let mut stream_comp_used = [false; 2];
         let proj = |g: &mut Gpu, i: usize, b: u32, key: &str, dst: u64, cols: u64, rows: u64| {
             assert_eq!(rows % 4, 0);
-            g.launch(
-                "q4_mm8",
-                rows.div_ceil(64) as u32,
-                b.div_ceil(8),
-                128,
-                &mut [
-                    weights[&format!("blk.{i}.{key}.weight")],
-                    packed,
-                    dst,
-                    cols,
-                    rows,
-                    b as u64,
-                ],
-            );
+            if fast_pp_gpu && b >= 64 && cols == 256 && rows >= 2048 {
+                g.launch(
+                    "q4_mm8_exact64_k256",
+                    rows.div_ceil(64) as u32,
+                    b.div_ceil(64),
+                    256,
+                    &mut [
+                        weights[&format!("blk.{i}.{key}.weight")],
+                        packed,
+                        dst,
+                        rows,
+                        b as u64,
+                    ],
+                );
+            } else if fast_pp_gpu && b >= 64 && cols >= 2048 && rows >= 2048 {
+                g.launch(
+                    "q4_mm8_w4",
+                    rows.div_ceil(32) as u32,
+                    b.div_ceil(64),
+                    256,
+                    &mut [
+                        weights[&format!("blk.{i}.{key}.weight")],
+                        packed,
+                        dst,
+                        cols,
+                        rows,
+                        b as u64,
+                    ],
+                );
+            } else if fast_pp_gpu && b <= 4 && rows <= 512 {
+                let k = match b {
+                    2 => "q4_mm8_s2",
+                    3 => "q4_mm8_s3",
+                    _ => "q4_mm8_s4",
+                };
+                g.launch(
+                    k,
+                    rows.div_ceil(16) as u32,
+                    1,
+                    128,
+                    &mut [
+                        weights[&format!("blk.{i}.{key}.weight")],
+                        packed,
+                        dst,
+                        cols,
+                        rows,
+                        b as u64,
+                    ],
+                );
+            } else if fast_pp_gpu && b <= 4 {
+                let k = match b {
+                    2 => "q4_mm8_t2",
+                    3 => "q4_mm8_t3",
+                    _ => "q4_mm8_t4",
+                };
+                g.launch(
+                    k,
+                    rows.div_ceil(64) as u32,
+                    1,
+                    128,
+                    &mut [
+                        weights[&format!("blk.{i}.{key}.weight")],
+                        packed,
+                        dst,
+                        cols,
+                        rows,
+                        b as u64,
+                    ],
+                );
+            } else {
+                g.launch(
+                    "q4_mm8",
+                    rows.div_ceil(64) as u32,
+                    b.div_ceil(8),
+                    128,
+                    &mut [
+                        weights[&format!("blk.{i}.{key}.weight")],
+                        packed,
+                        dst,
+                        cols,
+                        rows,
+                        b as u64,
+                    ],
+                );
+            }
         };
         let route_stage = |g: &mut Gpu, step: usize| {
             let (i, start, n, b, streams, norm, ids, out, inject) = lane(step);
@@ -407,6 +678,9 @@ impl Runner {
                     gated,
                     padded + history_bytes as u64
                 );
+                if let Some(tr) = rewind {
+                    g.copy(tr.ple, padded, (9 + n) * 8192 * 4);
+                }
                 launch!(
                     "q4_ple_conv",
                     32,
@@ -430,6 +704,11 @@ impl Runner {
                 mv!("attn_qkv_gate", fused, 2048, 12288);
                 mv!("ssm_beta_alpha", ba, 2048, 64);
                 launch!("q4_split", 48, b, 256, fused, ba, qkv, z, beta, alpha);
+                if let Some(tr) = rewind {
+                    g.copy(tr.qkv + linear * (tr.n * 8192 * 4) as u64, qkv, n * 8192 * 4);
+                    g.copy(tr.beta + linear * (tr.n * 32 * 4) as u64, beta, n * 32 * 4);
+                    g.copy(tr.alpha + linear * (tr.n * 32 * 4) as u64, alpha, n * 32 * 4);
+                }
                 launch!(
                     "scan_conv",
                     32,
@@ -442,7 +721,7 @@ impl Runner {
                 );
                 launch!("l2", 32, b, 128, qkv);
                 launch!(
-                    "scan_delta",
+                    if fast_pp_gpu && b >= 16 { "q4_scan_delta" } else { "scan_delta" },
                     512,
                     1,
                     DELTA_THREADS,
@@ -509,13 +788,18 @@ impl Runner {
                     partial,
                     qkv,
                     att,
+                    rewind.map(|tr| tr.raw + ((i / 4) * tr.n * 128 * 4) as u64),
                 );
                 quant!(att, 4096);
                 mv!("attn_output", out, 4096, 2048);
             }
             launch!("q4_hc_add", 8, b, 256, streams, out, inject);
             hc!("hc_ffn");
-            launch!("mvf", 64, b, 128, w("ffn_gate_inp.weight"), norm, route);
+            if fast_pp_gpu && b >= 2 {
+                launch!("q4_mvf_t8", 64, b.div_ceil(8), 128, w("ffn_gate_inp.weight"), norm, route, b as u64);
+            } else {
+                launch!("mvf", 64, b, 128, w("ffn_gate_inp.weight"), norm, route);
+            }
             launch!("route", 1, b, 256, route, ids);
         };
         for step in 0..40 * lanes {
@@ -588,7 +872,7 @@ impl Runner {
                     if i >= hot.min_layer() && std::env::var_os("WARP_Q4_NO_HOT_PREFILL").is_none() {
                         let pres = hot.present_layer(i);
                         hot_grid = if self.tight_tiles {
-                            hot_tiles(selected, pres)
+                            hot_tiles_n(selected, pres, if fast_pp_gpu { 32 } else { 8 })
                         } else {
                             u32::from(selected.as_chunks::<16>().0.iter().any(|row| {
                                 row[..8].iter().any(|&id| pres[id as usize] != 0)
@@ -599,7 +883,63 @@ impl Runner {
                         }
                     }
                 }
-                if hot_grid > 0 {
+                // Select heavy uncached experts to co-execute on GPU via PCIe streaming ring
+                // in parallel with CPU computing the remaining light uncached experts.
+                let mut stream_list: Vec<(usize, u16)> = Vec::new();
+                let mut cpu_present_buf = [0u64; 256];
+                let mut use_stream_this_layer = false;
+                if stream_pp && n >= 64 && std::env::var_os("WARP_Q4_NO_HOT_PREFILL").is_none() {
+                    let base_pres: &[u64] = if let Some(hot) = self.hot.as_ref() {
+                        if i >= hot.min_layer() {
+                            hot.present_layer(i)
+                        } else {
+                            &[0u64; 256]
+                        }
+                    } else {
+                        &[0u64; 256]
+                    };
+                    cpu_present_buf.copy_from_slice(base_pres);
+                    let mut miss_cnt = [0u16; 256];
+                    let mut hot_routes = 0usize;
+                    let total_routes = n * 8;
+                    for row in selected.as_chunks::<16>().0 {
+                        for &id in &row[..8] {
+                            let e = id as usize;
+                            if base_pres[e] == 0 {
+                                miss_cnt[e] += 1;
+                            } else {
+                                hot_routes += 1;
+                            }
+                        }
+                    }
+                    // Balance total GPU route share (resident hot + streamed misses) at target_gpu_pct
+                    // (default 72%) so GPU and CPU finish together!
+                    let target_gpu_routes = (total_routes * target_gpu_pct) / 100;
+                    let deficit_routes = target_gpu_routes.saturating_sub(hot_routes);
+                    if deficit_routes >= 24 {
+                        let min_routes = if n >= 200 { 3u16 } else { 2u16 };
+                        let max_stream_exps = if n >= 200 { 96usize } else { 64usize };
+                        for e in 0..256 {
+                            if miss_cnt[e] >= min_routes {
+                                stream_list.push((e, miss_cnt[e]));
+                            }
+                        }
+                        stream_list.sort_unstable_by_key(|&(_, c)| std::cmp::Reverse(c));
+                        let mut picked_routes = 0usize;
+                        let mut keep = 0usize;
+                        for &(e, c) in &stream_list {
+                            if keep >= max_stream_exps || picked_routes >= deficit_routes {
+                                break;
+                            }
+                            cpu_present_buf[e] = 1;
+                            picked_routes += c as usize;
+                            keep += 1;
+                        }
+                        stream_list.truncate(keep);
+                        use_stream_this_layer = !stream_list.is_empty();
+                    }
+                }
+                if hot_grid > 0 || use_stream_this_layer {
                     // Launch resident GPU experts before dispatching CPU misses.
                     let hot_q = expert;
                     let hot_h = hot_q + (n * 2560).next_multiple_of(256) as u64;
@@ -610,99 +950,426 @@ impl Runner {
                     let tiles = counts + 1024;
                     let slot_map_gpu = tiles + ((8 * n + 256) * 8).next_multiple_of(256) as u64;
                     assert!(slot_map_gpu + (8 * n * 4) as u64 <= qkv);
-                    g.clear(counts, 256);
-                    g.clear(tiles, 1);
                     launch!("q4_hot_quant_rows", 8, b, 256, norm, hot_q);
-                    launch!(
-                        "q4_enqueue_hot",
-                        (8 * n).div_ceil(256) as u32,
-                        1,
-                        256,
-                        ids,
-                        hot_tbl,
-                        queues,
-                        counts,
-                        b as u64
-                    );
-                    launch!("q4_make_tiles8", 1, 1, 256, counts, tiles);
-                    let max_tiles = if self.tight_tiles { hot_grid } else { (8 * n + 256) as u32 };
-                    let gu_kernel = if self.weights.experts[i][0].kind == 23 {
-                        "q4_hot_gu23_grp"
-                    } else {
-                        "q4_hot_gu12_grp"
+                    let gu_kernel = match (fast_pp_gpu, self.weights.experts[i][0].kind == 23) {
+                        (true, true) => "q4_hot_gu23_grp32",
+                        (true, false) => "q4_hot_gu12_grp32",
+                        (false, true) => "q4_hot_gu23_grp",
+                        (false, false) => "q4_hot_gu12_grp",
                     };
-                    launch!(
-                        gu_kernel,
-                        256,
-                        max_tiles,
-                        128,
-                        hot_tbl,
-                        hot_q,
-                        eg,
-                        eu,
-                        b as u64,
-                        queues,
-                        counts,
-                        tiles
-                    );
-                    launch!(
-                        "q4_hot_silu_quant_rows",
-                        2,
-                        8 * b,
-                        256,
-                        hot_tbl,
-                        ids,
-                        eg,
-                        eu,
-                        hot_h
-                    );
-                    launch!(
-                        "q4_hot_down13_grp",
-                        256,
-                        max_tiles,
-                        128,
-                        hot_tbl,
-                        hot_h,
-                        ex,
-                        b as u64,
-                        queues,
-                        counts,
-                        tiles
-                    );
+                    let dn_kernel = if fast_pp_gpu { "q4_hot_down13_grp32" } else { "q4_hot_down13_grp" };
+                    let tile_kernel = if fast_pp_gpu { "q4_make_tiles32" } else { "q4_make_tiles8" };
+                    if hot_grid > 0 {
+                        g.clear(counts, 256);
+                        g.clear(tiles, 1);
+                        launch!(
+                            "q4_enqueue_hot",
+                            (8 * n).div_ceil(256) as u32,
+                            1,
+                            256,
+                            ids,
+                            hot_tbl,
+                            queues,
+                            counts,
+                            b as u64
+                        );
+                        launch!(tile_kernel, 1, 1, 256, counts, tiles);
+                        let max_tiles = if self.tight_tiles { hot_grid } else { (8 * n + 256) as u32 };
+                        launch!(
+                            gu_kernel,
+                            256,
+                            max_tiles,
+                            128,
+                            hot_tbl,
+                            hot_q,
+                            eg,
+                            eu,
+                            b as u64,
+                            queues,
+                            counts,
+                            tiles
+                        );
+                        launch!(
+                            "q4_hot_silu_quant_rows",
+                            2,
+                            8 * b,
+                            256,
+                            hot_tbl,
+                            ids,
+                            eg,
+                            eu,
+                            hot_h
+                        );
+                        launch!(
+                            dn_kernel,
+                            256,
+                            max_tiles,
+                            128,
+                            hot_tbl,
+                            hot_h,
+                            ex,
+                            b as u64,
+                            queues,
+                            counts,
+                            tiles
+                        );
+                    }
                     if let (Some(p), Some(t)) = (self.profile.as_mut(), t_sh) {
                         g.record(&p.pp_d);
                         p.pp_shared_launch_ns += t.elapsed().as_nanos() as u64;
                     }
-                    enqueue_next(g);
-                    let pres = self.hot.as_ref().unwrap().present_layer(i);
+                    if !use_stream_this_layer {
+                        enqueue_next(g);
+                    }
                     let mut sample_opt = self.profile.as_ref().map(|_| crate::expert::BatchSample::default());
-                    let start = timed.then(Instant::now);
-                    let (bytes, miss_slots, slot_map, cpu_miss) = self.pool.batch_masked_ranks(
-                        self.weights.experts[i],
-                        x,
-                        selected,
-                        pres,
-                        sample_opt.as_mut(),
-                    );
-                    if let Some(t) = start { cpu += t.elapsed().as_micros(); }
-                    misses += miss_slots;
-                    traffic += bytes;
-                    if let (Some(p), Some(s)) = (self.profile.as_mut(), sample_opt) {
-                        p.add_batch(i, s);
+                    if use_stream_this_layer && use_pinned {
+                        let s = slab_idx;
+                        if slab_used[s] {
+                            g.sync_event(&self.workspace.pinned_ev[s]);
+                        }
+                        let dst_miss = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                self.workspace.pinned_miss[s].cast::<f32>(),
+                                n * 8 * 2048,
+                            )
+                        };
+                        let start = timed.then(Instant::now);
+                        // 1) Immediately launch 7 CPU worker threads on the light uncached experts!
+                        let (bytes, miss_slots, total_slots, dispatched) = self.pool.start_masked_ranks_into(
+                            self.weights.experts[i],
+                            x,
+                            selected,
+                            &cpu_present_buf,
+                            dst_miss,
+                        );
+                        // 2) Simultaneously stream heavy uncached experts over UploadStream!
+                        // Direct-admit the heaviest experts straight into empty HotCache slots
+                        // (permanent VRAM, waves of 24) so Stage 1 & all later chunks hit resident!
+                        let mut direct_list: Vec<(usize, u16, u64)> = Vec::new();
+                        let mut ring_list: Vec<(usize, u16)> = Vec::new();
+                        if let Some(hot) = self.hot.as_mut() {
+                            if i >= hot.min_layer() && hot.free_slots() > 0 && !hot.has_pending() {
+                                let rem_layers = (self.cpu_layers - i).max(1);
+                                let quota = hot.free_slots().div_ceil(rem_layers);
+                                for &(e, cnt) in &stream_list {
+                                    if direct_list.len() < quota {
+                                        if let Some(dst) = hot.claim_direct_slot(i, e) {
+                                            direct_list.push((e, cnt, dst));
+                                            continue;
+                                        }
+                                    }
+                                    ring_list.push((e, cnt));
+                                }
+                            } else {
+                                ring_list = stream_list;
+                            }
+                        } else {
+                            ring_list = stream_list;
+                        }
+                        let dma = self.workspace.stream_dma.as_ref().unwrap();
+                        let raw = self.weights.body.bytes();
+                        let [tg, tu, td] = self.weights.experts[i];
+                        let gs = tg.len / 256;
+                        let ds = td.len / 256;
+                        let tile_div: u16 = if fast_pp_gpu { 32 } else { 8 };
+                        let mut wave_idx = 0usize;
+                        for wave in direct_list.chunks(STREAM_DIRECT_WAVE) {
+                            let half = wave_idx & 1;
+                            wave_idx += 1;
+                            if stream_comp_used[half] {
+                                g.sync_event(&self.workspace.stream_up_ev[half]);
+                                dma.wait_event(&self.workspace.stream_comp_ev[half]);
+                            }
+                            let tbl_slice = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    self.workspace.stream_tbl_host[half].cast::<u64>(),
+                                    256,
+                                )
+                            };
+                            tbl_slice.fill(0);
+                            let mut wave_tiles = 0u32;
+                            for &(e, cnt, dst) in wave {
+                                let g_off = tg.start + e * gs;
+                                let u_off = tu.start + e * gs;
+                                let d_off = td.start + e * ds;
+                                dma.copy_async(dst, &raw[g_off..g_off + gs]);
+                                dma.copy_async(dst + STREAM_UP_OFF, &raw[u_off..u_off + gs]);
+                                dma.copy_async(dst + STREAM_DOWN_OFF, &raw[d_off..d_off + ds]);
+                                tbl_slice[e] = dst;
+                                wave_tiles += u32::from(cnt.div_ceil(tile_div));
+                            }
+                            let tbl_bytes = unsafe {
+                                std::slice::from_raw_parts(self.workspace.stream_tbl_host[half], 256 * 8)
+                            };
+                            dma.copy_async(self.workspace.stream_tbl[half], tbl_bytes);
+                            dma.record(&self.workspace.stream_up_ev[half]);
+                            let wtbl = self.workspace.stream_tbl[half];
+                            g.wait_event(&self.workspace.stream_up_ev[half]);
+                            g.clear(counts, 256);
+                            g.clear(tiles, 1);
+                            launch!(
+                                "q4_enqueue_hot",
+                                (8 * n).div_ceil(256) as u32,
+                                1,
+                                256,
+                                ids,
+                                wtbl,
+                                queues,
+                                counts,
+                                b as u64
+                            );
+                            launch!(tile_kernel, 1, 1, 256, counts, tiles);
+                            launch!(
+                                gu_kernel,
+                                256,
+                                wave_tiles.max(1),
+                                128,
+                                wtbl,
+                                hot_q,
+                                eg,
+                                eu,
+                                b as u64,
+                                queues,
+                                counts,
+                                tiles
+                            );
+                            launch!(
+                                "q4_hot_silu_quant_rows",
+                                2,
+                                8 * b,
+                                256,
+                                wtbl,
+                                ids,
+                                eg,
+                                eu,
+                                hot_h
+                            );
+                            launch!(
+                                dn_kernel,
+                                256,
+                                wave_tiles.max(1),
+                                128,
+                                wtbl,
+                                hot_h,
+                                ex,
+                                b as u64,
+                                queues,
+                                counts,
+                                tiles
+                            );
+                            g.record(&self.workspace.stream_comp_ev[half]);
+                            stream_comp_used[half] = true;
+                        }
+                        if !direct_list.is_empty() {
+                            if let Some(hot) = self.hot.as_ref() {
+                                let layer_ptr = unsafe {
+                                    self.workspace.stream_hot_tbl_host.add(i * 256 * 8)
+                                };
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        hot.present_layer(i).as_ptr().cast::<u8>(),
+                                        layer_ptr,
+                                        256 * 8,
+                                    );
+                                }
+                                g.upload_async_ptr(hot.table_for_layer(i), layer_ptr, 256 * 8);
+                            }
+                        }
+                        for wave in ring_list.chunks(STREAM_WAVE_SLOTS) {
+                            let half = wave_idx & 1;
+                            wave_idx += 1;
+                            if stream_comp_used[half] {
+                                g.sync_event(&self.workspace.stream_up_ev[half]);
+                                dma.wait_event(&self.workspace.stream_comp_ev[half]);
+                            }
+                            let tbl_slice = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    self.workspace.stream_tbl_host[half].cast::<u64>(),
+                                    256,
+                                )
+                            };
+                            tbl_slice.fill(0);
+                            let mut wave_tiles = 0u32;
+                            for (slot_k, &(e, cnt)) in wave.iter().enumerate() {
+                                let dst = self.workspace.stream_ring
+                                    + ((half * STREAM_WAVE_SLOTS + slot_k) * STREAM_SLOT_BYTES) as u64;
+                                let g_off = tg.start + e * gs;
+                                let u_off = tu.start + e * gs;
+                                let d_off = td.start + e * ds;
+                                dma.copy_async(dst, &raw[g_off..g_off + gs]);
+                                dma.copy_async(dst + STREAM_UP_OFF, &raw[u_off..u_off + gs]);
+                                dma.copy_async(dst + STREAM_DOWN_OFF, &raw[d_off..d_off + ds]);
+                                tbl_slice[e] = dst;
+                                wave_tiles += u32::from(cnt.div_ceil(tile_div));
+                            }
+                            let tbl_bytes = unsafe {
+                                std::slice::from_raw_parts(self.workspace.stream_tbl_host[half], 256 * 8)
+                            };
+                            dma.copy_async(self.workspace.stream_tbl[half], tbl_bytes);
+                            dma.record(&self.workspace.stream_up_ev[half]);
+                            let wtbl = self.workspace.stream_tbl[half];
+                            g.wait_event(&self.workspace.stream_up_ev[half]);
+                            g.clear(counts, 256);
+                            g.clear(tiles, 1);
+                            launch!(
+                                "q4_enqueue_hot",
+                                (8 * n).div_ceil(256) as u32,
+                                1,
+                                256,
+                                ids,
+                                wtbl,
+                                queues,
+                                counts,
+                                b as u64
+                            );
+                            launch!(tile_kernel, 1, 1, 256, counts, tiles);
+                            launch!(
+                                gu_kernel,
+                                256,
+                                wave_tiles.max(1),
+                                128,
+                                wtbl,
+                                hot_q,
+                                eg,
+                                eu,
+                                b as u64,
+                                queues,
+                                counts,
+                                tiles
+                            );
+                            launch!(
+                                "q4_hot_silu_quant_rows",
+                                2,
+                                8 * b,
+                                256,
+                                wtbl,
+                                ids,
+                                eg,
+                                eu,
+                                hot_h
+                            );
+                            launch!(
+                                dn_kernel,
+                                256,
+                                wave_tiles.max(1),
+                                128,
+                                wtbl,
+                                hot_h,
+                                ex,
+                                b as u64,
+                                queues,
+                                counts,
+                                tiles
+                            );
+                            g.record(&self.workspace.stream_comp_ev[half]);
+                            stream_comp_used[half] = true;
+                        }
+                        // All GPU streaming waves are queued; queue next lane's route_stage on GPU
+                        // while main thread joins the 7 workers to finish remaining CPU light misses!
+                        enqueue_next(g);
+                        let slot_map = self.pool.finish_masked_ranks_into(total_slots, dispatched);
+                        if let Some(t) = start { cpu += t.elapsed().as_micros(); }
+                        misses += miss_slots;
+                        traffic += bytes;
+                        let send_start = timed.then(Instant::now);
+                        let map_bytes_len = slot_map.len() * 4;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                slot_map.as_ptr().cast::<u8>(),
+                                self.workspace.pinned_map[s],
+                                map_bytes_len,
+                            );
+                        }
+                        g.upload_async_ptr(slot_map_gpu, self.workspace.pinned_map[s], map_bytes_len);
+                        if miss_slots > 0 {
+                            g.upload_async_ptr(
+                                cpu_miss_gpu,
+                                self.workspace.pinned_miss[s],
+                                miss_slots * 2048 * 4,
+                            );
+                        }
+                        g.record(&self.workspace.pinned_ev[s]);
+                        slab_used[s] = true;
+                        slab_idx ^= 1;
+                        if let Some(t) = send_start { send += t.elapsed().as_micros(); }
+                    } else if use_pinned {
+                        let pres = self.hot.as_ref().unwrap().present_layer(i);
+                        let s = slab_idx;
+                        if slab_used[s] {
+                            g.sync_event(&self.workspace.pinned_ev[s]);
+                        }
+                        let dst_miss = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                self.workspace.pinned_miss[s].cast::<f32>(),
+                                n * 8 * 2048,
+                            )
+                        };
+                        let start = timed.then(Instant::now);
+                        let (bytes, miss_slots, slot_map) = self.pool.batch_masked_ranks_into(
+                            self.weights.experts[i],
+                            x,
+                            selected,
+                            pres,
+                            dst_miss,
+                            sample_opt.as_mut(),
+                        );
+                        if let Some(t) = start { cpu += t.elapsed().as_micros(); }
+                        misses += miss_slots;
+                        traffic += bytes;
+                        let send_start = timed.then(Instant::now);
+                        let map_bytes_len = slot_map.len() * 4;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                slot_map.as_ptr().cast::<u8>(),
+                                self.workspace.pinned_map[s],
+                                map_bytes_len,
+                            );
+                        }
+                        g.upload_async_ptr(slot_map_gpu, self.workspace.pinned_map[s], map_bytes_len);
+                        if miss_slots > 0 {
+                            g.upload_async_ptr(
+                                cpu_miss_gpu,
+                                self.workspace.pinned_miss[s],
+                                miss_slots * 2048 * 4,
+                            );
+                        }
+                        g.record(&self.workspace.pinned_ev[s]);
+                        slab_used[s] = true;
+                        slab_idx ^= 1;
+                        if let Some(t) = send_start { send += t.elapsed().as_micros(); }
+                    } else {
+                        let pres = self.hot.as_ref().unwrap().present_layer(i);
+                        let start = timed.then(Instant::now);
+                        let (bytes, miss_slots, slot_map, cpu_miss) = self.pool.batch_masked_ranks(
+                            self.weights.experts[i],
+                            x,
+                            selected,
+                            pres,
+                            sample_opt.as_mut(),
+                        );
+                        if let Some(t) = start { cpu += t.elapsed().as_micros(); }
+                        misses += miss_slots;
+                        traffic += bytes;
+                        if let (Some(p), Some(s)) = (self.profile.as_mut(), sample_opt) {
+                            p.add_batch(i, s);
+                        }
+                        let t_up = self.profile.as_ref().map(|_| Instant::now());
+                        if let Some(p) = self.profile.as_mut() {
+                            g.record(&p.pp_a);
+                        }
+                        let map_bytes = unsafe {
+                            std::slice::from_raw_parts(slot_map.as_ptr().cast::<u8>(), slot_map.len() * 4)
+                        };
+                        let send_start = timed.then(Instant::now);
+                        g.upload(slot_map_gpu, map_bytes);
+                        if miss_slots > 0 {
+                            g.floats(cpu_miss_gpu, cpu_miss);
+                        }
+                        if let Some(t) = send_start { send += t.elapsed().as_micros(); }
+                        if let Some(p) = self.profile.as_mut() {
+                            p.pp_upload_sum_ns += t_up.unwrap().elapsed().as_nanos() as u64;
+                        }
                     }
-                    let t_up = self.profile.as_ref().map(|_| Instant::now());
-                    if let Some(p) = self.profile.as_mut() {
-                        g.record(&p.pp_a);
-                    }
-                    let map_bytes = unsafe {
-                        std::slice::from_raw_parts(slot_map.as_ptr().cast::<u8>(), slot_map.len() * 4)
-                    };
-                    let send_start = timed.then(Instant::now);
-                    g.upload(slot_map_gpu, map_bytes);
-                    if miss_slots > 0 {
-                        g.floats(cpu_miss_gpu, cpu_miss);
-                    }
-                    if let Some(t) = send_start { send += t.elapsed().as_micros(); }
                     launch!(
                         "q4_merge_hot_prefill",
                         8,
@@ -715,7 +1382,6 @@ impl Runner {
                         slot_map_gpu
                     );
                     if let Some(p) = self.profile.as_mut() {
-                        p.pp_upload_sum_ns += t_up.unwrap().elapsed().as_nanos() as u64;
                         p.pp_shared_gpu_ms += g.elapsed_ms(&p.pp_c, &p.pp_d) as f64;
                         p.pp_gpu_gap_ms += g.elapsed_ms(&p.pp_d, &p.pp_a) as f64;
                         if i + 1 < self.cpu_layers {
@@ -828,6 +1494,18 @@ impl Runner {
             }
             launch!("shared_add", 8, b, 256, sum, out, share);
             launch!("q4_hc_add", 8, b, 256, streams, sum, inject);
+        }
+        if slab_used[0] {
+            g.sync_event(&self.workspace.pinned_ev[0]);
+        }
+        if slab_used[1] {
+            g.sync_event(&self.workspace.pinned_ev[1]);
+        }
+        if stream_comp_used[0] {
+            g.sync_event(&self.workspace.stream_comp_ev[0]);
+        }
+        if stream_comp_used[1] {
+            g.sync_event(&self.workspace.stream_comp_ev[1]);
         }
         g.copy(
             self.streams,
@@ -1137,7 +1815,83 @@ fn batched_projection_parity() {
             .zip(&expected)
             .filter(|(a, b)| a.to_bits() != b.to_bits())
             .count();
-        assert_eq!(mismatches, 0, "{cols}x{rows}");
+        assert_eq!(mismatches, 0, "q4_mm8 {cols}x{rows}");
+        if cols >= 2048 && rows >= 2048 {
+            g.clear(out, count * rows);
+            g.launch(
+                "q4_mm8_w4",
+                rows.div_ceil(32) as u32,
+                count.div_ceil(64) as u32,
+                256,
+                &mut [weight, packed, out, cols as u64, rows as u64, count as u64],
+            );
+            g.read(out, &mut actual);
+            let mm_w4 = actual
+                .iter()
+                .zip(&expected)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(mm_w4, 0, "q4_mm8_w4 {cols}x{rows}");
+        } else if cols == 256 && rows >= 2048 {
+            g.clear(out, count * rows);
+            g.launch(
+                "q4_mm8_exact64_k256",
+                rows.div_ceil(64) as u32,
+                count.div_ceil(64) as u32,
+                256,
+                &mut [weight, packed, out, rows as u64, count as u64],
+            );
+            g.read(out, &mut actual);
+            let mm_k256 = actual
+                .iter()
+                .zip(&expected)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(mm_k256, 0, "q4_mm8_exact64_k256 {cols}x{rows}");
+        }
+    }
+    // Verify small-K verify kernels (q4_mm8_t2..5, q4_mm8_s2..5, q4_hc_down8_t2..5) bit-exact vs mv8.
+    for (cols, rows, is_hc) in [(8192usize, 260usize, true), (2048, 512, false), (2048, 2048, false)] {
+        let blocks = (rows * cols / 32) as u64;
+        let raw_bytes: Vec<u8> = (0..blocks as usize * 34).map(|_| next()).collect();
+        let raw = g.alloc(raw_bytes.len());
+        let weight = g.alloc(raw_bytes.len());
+        g.upload(raw, &raw_bytes);
+        g.launch("pack8", blocks.div_ceil(8) as u32, 1, 256, &mut [raw, weight, blocks, 0, blocks]);
+        let input = g.alloc(5 * cols * 4);
+        let packed = g.alloc(5 * cols * 5 / 4);
+        let out = g.alloc(5 * rows * 4);
+        let x: Vec<_> = (0..5 * cols).map(|_| (next() as f32 - 128.) * 0.011).collect();
+        g.floats(input, &x);
+        let mut expected = vec![0.; 5 * rows];
+        for t in 0..5 {
+            g.launch("qact", (cols / 256) as u32, 1, 256, &mut [input + (t * cols * 4) as u64, packed, cols as u64]);
+            g.launch("mv8", rows.div_ceil(16) as u32, 1, 128, &mut [weight, packed, out + (t * rows * 4) as u64, cols as u64, rows as u64]);
+        }
+        g.read(out, &mut expected);
+        g.launch("quant_rows", 5, (cols / 256) as u32, 256, &mut [input, packed, cols as u64]);
+        for c in 2..=5usize {
+            let mut actual = vec![0.; c * rows];
+            g.clear(out, c * rows);
+            g.launch(&format!("q4_mm8_s{c}"), rows.div_ceil(16) as u32, 1, 128, &mut [weight, packed, out, cols as u64, rows as u64, c as u64]);
+            g.read(out, &mut actual);
+            assert!(actual.iter().zip(&expected[..c * rows]).all(|(a, b)| a.to_bits() == b.to_bits()), "q4_mm8_s{c} {cols}x{rows}");
+            g.clear(out, c * rows);
+            g.launch(&format!("q4_mm8_t{c}"), rows.div_ceil(64) as u32, 1, 128, &mut [weight, packed, out, cols as u64, rows as u64, c as u64]);
+            g.read(out, &mut actual);
+            assert!(actual.iter().zip(&expected[..c * rows]).all(|(a, b)| a.to_bits() == b.to_bits()), "q4_mm8_t{c} {cols}x{rows}");
+            if is_hc {
+                g.clear(out, c * rows);
+                g.launch(&format!("q4_hc_down8_t{c}"), rows.div_ceil(4) as u32, 1, 128, &mut [weight, packed, out, rows as u64, c as u64]);
+                g.read(out, &mut actual);
+                assert!(actual.iter().zip(&expected[..c * rows]).all(|(a, b)| a.to_bits() == b.to_bits()), "q4_hc_down8_t{c} {cols}x{rows}");
+            }
+        }
+        g.free_mem(raw);
+        g.free_mem(weight);
+        g.free_mem(input);
+        g.free_mem(packed);
+        g.free_mem(out);
     }
 }
 

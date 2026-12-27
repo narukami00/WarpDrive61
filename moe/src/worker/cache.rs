@@ -168,6 +168,25 @@ struct Entry {
 fn tokens(ids: &[u32]) -> io::Result<Digest> {
     hash(unsafe { std::slice::from_raw_parts(ids.as_ptr().cast(), std::mem::size_of_val(ids)) })
 }
+fn tail_digest(ids: &[u32], tail_images: &[(usize, usize, usize, String)]) -> io::Result<Digest> {
+    if tail_images.is_empty() {
+        return tokens(ids);
+    }
+    let id_bytes = unsafe {
+        std::slice::from_raw_parts(ids.as_ptr().cast::<u8>(), std::mem::size_of_val(ids))
+    };
+    let mut buf = Vec::with_capacity(id_bytes.len() + 1 + tail_images.len() * 48);
+    buf.extend_from_slice(id_bytes);
+    buf.push(0xFF);
+    for (start, nx, ny, sha) in tail_images {
+        buf.extend_from_slice(&(*start as u32).to_le_bytes());
+        buf.extend_from_slice(&(*nx as u32).to_le_bytes());
+        buf.extend_from_slice(&(*ny as u32).to_le_bytes());
+        buf.extend_from_slice(&(sha.len() as u32).to_le_bytes());
+        buf.extend_from_slice(sha.as_bytes());
+    }
+    hash(&buf)
+}
 impl Entry {
     fn header(&self) -> [u8; HEADER] {
         let mut b = [0; HEADER];
@@ -186,7 +205,7 @@ impl Entry {
         b[120..124].copy_from_slice(&c.to_le_bytes());
         b
     }
-    #[cfg(feature = "qwen4")]
+    #[cfg(any(feature = "qwen4", test))]
     fn read(dir: &Path, slot: usize, ext: &str) -> io::Result<Self> {
         let mut f = File::open(dir.join(format!("slot-{slot}.{ext}")))?;
         let mut b = [0; HEADER];
@@ -254,7 +273,7 @@ impl Store {
             .or_else(|| {
                 env::var_os("LOCALAPPDATA").map(|s| PathBuf::from(s).join("WarpDrive61"))
             })?;
-        let mut key = format!("q4-cache-v1/{sparse}");
+        let mut key = format!("q4-cache-v2/{sparse}");
         for p in [body, table] {
             let m = p.metadata().ok()?;
             key.push_str(&format!(
@@ -263,6 +282,14 @@ impl Store {
                 m.len(),
                 m.modified().ok()?
             ));
+        }
+        if let Some(mp) = env::var_os("WARP_Q4_MMPROJ").filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(mp);
+            if let (Ok(canon), Ok(m)) = (p.canonicalize(), p.metadata()) {
+                if let Ok(mod_t) = m.modified() {
+                    key.push_str(&format!("/mmproj/{canon:?}/{}/{mod_t:?}", m.len()));
+                }
+            }
         }
         match Self::init(dir.join("prefix-v1"), hash(key.as_bytes()).ok()?, limit) {
             Ok(s) => {
@@ -279,7 +306,7 @@ impl Store {
             }
         }
     }
-    #[cfg(feature = "qwen4")]
+    #[cfg(any(feature = "qwen4", test))]
     fn init(dir: PathBuf, tag: Digest, limit: u64) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
         let mut opt = OpenOptions::new();
@@ -348,8 +375,14 @@ impl Store {
             let Some(old) = self
                 .entries
                 .iter()
-                .filter(|v| Some(v.slot) != keep)
+                .filter(|v| Some(v.slot) != keep && !self.path(v.slot, "pin").exists())
                 .min_by_key(|v| v.used)
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .filter(|v| Some(v.slot) != keep)
+                        .min_by_key(|v| v.used)
+                })
             else {
                 break;
             };
@@ -378,10 +411,18 @@ impl Store {
             let enc = (v.len != p.base_len).then(|| encode_mm(e, &prompt[v.len..]));
             let ids = enc.as_ref().map_or(&p.ids, |t| &t.ids);
             let images = enc.as_ref().map_or(&p.images, |t| &t.images);
-            if images.iter().any(|im| im.start < v.skip)
+            let splits_image = images
+                .iter()
+                .any(|im| v.skip > im.start && v.skip < im.start + im.count);
+            let tail_imgs: Vec<(usize, usize, usize, String)> = images
+                .iter()
+                .filter(|im| im.start < v.skip)
+                .map(|im| (im.start, im.nx, im.ny, im.sha.clone()))
+                .collect();
+            if splits_image
                 || ids.len() <= v.skip
                 || v.pos + ids.len() - v.skip >= e.ctx()
-                || tokens(&ids[..v.skip]).ok()? != v.tail
+                || tail_digest(&ids[..v.skip], &tail_imgs).ok()? != v.tail
             {
                 continue;
             }
@@ -491,7 +532,6 @@ impl Store {
         };
         if (incoming.is_none() && reuse >= last.pos)
             || pos < last.pos + 64
-            || history.contains("\x01I")
             || history.contains('\u{fffd}')
             || std::env::var("WARP_Q4_SEAL").as_deref() == Ok("0")
         {
@@ -521,7 +561,7 @@ impl Store {
         shared: bool,
         leaving: bool,
     ) -> io::Result<()> {
-        if a.pos < 512 || !a.tail_images.is_empty() || a.base.contains("\x01I") {
+        if a.pos < 512 {
             return Ok(());
         }
         let prev = self
@@ -533,12 +573,13 @@ impl Store {
         if from > 0 && a.pos < from + if leaving { 64 } else { 512 } {
             return Ok(());
         }
+        let tail_hash = tail_digest(&a.tail, &a.tail_images)?;
         if from == 0
             && self.entries.iter().any(|v| {
                 v.tag == self.tag
                     && v.pos == a.pos
                     && hash(a.base.as_bytes()).ok() == Some(v.base)
-                    && tokens(&a.tail).ok() == Some(v.tail)
+                    && tail_hash == v.tail
             })
         {
             return Ok(());
@@ -586,7 +627,7 @@ impl Store {
             slot,
             tag: self.tag,
             base: hash(a.base.as_bytes())?,
-            tail: tokens(&a.tail)?,
+            tail: tail_hash,
             len: a.base.len(),
             skip: a.tail.len(),
             pos: a.pos,
@@ -626,5 +667,188 @@ impl Store {
         self.entries.push(entry);
         self.active = (!shared).then_some(slot);
         Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    struct DummyBackend {
+        vocab: crate::token::Tokenizer,
+        kv: RefCell<Vec<u32>>,
+        mpos: usize,
+    }
+    impl DummyBackend {
+        fn new() -> Self {
+            Self {
+                vocab: crate::token::Tokenizer::byte_test(),
+                kv: RefCell::new(vec![0; 4096]),
+                mpos: 0,
+            }
+        }
+    }
+    impl Backend for DummyBackend {
+        type Snapshot = (usize, u32);
+        fn snapshot(&self) -> Self::Snapshot {
+            (self.mpos, 0xCAFE_BABE)
+        }
+        fn restore(&mut self, state: &Self::Snapshot) {
+            self.mpos = state.0;
+        }
+        fn read_state(&self, s: &mut Stream, at: usize) -> io::Result<Self::Snapshot> {
+            let mpos = s.get32()? as usize;
+            let magic = s.get32()?;
+            if mpos == 0 || mpos > at {
+                return Err(invalid());
+            }
+            Ok((mpos, magic))
+        }
+        fn write_state(&self, s: &mut Stream, state: &Self::Snapshot) -> io::Result<()> {
+            s.put32(state.0 as u32)?;
+            s.put32(state.1)
+        }
+        fn transfer(&self, s: &mut Stream, from: usize, to: usize, load: bool) -> io::Result<()> {
+            let mut kv = self.kv.borrow_mut();
+            for i in from..to {
+                if load {
+                    kv[i] = s.get32()?;
+                } else {
+                    s.put32(kv[i])?;
+                }
+            }
+            Ok(())
+        }
+        fn ctx(&self) -> usize {
+            4096
+        }
+        fn batch(&self) -> usize {
+            128
+        }
+        fn vocab(&self) -> &crate::token::Tokenizer {
+            &self.vocab
+        }
+        fn reset_state(&mut self) {
+            self.mpos = 0;
+        }
+        fn mpos(&self) -> usize {
+            self.mpos
+        }
+        fn ingest(&mut self, _ids: &[u32], _pos: usize, _last: bool) -> u32 {
+            0
+        }
+        fn next_token(&mut self, _id: u32, _pos: usize) -> u32 {
+            0
+        }
+    }
+
+    #[test]
+    fn multimodal_ssd_save_restore_and_image_isolation() {
+        let dir = std::env::temp_dir().join(format!(
+            "warp-mm-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let tag = hash(b"mm-test-v2").unwrap();
+        let mut backend = DummyBackend::new();
+        let prompt_a = format!(
+            "{}\x01I0123456789abcdef,4,4;{}tail",
+            "a".repeat(300),
+            "b".repeat(260)
+        );
+        let enc_a = encode_mm(&backend, &prompt_a);
+        // Cut after the image (300 + 16 + 260 = 576 tokens), leaving "tail" uncached.
+        let cut = 300 + 16 + 260;
+        assert_eq!(enc_a.images.len(), 1);
+        assert_eq!(enc_a.images[0].start, 300);
+        assert_eq!(enc_a.images[0].count, 16);
+        for i in 0..cut {
+            backend.kv.borrow_mut()[i] = (i as u32).wrapping_mul(31) ^ 0x5A;
+        }
+        // Image has 4x4=16 tokens but advances mpos by max(4,4)=4 -> mpos = 300 + 4 + 260 = 564 < 576.
+        backend.mpos = 564;
+        {
+            let mut store = Store::init(dir.clone(), tag, 256 * MIB).unwrap();
+            let anchor = Anchor {
+                base: String::new(),
+                tail: enc_a.ids[..cut].to_vec(),
+                tail_images: vec![(300, 4, 4, "0123456789abcdef".into())],
+                pos: cut,
+                state: backend.snapshot(),
+            };
+            store.save(&backend, &anchor, false).unwrap();
+        }
+        // Fresh store simulates process restart.
+        let mut store2 = Store::init(dir.clone(), tag, 256 * MIB).unwrap();
+        let mut backend2 = DummyBackend::new();
+        // 1. Exact same multimodal prompt + new suffix MUST hit SSD cache and restore mpos=564 & KV.
+        let mut p_hit = Plan {
+            anchor: None,
+            base_len: 0,
+            pos: 0,
+            skip: 0,
+            ids: enc_a.ids.clone(),
+            images: enc_a.images.clone(),
+        };
+        let hit = store2
+            .lookup(&backend2, &prompt_a, &mut p_hit)
+            .expect("expected multimodal SSD hit");
+        assert_eq!(p_hit.pos, cut);
+        assert_eq!(p_hit.skip, cut);
+        let snap = store2.restore(&mut backend2, hit).unwrap();
+        backend2.restore(&snap);
+        assert_eq!(backend2.mpos, 564);
+        assert_eq!(backend2.kv.borrow()[305], (305u32).wrapping_mul(31) ^ 0x5A);
+
+        // 2. Different image SHA with identical (4x4) token count MUST MISS (zero poisoning!).
+        let prompt_b = format!(
+            "{}\x01Ifedcba9876543210,4,4;{}tail",
+            "a".repeat(300),
+            "b".repeat(260)
+        );
+        let enc_b = encode_mm(&backend2, &prompt_b);
+        let mut p_miss = Plan {
+            anchor: None,
+            base_len: 0,
+            pos: 0,
+            skip: 0,
+            ids: enc_b.ids,
+            images: enc_b.images,
+        };
+        assert!(
+            store2.lookup(&backend2, &prompt_b, &mut p_miss).is_none(),
+            "different image SHA must not collide on SSD prefix slot"
+        );
+
+        // 3. leave() seals multimodal history containing \x01I...; and restores across switch.
+        let full_pos = cut + 120;
+        for i in cut..full_pos {
+            backend2.kv.borrow_mut()[i] = (i as u32) ^ 0xA5;
+        }
+        backend2.mpos = 564 + 120;
+        let full_hist = format!("{prompt_a}{}", "c".repeat(116));
+        store2
+            .leave(&backend2, full_pos, &full_hist, None, 0)
+            .unwrap();
+        drop(store2);
+
+        let store3 = Store::init(dir.clone(), tag, 256 * MIB).unwrap();
+        let next_prompt = format!("{full_hist}next");
+        let enc_next = encode_mm(&backend2, &next_prompt);
+        let mut p_leave = Plan {
+            anchor: None,
+            base_len: 0,
+            pos: 0,
+            skip: 0,
+            ids: enc_next.ids,
+            images: enc_next.images,
+        };
+        assert!(
+            store3.lookup(&backend2, &next_prompt, &mut p_leave).is_some(),
+            "sealed multimodal leave() slot should hit on next turn"
+        );
+        assert_eq!(p_leave.pos, full_pos);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,11 +1,13 @@
 //! Single-sequence Qwen4 with causal four-token sparse attention.
 mod copy;
 mod hot;
+mod mtp;
 mod prefill;
 mod probe;
 mod profile;
 mod sparse;
 mod sweep;
+mod vgraph;
 use super::*;
 use crate::{expert::Pool, gpu::Gpu};
 use hot::HotCache;
@@ -64,7 +66,12 @@ struct Runner {
     pipeline: bool,
     ramp: bool,
     ple_tiles: bool,
+    fast_pp_gpu: bool,
+    stream_pp: bool,
     copier: Option<copy::Copier>,
+    mtp: Option<mtp::MtpDrafter>,
+    mtp_k: usize,
+    vgraphs: BTreeMap<(usize, usize, bool), vgraph::VerifyGraph>,
 }
 
 fn resident(name: &str, cpu: usize) -> bool {
@@ -83,6 +90,7 @@ fn build(
     compare: bool,
     enable_profile: bool,
     sweep: bool,
+    worker: bool,
 ) -> Runner {
     let mut g = Gpu::from_cubin(include_bytes!("../../target/qwen4.cubin"));
     let free = g.free();
@@ -113,6 +121,32 @@ fn build(
             .unwrap_or(0)
             << 20
     };
+    let want_spec = std::env::var("WARP_Q4_SPEC").as_deref() == Ok("1");
+    let work_spec =
+        worker && !enable_profile && std::env::var("WARP_Q4_WORK_SPEC").as_deref() != Ok("0");
+    let probe_spec = std::env::var("WARP_Q4_PROBE_SPEC").as_deref() == Ok("1");
+    let want_mtp = std::env::var("WARP_Q4_MTP")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(if want_spec || work_spec || probe_spec {
+            4
+        } else {
+            0
+        });
+    let sweep_wants_mtp = sweep
+        && std::env::var("WARP_Q4_SWEEP")
+            .ok()
+            .is_some_and(|s| s.contains(":mtp") || s.contains(":spec"));
+    let load_mtp = want_mtp > 0 || sweep_wants_mtp;
+    let mtp_cpu_bytes = if load_mtp {
+        ["gate", "up", "down"]
+            .iter()
+            .filter_map(|r| model.tensors.get(&format!("blk.40.ffn_{r}_exps.weight")))
+            .map(|t| t.bytes as usize)
+            .sum::<usize>()
+    } else {
+        0
+    };
     let cpu_expert_bytes = |cpu: usize| -> usize {
         model.experts[..cpu]
             .iter()
@@ -120,6 +154,7 @@ fn build(
             .map(|t| t.len)
             .sum::<usize>()
             + model.tensors["token_embd.weight"].bytes as usize
+            + mtp_cpu_bytes
     };
     let cpu = match layers {
         Some(n) => {
@@ -130,7 +165,8 @@ fn build(
             let base_cpu = (8..=40)
                 .find(|&n| device_bytes(n) + reserve < free)
                 .expect("insufficient VRAM");
-            let ram_budget = crate::gguf::Map::available_ram_bytes().saturating_sub(2048 << 20);
+            let ram_reserve = if worker { 3072 << 20 } else { 2048 << 20 };
+            let ram_budget = crate::gguf::Map::available_ram_bytes().saturating_sub(ram_reserve);
             // Trade whole GPU layers for global hot-cache VRAM only while CPU weights stay RAM-resident.
             (base_cpu..=40)
                 .rev()
@@ -222,8 +258,8 @@ fn build(
     // open file handle to keep the already validated offsets valid.
     model.body = Arc::new(model.body.fresh_view().expect("remap Qwen4 body"));
     if warm {
-        // Include the small input embedding in the same disk-order pass.
-        // Otherwise an unseen token can trigger a random HDD read in decode.
+        // Include the small input embedding and blk.40 MTP experts in the same
+        // disk-order pass so a second GlobalMemoryStatusEx check never skips blk.40.
         let embedding = Weight {
             start: emb.offset as usize,
             len: emb.bytes as usize,
@@ -231,14 +267,41 @@ fn build(
             shape: [2048, 248320, 1],
             p: 0,
         };
-        let mut warm: Vec<_> = model.experts[..cpu].iter().flatten().collect();
-        warm.push(&embedding);
-        model.body.warm_experts(warm);
+        let mtp_weights: Vec<Weight> = if load_mtp {
+            [
+                ("gate", [2048, 512, 256]),
+                ("up", [2048, 512, 256]),
+                ("down", [512, 2048, 256]),
+            ]
+            .into_iter()
+            .filter_map(|(r, shape)| {
+                let t = model.tensors.get(&format!("blk.40.ffn_{r}_exps.weight"))?;
+                Some(Weight {
+                    start: t.offset as usize,
+                    len: t.bytes as usize,
+                    kind: t.kind as usize,
+                    shape,
+                    p: 0,
+                })
+            })
+            .collect()
+        } else {
+            Vec::new()
+        };
+        let mut warm_list: Vec<_> = model.experts[..cpu].iter().flatten().collect();
+        warm_list.push(&embedding);
+        warm_list.extend(mtp_weights.iter());
+        model.body.warm_experts(warm_list);
     }
     let pool = Pool::new(model.body.clone(), threads);
     let recurrent = g.alloc(STATE * 4);
     let kv = g.alloc(ctx * 20480);
-    let sparse = (ctx > 2048).then(|| Sparse::new(&g, ctx, stage_rows, wt));
+    let mut sparse = (ctx > 2048).then(|| Sparse::new(&g, ctx, stage_rows, wt));
+    if sweep {
+        if let Some(s) = sparse.as_mut() {
+            s.grouped_prefill = std::env::var("WARP_Q4_GROUP_ATTN").as_deref() == Ok("1");
+        }
+    }
     let ple_state = g.alloc(10 * 8192 * 4);
     let arena = g.alloc(8 << 20);
     let mut next = arena;
@@ -287,6 +350,11 @@ fn build(
     let hot_h = alloc(1280);
     let cpu_ex = alloc(16384);
     let workspace = prefill::Workspace::new(&g, max_batch);
+    let mtp = if load_mtp {
+        mtp::MtpDrafter::new(&g, &model, false)
+    } else {
+        None
+    };
     let hot_budget = if hot_leftover || hot_auto {
         g.free().saturating_sub(112 << 20)
     } else if hot_req_bytes > 0 {
@@ -294,7 +362,16 @@ fn build(
     } else {
         0
     };
-    let hot = HotCache::new(&g, model.body.clone(), cpu, hot_budget, kv, ctx);
+    let mut hot = HotCache::new(&g, model.body.clone(), cpu, hot_budget, kv, ctx);
+    if let Some(h) = hot.as_mut() {
+        if !(hot_auto || hot_leftover) && std::env::var_os("WARP_Q4_ELASTIC").is_none() {
+            h.elastic = false;
+        }
+        if sweep {
+            h.elastic = std::env::var("WARP_Q4_ELASTIC").as_deref() == Ok("1");
+            h.adaptive = std::env::var("WARP_Q4_ADAPTIVE").as_deref() == Ok("1");
+        }
+    }
     let compare_copy = compare && std::env::var_os("WARP_Q4_COMPARE_RANK_COPY").is_some();
     let range_copy = hot.is_some() && std::env::var_os("WARP_Q4_FULL_RANK_COPY").is_none();
     if compare_copy {
@@ -305,8 +382,16 @@ fn build(
         !(compare_groups && compare_copy),
         "compare one optimization at a time"
     );
-    let groups = std::env::var_os("WARP_Q4_GROUPED").is_some();
-    let tuned = !sweep && std::env::var_os("WARP_Q4_TUNED_MV").is_some();
+    let groups = if sweep || compare {
+        std::env::var_os("WARP_Q4_GROUPED").is_some()
+    } else {
+        std::env::var("WARP_Q4_GROUPED").as_deref() != Ok("0")
+    };
+    let tuned = if sweep || compare {
+        !sweep && std::env::var_os("WARP_Q4_TUNED_MV").is_some()
+    } else {
+        std::env::var("WARP_Q4_TUNED_MV").as_deref() != Ok("0")
+    };
     let mut capture = |fused: bool, selective: bool, groups: bool, tune_mv: bool| {
         let grouped = fused && groups;
         let merged_shared = fused && !split_shared;
@@ -605,6 +690,7 @@ fn build(
                     partial,
                     qkv,
                     att,
+                    None,
                 );
                 quant!(att, 4096);
                 mv!("attn_output", out, 4096, 2048);
@@ -857,6 +943,7 @@ fn build(
             capture(true, false, false, false),
             capture(true, true, true, false),
             capture(true, true, false, true),
+            capture(true, true, true, true),
         ]
     } else {
         Vec::new()
@@ -899,11 +986,32 @@ fn build(
         profile,
         trace,
         ple_prefetch,
-        tight_tiles: std::env::var_os("WARP_Q4_TIGHT_TILES").is_some(),
-        pipeline: std::env::var("WARP_Q4_PIPE_PP").as_deref() == Ok("1"),
+        tight_tiles: if sweep {
+            std::env::var_os("WARP_Q4_TIGHT_TILES").is_some()
+        } else {
+            std::env::var("WARP_Q4_TIGHT_TILES").as_deref() != Ok("0")
+        },
+        pipeline: if sweep || enable_profile {
+            std::env::var("WARP_Q4_PIPE_PP").as_deref() == Ok("1")
+        } else {
+            std::env::var("WARP_Q4_PIPE_PP").as_deref() != Ok("0")
+        },
         ramp: false,
         ple_tiles: std::env::var("WARP_Q4_PLE_TILES").as_deref() != Ok("0"),
+        fast_pp_gpu: if sweep {
+            std::env::var("WARP_Q4_FAST_PP_GPU").as_deref() == Ok("1")
+        } else {
+            std::env::var("WARP_Q4_FAST_PP_GPU").as_deref() != Ok("0")
+        },
+        stream_pp: if sweep || enable_profile {
+            std::env::var("WARP_Q4_STREAM_PP").as_deref() == Ok("1")
+        } else {
+            std::env::var("WARP_Q4_STREAM_PP").as_deref() != Ok("0")
+        },
         copier: None,
+        mtp,
+        mtp_k: want_mtp.min(8),
+        vgraphs: BTreeMap::new(),
     }
 }
 
@@ -921,6 +1029,9 @@ impl Runner {
         self.history = History::default();
         self.g.clear(self.recurrent, STATE);
         self.g.clear(self.ple_state, 10 * 8192);
+        if let Some(m) = self.mtp.as_mut() {
+            m.reset();
+        }
         self.g.sync();
     }
     fn embedding(&self, id: u32, dst: &mut [f32]) {
@@ -1231,6 +1342,24 @@ impl Runner {
         }
         Some(next)
     }
+    fn ingest_prompt_rewind(&mut self, ids: &[u32], trace: &prefill::RewindTrace) -> usize {
+        assert_eq!(ids.len(), trace.n);
+        let mut rows = vec![0.; ids.len() * 2048];
+        if self.ple_prefetch {
+            self.weights
+                .table
+                .gather_prefetch(&mut self.history, ids, &mut rows)
+                .expect("prompt lookup");
+        } else {
+            self.weights
+                .table
+                .gather(&mut self.history, ids, &mut rows)
+                .expect("prompt lookup");
+        }
+        let bytes = self.prompt_rewind(ids, &rows, trace);
+        self.trim_table(ids.len());
+        bytes
+    }
     fn ingest_prompt(&mut self, ids: &[u32], batch: usize) -> usize {
         assert!(!ids.is_empty());
         let mut bytes = 0;
@@ -1466,17 +1595,36 @@ impl crate::worker::Backend for Runner {
     }
     fn prepare_copy(&mut self, prompt: &str, limit: usize) {
         self.copier = copy::worker(self, prompt, limit);
+        if let Some(m) = self.mtp.as_mut() {
+            m.reset();
+        }
     }
     fn copy_block(&mut self, ids: &[u32], pos: usize, left: usize) -> Option<Vec<u32>> {
-        let mut copier = self.copier.take()?;
         assert_eq!(self.at, pos);
-        let block = copier.worker_block(self, ids, left);
-        self.copier = Some(copier);
-        block
+        if self.mpos != self.at || left < 2 {
+            return None;
+        }
+        if let Some(mut copier) = self.copier.take() {
+            let block = copier.worker_block(self, ids, left);
+            self.copier = Some(copier);
+            if block.is_some() {
+                return block;
+            }
+        }
+        if self.mtp.is_some() && self.mtp_k > 0 {
+            let current = *ids.last()?;
+            return Some(self.mtp_next(current, left));
+        }
+        None
     }
     fn end_reply(&mut self) {
         if let Some(c) = self.copier.take() {
             c.report();
+        }
+        if let Some(m) = self.mtp.as_ref() {
+            if m.attempts > 0 {
+                m.report();
+            }
         }
         if let Some(p) = self.profile.as_mut() {
             p.report();
@@ -1597,11 +1745,14 @@ pub fn run(
         compare,
         profile,
         sweep.is_some() || probe_mv,
+        worker,
     );
     if fast_worker {
         let enabled = |key: &str| std::env::var(key).as_deref() != Ok("0");
         runner.pipeline = runner.workspace.capacity >= 256 && enabled("WARP_Q4_PIPE_PP");
-        runner.ramp = runner.pipeline && enabled("WARP_Q4_RAMP");
+        runner.stream_pp = runner.pipeline && enabled("WARP_Q4_STREAM_PP");
+        runner.fast_pp_gpu = enabled("WARP_Q4_FAST_PP_GPU");
+        runner.ramp = runner.pipeline && !runner.stream_pp && enabled("WARP_Q4_RAMP");
         if runner.pipeline && runner.workspace.capacity == prefill::MAX_BATCH {
             runner.pool.set_group_width(enabled("WARP_Q4_WIDE"));
         }
@@ -1617,12 +1768,14 @@ pub fn run(
             h.adaptive = enabled("WARP_Q4_ADAPTIVE");
         }
         eprintln!(
-            "Worker prefill: batch {}, pipeline={}, grouped attention={}, elastic={}, adaptive={}",
+            "Worker prefill: batch {}, pipeline={}, stream_pp={}, grouped attention={}, elastic={}, adaptive={}, spec_mtp={}",
             runner.workspace.capacity,
             runner.pipeline,
+            runner.stream_pp,
             runner.sparse.as_ref().is_some_and(|s| s.grouped_prefill),
             runner.hot.as_ref().is_some_and(|h| h.elastic),
             runner.hot.as_ref().is_some_and(|h| h.adaptive),
+            runner.mtp.is_some() && runner.mtp_k > 0,
         );
     }
     if batches.len() > 1 {
@@ -1678,7 +1831,10 @@ pub fn run(
                 let mut expected = None;
                 let mut final_state = Vec::new();
                 for &batch in batches {
-                    let copy_rows = copy::options(batch, &runner);
+                    let copy_rows = copy::options(batch, &runner).or_else(|| {
+                        (std::env::var("WARP_Q4_SPEC").as_deref() == Ok("1") && !compare)
+                            .then(|| 24.min(batch))
+                    });
                     let paired = copy_rows.is_some() && checking;
                     assert!(
                         copy_rows.is_none() || (!compare && batches.len() == 1),
@@ -1779,7 +1935,14 @@ fn generate(
         );
     }
     let gen = Instant::now();
-    let mut copier = copy_rows.map(|rows| copy::Copier::new(ids, rows));
+    let unified = runner.mtp.is_some() && runner.mtp_k > 0;
+    let mut copier = copy_rows.map(|rows| {
+        if unified {
+            copy::Copier::with_min(ids, rows, 8)
+        } else {
+            copy::Copier::new(ids, rows)
+        }
+    });
     let mut verified = Vec::new().into_iter();
     let mut tokens = Vec::new();
     let mut pending = Vec::new();
@@ -1800,10 +1963,16 @@ fn generate(
         if tokens.len() == n {
             break;
         }
-        id = if let Some(c) = copier.as_mut() {
-            if verified.len() == 0 {
-                verified = c.next(runner, &tokens, n - tokens.len()).into_iter();
-            }
+        id = if verified.len() > 0 {
+            verified.next().unwrap()
+        } else if let Some(pred) = copier
+            .as_mut()
+            .and_then(|c| c.try_next(runner, &tokens, n - tokens.len()))
+        {
+            verified = pred.into_iter();
+            verified.next().unwrap()
+        } else if runner.mtp.is_some() && runner.mtp_k > 0 {
+            verified = runner.mtp_next(id, n - tokens.len()).into_iter();
             verified.next().unwrap()
         } else {
             runner.advance(id)
@@ -1812,6 +1981,11 @@ fn generate(
     let tg = gen.elapsed().as_secs_f64();
     if let Some(c) = copier {
         c.report();
+    }
+    if let Some(m) = runner.mtp.as_ref() {
+        if runner.mtp_k > 0 {
+            m.report();
+        }
     }
     writeln!(output, "{}", String::from_utf8_lossy(&pending)).unwrap();
     if trace {

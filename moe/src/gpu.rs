@@ -47,6 +47,8 @@ extern "system" {
     fn cuStreamEndCapture(s: Handle, g: *mut Handle) -> i32;
     fn cuGraphInstantiateWithFlags(e: *mut Handle, g: Handle, flags: u64) -> i32;
     fn cuGraphDestroy(g: Handle) -> i32;
+    #[cfg(feature = "qwen4")]
+    fn cuGraphExecDestroy(e: Handle) -> i32;
     fn cuGraphLaunch(e: Handle, s: Handle) -> i32;
     #[cfg(feature = "qwen4")]
     fn cuEventCreate(e: *mut Handle, flags: u32) -> i32;
@@ -60,6 +62,8 @@ extern "system" {
     fn cuEventSynchronize(e: Handle) -> i32;
     #[cfg(feature = "qwen4")]
     fn cuEventElapsedTime(ms: *mut f32, start: Handle, end: Handle) -> i32;
+    #[cfg(feature = "qwen4")]
+    fn cuStreamWaitEvent(s: Handle, e: Handle, flags: u32) -> i32;
 }
 #[cfg(feature = "qwen4")]
 pub struct Event(Handle);
@@ -172,6 +176,52 @@ impl Gpu {
             check(cuMemcpyHtoDAsync_v2(p, v.as_ptr(), v.len(), self.stream));
             self.sync()
         }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn upload_async_ptr(&self, p: Ptr, src: *const u8, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        unsafe {
+            check(cuMemcpyHtoDAsync_v2(p, src, bytes, self.stream));
+        }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn alloc_pinned(&self, bytes: usize) -> *mut u8 {
+        unsafe {
+            let mut ptr = null_mut();
+            check(cuMemHostAlloc(&mut ptr, bytes, 0));
+            ptr
+        }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn free_pinned(ptr: *mut u8) {
+        if !ptr.is_null() {
+            unsafe {
+                let _ = cuMemFreeHost(ptr);
+            }
+        }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn capture_dtoh_ptr(&self, dst: *mut u8, src: Ptr, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        unsafe {
+            check(cuMemcpyDtoHAsync_v2(dst, src, bytes, self.stream));
+        }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn destroy_graph(e: Handle) {
+        if e != 0 {
+            unsafe {
+                let _ = cuGraphExecDestroy(e);
+            }
+        }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn wait_event(&self, e: &Event) {
+        unsafe { check(cuStreamWaitEvent(self.stream, e.0, 0)) }
     }
     pub fn copy(&self, dst: Ptr, src: Ptr, n: usize) {
         unsafe { check(cuMemcpyDtoDAsync_v2(dst, src, n, self.stream)) }
@@ -287,7 +337,8 @@ impl Gpu {
         }
     }
     pub fn begin(&self) {
-        unsafe { check(cuStreamBeginCapture_v2(self.stream, 0)) }
+        // CU_STREAM_CAPTURE_MODE_THREAD_LOCAL = 1 so background UploadStream never conflicts.
+        unsafe { check(cuStreamBeginCapture_v2(self.stream, 1)) }
     }
     pub fn end(&self) -> Handle {
         unsafe {
@@ -523,6 +574,14 @@ impl UploadStream {
         unsafe {
             check(cuMemcpyHtoDAsync_v2(dst, data.as_ptr(), data.len(), self.0));
         }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn record(&self, e: &Event) {
+        unsafe { check(cuEventRecord(e.0, self.0)) }
+    }
+    #[cfg(feature = "qwen4")]
+    pub fn wait_event(&self, e: &Event) {
+        unsafe { check(cuStreamWaitEvent(self.0, e.0, 0)) }
     }
     #[cfg(feature = "qwen4")]
     pub fn sync(&self) {

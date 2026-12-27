@@ -52,6 +52,16 @@ impl Tokenizer {
             .collect();
         Self { byte, text, ranks }
     }
+    #[cfg(test)]
+    pub fn byte_test() -> Self {
+        let byte = std::array::from_fn(|i| i as u32);
+        let text = (0u8..=255).map(|b| vec![b]).collect();
+        Self {
+            byte,
+            text,
+            ranks: HashMap::new(),
+        }
+    }
     pub fn bytes(&self, id: u32) -> &[u8] {
         &self.text[id as usize]
     }

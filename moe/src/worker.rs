@@ -181,8 +181,8 @@ pub(crate) fn encode(e: &impl Backend, prompt: &str) -> Vec<u32> {
     encode_mm(e, prompt).ids
 }
 
-// Budget includes the closing token. Keep at least two thirds of the
-// actual reply window for content, even near the context boundary.
+// Preserve 15k answer tokens for large explicit presets. Small windows and
+// automatic reasoning keep the conservative one-third ceiling.
 fn budget(ctx: usize, available: usize, requested: usize) -> usize {
     let ceiling = available.saturating_sub(1) / 3;
     let desired = if requested == usize::MAX {
@@ -190,7 +190,8 @@ fn budget(ctx: usize, available: usize, requested: usize) -> usize {
     } else {
         requested
     };
-    desired.min(ceiling)
+    let preset_room = available.saturating_sub(15_000).min(8_192);
+    desired.min(ceiling.max(preset_room))
 }
 
 // Snapshots share the current KV timeline. Rewind only to a verified
@@ -200,7 +201,7 @@ fn budget(ctx: usize, available: usize, requested: usize) -> usize {
 struct Anchor<S> {
     base: String,
     tail: Vec<u32>,
-    tail_images: Vec<(usize, String)>,
+    tail_images: Vec<(usize, usize, usize, String)>,
     pos: usize,
     state: S,
 }
@@ -243,7 +244,7 @@ fn plan<S>(
                 .images
                 .iter()
                 .filter(|im| im.start < a.tail.len())
-                .map(|im| (im.start, im.sha.clone()))
+                .map(|im| (im.start, im.nx, im.ny, im.sha.clone()))
                 .collect::<Vec<_>>()
                 .iter());
             // Re-evaluate at least one input to produce the first prediction.
@@ -277,9 +278,10 @@ fn plan<S>(
 // Keep the existing chunk boundaries. On an initial long read the last
 // assistant-header checkpoint alone cannot survive edits inside the prompt.
 fn crossed_checkpoint(total: usize, cached: usize, before: usize, after: usize) -> bool {
+    let tail = (total / 8).min(2048);
     cached == 0
         && total >= 2048
-        && [total / 2, total - (total / 8).min(2048)]
+        && [total / 2, total - tail.max(512), total - tail]
             .into_iter()
             .any(|cut| before < cut && cut <= after)
 }
@@ -289,7 +291,7 @@ fn save<E: Backend>(
     e: &E,
     base: &str,
     tail: &[u32],
-    tail_images: Vec<(usize, String)>,
+    tail_images: Vec<(usize, usize, usize, String)>,
     pos: usize,
 ) {
     // Four host checkpoints cost about 253 MiB independent of context.
@@ -425,10 +427,16 @@ pub fn serve_cached(mut e: impl Backend, mut disk: Option<cache::Store>) {
                     history.clear();
                     match store.restore(&mut e, slot) {
                         Ok(state) => {
+                            let restored_imgs = selected
+                                .images
+                                .iter()
+                                .filter(|im| im.start < selected.skip)
+                                .map(|im| (im.start, im.nx, im.ny, im.sha.clone()))
+                                .collect();
                             anchors.push(Anchor {
                                 base: prompt[..selected.base_len].to_owned(),
                                 tail: selected.ids[..selected.skip].to_vec(),
-                                tail_images: vec![],
+                                tail_images: restored_imgs,
                                 pos: selected.pos,
                                 state,
                             });
@@ -538,11 +546,11 @@ pub fn serve_cached(mut e: impl Backend, mut disk: Option<cache::Store>) {
                 .iter()
                 .any(|im| abs_tok > im.start && abs_tok < im.start + im.count)
         };
-        let tail_imgs_before = |abs_tok: usize| -> Vec<(usize, String)> {
+        let tail_imgs_before = |abs_tok: usize| -> Vec<(usize, usize, usize, String)> {
             plan.images
                 .iter()
                 .filter(|im| im.start < abs_tok)
-                .map(|im| (im.start, im.sha.clone()))
+                .map(|im| (im.start, im.nx, im.ny, im.sha.clone()))
                 .collect()
         };
         // For a large new prompt, keep an anchor just before the final
@@ -662,13 +670,18 @@ pub fn serve_cached(mut e: impl Backend, mut disk: Option<cache::Store>) {
             // checkpoints remain usable even if the GPU ran ahead.
             if predictions.len() == steps + 1 {
                 let left = n - steps;
-                let block = if reasoning || id == 248069 || left < 2 {
+                let spec_left = if reasoning {
+                    (cap - 1).saturating_sub(steps)
+                } else {
+                    left
+                };
+                let block = if id == 248069 || spec_left < 2 {
                     None
                 } else {
-                    e.copy_block(&predictions, pos, left)
+                    e.copy_block(&predictions, pos, spec_left)
                 };
                 if let Some(block) = block {
-                    assert!((1..=left).contains(&block.len()));
+                    assert!((1..=spec_left).contains(&block.len()));
                     predictions.extend(block);
                 } else {
                     predictions.push(e.next_token(id, pos));
@@ -784,6 +797,9 @@ mod tests {
     fn reserves_answer_space() {
         assert_eq!(budget(32768, 15000, usize::MAX), 1024);
         assert_eq!(budget(102400, 15000, usize::MAX), 2048);
+        for cap in [512, 2048, 4096, 8192] {
+            assert_eq!(budget(32768, 15000 + cap, cap), cap);
+        }
         assert_eq!(budget(32768, 476, 8192), 158);
         assert_eq!(budget(32768, 61, 512), 20);
         assert_eq!(budget(32768, 2, 512), 0);

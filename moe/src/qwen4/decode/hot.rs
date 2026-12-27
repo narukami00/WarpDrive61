@@ -156,8 +156,8 @@ impl HotCache {
             "Qwen4 hot-expert cache: {cap} full-expert slots ({} MiB VRAM, layers {min_layer}..{cpu_layers}, max_up={max_uploads}, evict_up={evict_uploads}, burst={burst_uploads}, admit={min_admit})",
             (cap * SLOT_BYTES) >> 20
         );
-        let elastic = std::env::var("WARP_Q4_ELASTIC").as_deref() == Ok("1");
-        let adaptive = std::env::var("WARP_Q4_ADAPTIVE").as_deref() == Ok("1");
+        let elastic = std::env::var("WARP_Q4_ELASTIC").as_deref() != Ok("0");
+        let adaptive = std::env::var("WARP_Q4_ADAPTIVE").as_deref() != Ok("0");
         let prefill_uploads = std::env::var("WARP_Q4_PP_UPLOADS")
             .ok()
             .and_then(|x| x.parse().ok())
@@ -213,6 +213,41 @@ impl HotCache {
 
     pub(super) fn resident(&self) -> usize {
         self.next_free
+    }
+
+    pub(super) fn free_slots(&self) -> usize {
+        self.cap.saturating_sub(self.next_free)
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Claim an empty HotCache slot directly during cold prefill streaming so the
+    /// expert is uploaded once into its permanent VRAM slot instead of a throwaway
+    /// streaming ring slot. Caller uploads weights on UploadStream, waits the event
+    /// on the compute stream, and then publishes the layer table to device_table.
+    pub(super) fn claim_direct_slot(&mut self, layer: usize, expert: usize) -> Option<u64> {
+        if layer < self.min_layer || layer >= self.cpu_layers || self.next_free >= self.cap {
+            return None;
+        }
+        let key = layer * 256 + expert;
+        if self.present[key] != 0 {
+            return None;
+        }
+        let slot = self.next_free;
+        self.next_free += 1;
+        let ptr = if slot < self.fixed {
+            self.pool_base + (slot * SLOT_BYTES) as u64
+        } else {
+            self.kv + tail_offset(self.ctx, slot - self.fixed) as u64
+        };
+        self.slot_owner[slot] = Some(key);
+        self.slot_in_flight[slot] = false;
+        self.present[key] = ptr;
+        self.last_seen[key] = self.step;
+        self.uploads += 1;
+        Some(ptr)
     }
 
     // Called before ANY new KV writes, including SSD hydration, verification
@@ -319,6 +354,30 @@ impl HotCache {
         miss_mask
     }
 
+    pub(super) fn observe_verify_layer(&mut self, layer: usize, selected: &[f32]) {
+        if layer < self.min_layer || layer >= self.cpu_layers {
+            return;
+        }
+        let base = layer * 256;
+        let step = self.step;
+        for row in selected.as_chunks::<16>().0 {
+            for h in 0..8 {
+                let key = base + row[h] as usize;
+                self.freq[key] = self.freq[key].saturating_add(1);
+                self.last_seen[key] = step;
+                self.used_step[key] = step;
+                if self.present[key] != 0 {
+                    self.hits += 1;
+                } else {
+                    self.misses += 1;
+                    if self.freq[key] >= self.min_admit {
+                        self.step_misses.push(key);
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn observe_prefill_layer(&mut self, layer: usize, selected: &[f32]) {
         if layer < self.min_layer || layer >= self.cpu_layers {
             return;
@@ -354,6 +413,26 @@ impl HotCache {
     /// bounded background DMA batch.
     pub(super) fn pump_uploads(&mut self, g: &Gpu, experts: &[[Tensor; 3]], burst: bool) {
         self.schedule(g, experts, burst, self.burst_uploads);
+    }
+
+    /// Adaptation cadence for speculative verify batches: uses burst eviction budget (16/batch)
+    /// and bounded cold-fill (<=128 slots/step so background PCIe DMA completes & publishes
+    /// every single verify call without starving CPU DDR4 bandwidth), plus advances `step`
+    /// and decay at the exact token cadence of 1-token decode.
+    pub(super) fn pump_verify_uploads(&mut self, g: &Gpu, experts: &[[Tensor; 3]], committed: usize) {
+        let prev_step = self.step;
+        let fill = self.burst_uploads.min(128);
+        self.schedule(g, experts, true, fill);
+        let extra = committed.saturating_sub(1) as u32;
+        if extra > 0 {
+            let next_step = self.step.wrapping_add(extra).max(1);
+            if prev_step / 128 != next_step / 128 && self.step % 128 != 0 {
+                for f in &mut self.freq {
+                    *f >>= 1;
+                }
+            }
+            self.step = next_step;
+        }
     }
 
     // The following prompt chunk can hide a larger initial transfer.

@@ -48,11 +48,13 @@ def report(log, tasks, jobs, audit):
             assert m and int(m[3]) == len(ids) - 1, (
                 f"missing/inconsistent timing for {job}"
             )
-            if side and variant.startswith("copy"):
-                a, b, c = map(
-                    int, re.search(r"attempts=(\d+) accepted=(\d+)/(\d+)", run).groups()
-                )
-                if audit:
+            if side and (variant.startswith("copy") or variant.startswith("fcopy") or variant.startswith("mtp") or variant == "spec"):
+                matches = re.findall(r"attempts=(\d+) accepted=(\d+)/(\d+)", run)
+                assert matches, f"missing speculative report for {job}"
+                a = sum(int(m[0]) for m in matches)
+                b = sum(int(m[1]) for m in matches)
+                c = sum(int(m[2]) for m in matches)
+                if audit and not variant.startswith("mtp") and variant != "spec":
                     checks = [
                         int(n)
                         for n in re.findall(
@@ -74,7 +76,7 @@ def report(log, tasks, jobs, audit):
                     totals[side][j] += float(value)
         print(task, variant, batch, "measured pairs", len(timings[0]),
               "(single pair, no warmup)" if int(pairs) == 1 else "")
-        if variant.startswith("copy"):
+        if variant.startswith("copy") or variant.startswith("fcopy") or variant.startswith("mtp") or variant == "spec":
             print(" accepted/proposed", drafts)
         if timings[0]:
             wins = [
@@ -172,11 +174,11 @@ def main():
             assert 1 <= int(variant[4:]) <= 512
         else:
             assert re.fullmatch(
-                r"ramp|rise8?|ranks|span|span8|pack|direct|wide|batch|tiles|dma|grouped|worker|rapid|early|mv|ple|elastic|adaptive|reuse|bulk|lean|stack|gqa|pipe|overlap|joint|copy(?:[2-9]|[12]\d|3[0-2])",
+                r"ramp|rise8?|ranks|steal|dec|single|p2|stream|span|span8|pack|direct|wide|batch|tiles|dma|grouped|worker|rapid|early|mv|ple|elastic|adaptive|reuse|bulk|lean|stack|gqa|pipe|overlap|joint|f?copy(?:[2-9]|[12]\d|3[0-2])|mtp[1-8]|spec",
                 variant,
             )
-        if variant.startswith("copy"):
-            assert int(variant[4:]) <= int(batch)
+        if variant.startswith("copy") or variant.startswith("fcopy"):
+            assert int(variant.removeprefix("f").removeprefix("copy")) <= int(batch)
         if name not in tasks:
             tasks.append(name)
         jobs.append(
@@ -184,6 +186,15 @@ def main():
         )
     if not a.analyze:
         env = {k: v for k, v in os.environ.items() if not k.startswith("WARP_Q4_")}
+        for passthrough in (
+            "WARP_Q4_GPU_PCT",
+            "WARP_Q4_MTP_SWAP_EH",
+            "WARP_Q4_MTP_ROPE_SHIFT",
+            "WARP_Q4_MTP_THRESH",
+            "WARP_Q4_MTP_STATIC",
+        ):
+            if passthrough in os.environ:
+                env[passthrough] = os.environ[passthrough]
         env.update(
             WARP_Q4_HOT_MIB="auto", WARP_Q4_VERIFY="1", WARP_Q4_SWEEP=",".join(jobs)
         )

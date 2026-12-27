@@ -33,10 +33,15 @@ pub(super) fn run(r: &mut Runner, prompts: &[Vec<u32>], plan: &str) {
     let defaults = (r.tight_tiles, r.ple_tiles, r.pool.direct_misses);
     let pipeline = r.pipeline;
     let rank_pairs = r.pool.pairs;
+    let steal_decode = r.pool.steal_decode;
+    let single_pass = r.pool.single_pass;
+    let fast_pp_gpu = r.fast_pp_gpu;
+    let stream_pp = r.stream_pp;
+    let mtp_k_default = r.mtp_k;
     let hot_defaults = r.hot.as_ref().map(|h| (h.burst_uploads, h.publish_early));
     let modes = r.hot.as_ref().map(|h| (h.elastic, h.adaptive));
     let grouped = r.sparse.as_ref().is_some_and(|s| s.grouped_prefill);
-    assert_eq!(graphs.len(), 3);
+    assert_eq!(graphs.len(), 4);
     let mut active = 0;
     let mut previous_fill = false;
     for job in plan.split(',') {
@@ -56,7 +61,30 @@ pub(super) fn run(r: &mut Runner, prompts: &[Vec<u32>], plan: &str) {
                 && (2..=r.workspace.capacity).contains(&batch)
         );
         let variant = args[1];
-        let paired = matches!(variant, "span" | "span8" | "pack" | "ramp" | "rise" | "rise8" | "ranks");
+        let is_spec = variant == "spec";
+        let rows = if is_spec {
+            Some(24.min(batch))
+        } else {
+            variant
+                .strip_prefix("copy")
+                .or_else(|| variant.strip_prefix("fcopy"))
+                .map(|s| s.parse::<usize>().unwrap())
+        };
+        let fast_copy = variant.starts_with("fcopy") || is_spec;
+        let mtp_draft = if is_spec {
+            Some(4usize)
+        } else {
+            variant
+                .strip_prefix("mtp")
+                .map(|s| s.parse::<usize>().unwrap())
+        };
+        if let Some(k) = rows {
+            assert!((2..=batch.min(32)).contains(&k));
+        }
+        if let Some(k) = mtp_draft {
+            assert!((1..=8).contains(&k) && r.mtp.is_some(), "mtp/spec variant requires blk.40");
+        }
+        let paired = fast_copy || mtp_draft.is_some() || matches!(variant, "span" | "span8" | "pack" | "ramp" | "rise" | "rise8" | "ranks" | "steal" | "dec" | "single" | "p2" | "stream");
         let policy = paired || matches!(
             variant,
             "elastic"
@@ -76,12 +104,6 @@ pub(super) fn run(r: &mut Runner, prompts: &[Vec<u32>], plan: &str) {
             .map(|v| v.parse::<usize>().unwrap());
         if let Some(burst) = fill {
             assert!((1..=512).contains(&burst));
-        }
-        let rows = variant
-            .strip_prefix("copy")
-            .map(|s| s.parse::<usize>().unwrap());
-        if let Some(k) = rows {
-            assert!((2..=batch.min(32)).contains(&k));
         }
         eprintln!("job={job}");
         let mut expected = None;
@@ -125,6 +147,8 @@ pub(super) fn run(r: &mut Runner, prompts: &[Vec<u32>], plan: &str) {
                     "dma" if !candidate => 1, // full rank copies
                     "grouped" if candidate => 2,
                     "mv" if candidate => 3,
+                    "dec" if candidate => 4,
+                    _ if fast_copy || mtp_draft.is_some() => 4,
                     "mv" | "ple" => 0,
                     "direct" | "dma" | "grouped" | "tiles" | "wide" | "batch" => 0,
                     _ if worker || rows.is_some() || fill.is_some() => 0,
@@ -158,10 +182,16 @@ pub(super) fn run(r: &mut Runner, prompts: &[Vec<u32>], plan: &str) {
                 } else {
                     defaults.1
                 };
+                let full_stack = fast_copy || mtp_draft.is_some();
                 r.pool.direct_misses = matches!(variant, "direct" | "pack") && candidate;
                 r.pool.pairs = variant == "ranks" && candidate;
-                r.pool.set_group_width(matches!(variant, "wide" | "span8" | "rise8") && candidate);
-                r.ramp = matches!(variant, "ramp" | "rise" | "rise8") && candidate;
+                r.pool.steal_decode = full_stack || matches!(variant, "steal" | "dec") && candidate;
+                r.pool.single_pass = full_stack || (variant == "single" && candidate) || matches!(variant, "p2" | "stream" | "steal" | "dec");
+                r.fast_pp_gpu = full_stack || (variant == "p2" && candidate) || matches!(variant, "stream" | "steal" | "dec");
+                r.stream_pp = full_stack || (variant == "stream" && candidate) || matches!(variant, "steal" | "dec");
+                r.mtp_k = if candidate { mtp_draft.unwrap_or(0) } else { 0 };
+                r.pool.set_group_width(full_stack || matches!(variant, "wide" | "span8" | "rise8") && candidate || matches!(variant, "single" | "p2" | "stream" | "steal" | "dec"));
+                r.ramp = matches!(variant, "ramp" | "rise" | "rise8") && candidate || matches!(variant, "single" | "p2") || (variant == "stream" && !candidate);
                 let chunk = if matches!(variant, "span" | "rise" | "rise8") && !candidate {
                     256
                 } else if matches!(
@@ -218,6 +248,11 @@ pub(super) fn run(r: &mut Runner, prompts: &[Vec<u32>], plan: &str) {
     r.worker_sweep = None;
     r.ramp = false;
     r.pool.pairs = rank_pairs;
+    r.pool.steal_decode = steal_decode;
+    r.pool.single_pass = single_pass;
+    r.fast_pp_gpu = fast_pp_gpu;
+    r.stream_pp = stream_pp;
+    r.mtp_k = mtp_k_default;
     r.pipeline = pipeline;
     if let Some(s) = r.sparse.as_mut() {
         s.grouped_prefill = grouped;

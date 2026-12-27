@@ -390,6 +390,13 @@ pub struct Table<R> {
     stream: R,
     start: u64,
 }
+impl<R> Table<R> {
+    pub fn advance_history(&self, h: &mut History, ids: &[u32]) {
+        for &id in ids {
+            let _ = self.lookup.next(h, id);
+        }
+    }
+}
 use crate::gguf::{Map, Tensor as Weight};
 use std::{os::windows::fs::OpenOptionsExt, sync::Arc};
 
