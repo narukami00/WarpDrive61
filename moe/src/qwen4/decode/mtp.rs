@@ -8,8 +8,57 @@ use super::*;
 use crate::gguf::Tensor as Weight;
 use crate::gpu::Gpu;
 
-const MTP_KV_CAP: usize = 2048;
+pub(super) const MTP_KV_CAP: usize = 2048;
 const MTP_KV_TILES: u32 = (MTP_KV_CAP / 64) as u32;
+
+/// Pure planning helper for warming blk.40's dense KV cache from a prefill chunk.
+/// Given the current cache state (`kv_len`, `has_prev_stream`), chunk length `n`,
+/// cache capacity `cap`, and requested warmup window `warm_n`, returns:
+/// `(new_kv_len_before_loop, start_r_in_chunk, use_prev_stream)`.
+/// Pair index `r` writes `(src_stream, tokens[r])` where `src_stream` is
+/// `prev_stream` when `r == 0` (requiring `use_prev_stream == true`) or
+/// `streams[r - 1]` when `r >= 1`.
+/// Guarantees gap-free contiguous KV slots and bounds `new_kv_len <= cap`.
+pub(super) fn warm_plan(
+    kv_len: usize,
+    has_prev_stream: bool,
+    is_prompt_start: bool,
+    n: usize,
+    cap: usize,
+    warm_n: usize,
+) -> (usize, usize, bool) {
+    if warm_n == 0 || n == 0 || cap == 0 {
+        return (if is_prompt_start { 0 } else { kv_len }, n, false);
+    }
+    let eff_warm = warm_n.min(cap);
+    if is_prompt_start || kv_len == 0 || n >= eff_warm {
+        let base_kv = 0;
+        let count = n.saturating_sub(1).min(eff_warm);
+        let start_r = n.saturating_sub(count);
+        return (base_kv, start_r, false);
+    }
+    // Continuation small chunk (n < eff_warm) with an already-warmed contiguous tail.
+    let need = n.min(eff_warm);
+    let can_bridge = has_prev_stream && kv_len + need <= cap;
+    if can_bridge {
+        let start_r = n - need;
+        (kv_len, start_r, start_r == 0)
+    } else if kv_len + need > cap {
+        let count = n.saturating_sub(1).min(eff_warm);
+        let start_r = n.saturating_sub(count);
+        (0, start_r, false)
+    } else {
+        let count = n.saturating_sub(1).min(eff_warm);
+        let start_r = n.saturating_sub(count);
+        (0, start_r, false)
+    }
+}
+
+/// Parse `WARP_Q4_MTP_WARM` env var (0 or unset disables warmup; clamped to `cap`).
+pub(super) fn parse_warm_n(raw: Option<&str>, cap: usize) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .map_or(0, |v| v.min(cap))
+}
 
 struct MtpGraphs {
     target_streams: u64,
@@ -43,6 +92,7 @@ pub(super) struct MtpDrafter {
     kv_len: usize,
     // Scratch pointers in dedicated 6 MiB arena
     streams_40: u64,
+    prev_stream: u64,
     emb: u64,
     pos: u64,
     e_norm: u64,
@@ -73,6 +123,11 @@ pub(super) struct MtpDrafter {
     pub(super) rope_shift: isize,
     pub(super) thresh: f32,
     pub(super) dynamic: bool,
+    pub(super) warm_n: usize,
+    has_prev_stream: bool,
+    warm_just_filled: bool,
+    pub(super) warmed_tokens: usize,
+    warm_us: u128,
     pub(super) proposed: usize,
     pub(super) accepted: usize,
     pub(super) attempts: usize,
@@ -145,6 +200,7 @@ impl MtpDrafter {
             p
         };
         let streams_40 = alloc(8192);
+        let prev_stream = alloc(8192);
         // Contiguous [emb(2048) | pos(2)] so one async HtoD uploads both inside pre_graph!
         let emb = alloc(2050);
         let pos = emb + 2048 * 4;
@@ -181,8 +237,9 @@ impl MtpDrafter {
             .and_then(|s| s.parse::<f32>().ok())
             .unwrap_or(0.78);
         let dynamic = std::env::var("WARP_Q4_MTP_STATIC").as_deref() != Ok("1");
+        let warm_n = parse_warm_n(std::env::var("WARP_Q4_MTP_WARM").ok().as_deref(), MTP_KV_CAP);
         eprintln!(
-            "Qwen4 blk.40 NextN/MTP loaded ({} MiB VRAM, kv={MTP_KV_CAP}, swap_eh={swap_eh}, rope_shift={rope_shift}, thresh={thresh:.2})",
+            "Qwen4 blk.40 NextN/MTP loaded ({} MiB VRAM, kv={MTP_KV_CAP}, swap_eh={swap_eh}, rope_shift={rope_shift}, thresh={thresh:.2}, warm={warm_n})",
             total >> 20
         );
         Some(Self {
@@ -191,6 +248,7 @@ impl MtpDrafter {
             kv,
             kv_len: 0,
             streams_40,
+            prev_stream,
             emb,
             pos,
             e_norm,
@@ -221,6 +279,11 @@ impl MtpDrafter {
             rope_shift,
             thresh,
             dynamic,
+            warm_n,
+            has_prev_stream: false,
+            warm_just_filled: false,
+            warmed_tokens: 0,
+            warm_us: 0,
             proposed: 0,
             accepted: 0,
             attempts: 0,
@@ -231,13 +294,112 @@ impl MtpDrafter {
     }
 
     pub(super) fn reset(&mut self) {
-        self.kv_len = 0;
+        if self.warm_n > 0 && self.warm_just_filled {
+            // Preserve freshly warmed prefill KV once across prepare_copy()'s post-prefill reset().
+            // (A future decode.rs change can split reset_stats() from reset().)
+            self.warm_just_filled = false;
+        } else {
+            self.kv_len = 0;
+            self.warm_just_filled = false;
+        }
+        self.has_prev_stream = false;
         self.proposed = 0;
         self.accepted = 0;
         self.attempts = 0;
         self.rewinds = 0;
         self.skips = 0;
         self.draft_us = 0;
+        self.warm_us = 0;
+        self.warmed_tokens = 0;
+    }
+
+    /// Populate blk.40's dense KV cache on the tail of a prefill chunk using only the
+    /// attention K/V projections (skips attn_q, attention read, FFN, CPU experts, and
+    /// 248K vocab head). Mathematically identical to running pre_target K/V write.
+    /// No-op when `WARP_Q4_MTP_WARM` is 0 or unset.
+    pub(super) fn warm_kv_tail(
+        &mut self,
+        g: &mut Gpu,
+        emb_fn: impl Fn(u32, &mut [f32]),
+        streams_base: u64,
+        tokens: &[u32],
+        start_mpos: usize,
+        is_prompt_start: bool,
+    ) {
+        if self.warm_n == 0 || tokens.is_empty() {
+            return;
+        }
+        let t0 = Instant::now();
+        let n = tokens.len();
+        let (base_kv, start_r, use_prev) = warm_plan(
+            self.kv_len,
+            self.has_prev_stream,
+            is_prompt_start,
+            n,
+            MTP_KV_CAP,
+            self.warm_n,
+        );
+        self.kv_len = base_kv;
+        let w = |key: &str| self.ptrs[&format!("blk.40.{key}")];
+        let mut buf = vec![0f32; 2050];
+        for r in start_r..n {
+            let src_stream = if r == 0 {
+                debug_assert!(use_prev);
+                self.prev_stream
+            } else {
+                streams_base + ((r - 1) * 8192 * 4) as u64
+            };
+            let rp = ((start_mpos + r) as isize + self.rope_shift).max(0) as usize;
+            emb_fn(tokens[r], &mut buf[..2048]);
+            buf[2048] = self.kv_len as f32;
+            buf[2049] = rp as f32;
+            g.floats(self.emb, &buf);
+            g.launch("rms", 1, 1, 256, &mut [self.emb, w("nextn.enorm.weight"), self.e_norm, 0]);
+            g.launch("q4_stream_norm", 4, 1, 256, &mut [src_stream, w("nextn.hnorm.weight"), self.h_norm]);
+            g.launch(
+                "q4_mv13_eh4",
+                2048 / 16,
+                1,
+                128,
+                &mut [
+                    w("nextn.eh_proj.weight"),
+                    self.e_norm,
+                    self.h_norm,
+                    self.streams_40,
+                    u64::from(self.swap_eh),
+                ],
+            );
+            g.launch("q4_stream_norm", 4, 1, 256, &mut [self.streams_40, w("hc_attn_norm.weight"), self.xn]);
+            g.launch("q4_mv13", 260u32.div_ceil(16), 1, 128, &mut [w("hc_attn_down_inject.weight"), self.xn, self.low, 8192, 260]);
+            g.launch("q4_hc_low", 1, 1, 256, &mut [self.low, self.act, self.inject]);
+            g.launch("q4_mv13", 8192 / 16, 1, 128, &mut [w("hc_attn_up.weight"), self.act, self.gate, 256, 8192]);
+            g.launch("q4_hc_mix", 8, 1, 256, &mut [self.xn, self.gate, self.norm]);
+            g.launch("q4_mv13", 512 / 16, 1, 128, &mut [w("attn_k.weight"), self.norm, self.k, 2048, 512]);
+            g.launch("q4_mv13", 512 / 16, 1, 128, &mut [w("attn_v.weight"), self.norm, self.v, 2048, 512]);
+            g.launch(
+                "q4_heads_decode",
+                18,
+                1,
+                256,
+                &mut [
+                    self.pos,
+                    w("attn_q_norm.weight"),
+                    w("attn_k_norm.weight"),
+                    self.qkv,
+                    self.k,
+                    self.v,
+                    self.temp,
+                    self.kv,
+                ],
+            );
+            self.kv_len += 1;
+            self.warmed_tokens += 1;
+        }
+        // Save the last hidden state of this chunk so a small continuation chunk can bridge gap-free.
+        g.copy(self.prev_stream, streams_base + ((n - 1) * 8192 * 4) as u64, 8192 * 4);
+        self.has_prev_stream = true;
+        self.warm_just_filled = self.kv_len > 0;
+        self.warm_us += t0.elapsed().as_micros();
     }
 
     pub(super) fn report(&self) {
@@ -246,8 +408,9 @@ impl MtpDrafter {
         } else {
             0.0
         };
+        let warm_ms = self.warm_us as f64 / 1000.0;
         eprintln!(
-            "mtp-blk40 attempts={} accepted={}/{} ({:.1}%) rewinds={} skips={} draft_ms={:.2}/tok",
+            "mtp-blk40 attempts={} accepted={}/{} ({:.1}%) rewinds={} skips={} draft_ms={:.2}/tok warm={}/{} ({:.2}ms)",
             self.attempts,
             self.accepted,
             self.proposed,
@@ -258,7 +421,10 @@ impl MtpDrafter {
             },
             self.rewinds,
             self.skips,
-            per_draft
+            per_draft,
+            self.kv_len,
+            self.warmed_tokens,
+            warm_ms
         );
     }
 
@@ -392,6 +558,7 @@ impl MtpDrafter {
         k: usize,
     ) -> (Vec<u32>, usize) {
         self.ensure_graphs(g, target_streams, vocab);
+        self.warm_just_filled = false;
         let t0 = Instant::now();
         let saved_kv = self.kv_len;
         let mut drafts = Vec::with_capacity(k);
@@ -493,5 +660,46 @@ impl Runner {
             m.commit(saved_kv, acc);
         }
         predictions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mtp_warm_parse_bounds() {
+        assert_eq!(parse_warm_n(None, 2048), 0);
+        assert_eq!(parse_warm_n(Some(""), 2048), 0);
+        assert_eq!(parse_warm_n(Some("0"), 2048), 0);
+        assert_eq!(parse_warm_n(Some("bad"), 2048), 0);
+        assert_eq!(parse_warm_n(Some("64"), 2048), 64);
+        assert_eq!(parse_warm_n(Some(" 128 "), 2048), 128);
+        assert_eq!(parse_warm_n(Some("9999"), 2048), 2048);
+    }
+
+    #[test]
+    fn mtp_warm_plan_contiguous_windows() {
+        // Disabled -> empty range.
+        assert_eq!(warm_plan(0, false, true, 512, 2048, 0), (0, 512, false));
+        // Short prompt (code: 43 tok, warm=64): fills 42 pairs (r=1..43) into kv[0..42].
+        assert_eq!(warm_plan(0, false, true, 43, 2048, 64), (0, 1, false));
+        // Single-token prompt: 0 pairs possible.
+        assert_eq!(warm_plan(0, false, true, 1, 2048, 64), (0, 1, false));
+        // Full chunk (512 tok, warm=64): resets kv=0, fills final 64 pairs (r=448..512).
+        assert_eq!(warm_plan(0, false, true, 512, 2048, 64), (0, 448, false));
+        assert_eq!(warm_plan(64, true, false, 512, 2048, 64), (0, 448, false));
+        // Small tail chunk after a 512 chunk (8 tok, warm=64): bridges gap-free using prev_stream!
+        assert_eq!(warm_plan(64, true, false, 8, 2048, 64), (64, 0, true));
+        // Exact boundary where kv_len + n == cap.
+        assert_eq!(warm_plan(2040, true, false, 8, 2048, 64), (2040, 0, true));
+        // Overflow past cap wraps cleanly to kv=0 with no partial gap.
+        assert_eq!(warm_plan(2041, true, false, 8, 2048, 64), (0, 1, false));
+        // Fresh prompt start ignores any stale kv_len / has_prev_stream.
+        assert_eq!(warm_plan(64, true, true, 12, 2048, 64), (0, 1, false));
+        // Continuation without prev_stream resets cleanly instead of introducing a gap.
+        assert_eq!(warm_plan(64, false, false, 12, 2048, 64), (0, 1, false));
+        // warm_n > cap clamps to cap.
+        assert_eq!(warm_plan(0, false, true, 5000, 2048, 4096), (0, 2952, false));
     }
 }

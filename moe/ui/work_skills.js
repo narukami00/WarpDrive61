@@ -510,6 +510,53 @@
     }
   }
 
+  const TEMPLATE_ICONS = {
+    paper: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 13h8M8 17h5M8 9h2',
+    deck: 'M3 4h18v12H3zM8 20h8M12 16v4M7 12l3-3 2 2 5-4',
+    report: 'M9 3h6l1 2h4v15a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5h4l1-2zM9 12h6M9 16h4',
+    data: 'M3 3v18h18M7 15v3M12 11v7M17 7v11',
+  }
+
+  const TEMPLATE_SHORT_SUBTITLES = {
+    'ieee-paper': 'Two-column LaTeX draft',
+    'animated-deck': 'Visual slide presentation',
+    'lab-report': 'Structured CS lab study',
+    'data-analysis': 'Charts & Python notebook',
+  }
+
+  function templateIconName(tpl) {
+    const k = String(tpl?.kind || tpl?.id || '').toLowerCase()
+    if (k.includes('paper') || k.includes('ieee') || k.includes('tex')) return 'paper'
+    if (k.includes('deck') || k.includes('slide') || k.includes('pptx')) return 'deck'
+    if (k.includes('report') || k.includes('lab')) return 'report'
+    if (k.includes('data') || k.includes('analysis') || k.includes('chart')) return 'data'
+    return 'paper'
+  }
+
+  function templateSvgIcon(name) {
+    const ns = 'http://www.w3.org/2000/svg'
+    const svg = document.createElementNS(ns, 'svg')
+    svg.setAttribute('viewBox', '0 0 24 24')
+    svg.setAttribute('aria-hidden', 'true')
+    svg.setAttribute('fill', 'none')
+    svg.setAttribute('stroke', 'currentColor')
+    svg.setAttribute('stroke-width', '1.75')
+    svg.setAttribute('stroke-linecap', 'round')
+    svg.setAttribute('stroke-linejoin', 'round')
+    const path = document.createElementNS(ns, 'path')
+    path.setAttribute('d', TEMPLATE_ICONS[name] || TEMPLATE_ICONS.paper)
+    svg.append(path)
+    return svg
+  }
+
+  function templateShortSubtitle(tpl) {
+    if (TEMPLATE_SHORT_SUBTITLES[tpl?.id]) return TEMPLATE_SHORT_SUBTITLES[tpl.id]
+    const raw = String(tpl?.subtitle || '').trim()
+    if (!raw) return 'Ready-to-edit sandbox'
+    const words = raw.split(/\s+/)
+    return words.length > 4 ? words.slice(0, 4).join(' ') : raw
+  }
+
   async function renderLandingTemplates() {
     const landing = q('landing')
     if (!landing) return
@@ -530,18 +577,31 @@
 
     const list = (state.templates && state.templates.length ? state.templates : DEFAULT_TEMPLATES).slice(0, 6)
     strip.replaceChildren()
-    strip.append(el('span', 'Start from template:', 'templateStripLabel'))
+    strip.append(el('div', 'Start from a template', 'templateStripLabel'))
 
+    const grid = el('div', null, 'templateGrid')
     for (const tpl of list) {
       const chip = document.createElement('button')
       chip.type = 'button'
       chip.className = 'templateChip'
       chip.dataset.templateId = tpl.id
+      const shortSub = templateShortSubtitle(tpl)
       if (tpl.subtitle) chip.title = tpl.subtitle
-      chip.append(el('span', null, 'templateChipDot'), el('span', tpl.title || tpl.id))
+      else chip.title = shortSub
+      chip.setAttribute('aria-description', shortSub)
+
+      const iconWrap = el('span', null, 'templateChipIcon')
+      iconWrap.append(templateSvgIcon(templateIconName(tpl)))
+
+      const body = el('span', null, 'templateChipBody')
+      body.dataset.subtitle = shortSub
+      body.append(el('span', tpl.title || tpl.id, 'templateChipTitle'))
+
+      chip.append(iconWrap, body)
       chip.addEventListener('click', () => createFromTemplate(tpl, chip))
-      strip.append(chip)
+      grid.append(chip)
     }
+    strip.append(grid)
   }
 
   /* ── 5. Skills & Style Manager (#projectDrawer tab + #skillsModal fallback) ── */

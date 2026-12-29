@@ -21,6 +21,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import adaptive_reason
+import brand_icon
 import chat
 import projects
 import preview_html
@@ -29,12 +30,7 @@ import runtime
 import prefix_resume
 from workbench import Workbench
 
-FAVICON_SVG = (
-    b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 24">'
-    b'<rect width="28" height="24" rx="5" fill="#101318"/>'
-    b'<path d="M2 4h5l2 10L15 4h5L10 21H6z M14 16l3 5L27 4h-5z" fill="#78f5d0"/>'
-    b"</svg>"
-)
+FAVICON_SVG = brand_icon.FAVICON_SVG
 PREVIEW_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".htm": "text/html; charset=utf-8",
@@ -865,9 +861,46 @@ class Handler(BaseHTTPRequestHandler):
         if re.fullmatch(r"/studio-assets/(terminal|three|mermaid|graph)\.js", self.path):
             asset = ROOT / "ui" / "assets" / (self.path.split("/")[-1] + ".gz")
             return self.reply(asset.read_bytes(), kind="text/javascript; charset=utf-8", cors=True, gz=True)
-        if self.path == "/":
+        if urlsplit(self.path).path == "/":
             html = (ROOT / "ui" / "index.html").read_text(encoding="utf8")
             html = html.replace("__MODEL_ID__", MODEL)
+            if MODEL == "gemma4":
+                html = (
+                    html.replace(
+                        "const modelId=isQwen4?'qwen4':'cyber-tiel'",
+                        "const modelId='gemma4'",
+                        1,
+                    )
+                    .replace(
+                        "const modelName=isQwen4?'Qwen4':'Cyber-Tiel'",
+                        "const modelName='Gemma 4 E4B'",
+                        1,
+                    )
+                    .replace(
+                        "const chatStore=isQwen4?'warpChatsQwen4':'warpChats'",
+                        "const chatStore='warpChatsGemma4'",
+                        1,
+                    )
+                    .replace(
+                        "const checkpointKey=isQwen4?'warpCheckpointQwen4':'warpCheckpoint'",
+                        "const checkpointKey='warpCheckpointGemma4'",
+                        1,
+                    )
+                    .replace(
+                        "$('model').textContent=isQwen4?'Qwen4':'Cyber-Tiel Coder'",
+                        "$('model').textContent='Gemma 4 E4B'",
+                        1,
+                    )
+                    .replace(
+                        "isQwen4?' · UD-Q4_K_S':' · Q4_K_XL'",
+                        "' · Q4_K_M'",
+                    )
+                    .replace(
+                        '<span class="tag">35B · A3B</span>',
+                        '<span class="tag">E4B · Dense</span>',
+                        1,
+                    )
+                )
             panel = (ROOT / "ui" / "work.html").read_text(encoding="utf8")
             css = (ROOT / "ui" / "work.css").read_text(encoding="utf8")
             js = (
@@ -878,7 +911,7 @@ class Handler(BaseHTTPRequestHandler):
             js += "\n;\n" + (ROOT / "ui" / "workspace.js").read_text(encoding="utf8")
             js += "\n;\n" + ui_bundle("studio")
             css += "\n" + ui_bundle("studio", "css")
-            for ext_name in ("annotator", "chat_ext", "chat_visuals", "work_queue_snaps", "power_tools", "project_hub", "work_skills", "dialogs_ux", "shot_inspector"):
+            for ext_name in ("annotator", "chat_ext", "chat_visuals", "work_queue_snaps", "power_tools", "project_hub", "work_skills", "dialogs_ux", "shot_inspector", "brand_signature", "ui_polish"):
                 ext_css = ROOT / "ui" / f"{ext_name}.css"
                 ext_js = ROOT / "ui" / f"{ext_name}.js"
                 if ext_css.is_file():
@@ -1117,16 +1150,22 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Only one text response supported")
             tools = chat.tools_for(body)
             _single_call_only(body)
-            chat.prompt_mm(
-                body,
-                tools,
-                qwen4=MODEL == "qwen4",
-                image_encoder=(
-                    (lambda _u: (None, 1, 1, "0000000000000000"))
-                    if getattr(worker, "native_vision", False)
-                    else None
-                ),
-            )
+            if MODEL != "gemma4":
+                chat.prompt_mm(
+                    body,
+                    tools,
+                    qwen4=MODEL == "qwen4",
+                    image_encoder=(
+                        (lambda _u: (None, 1, 1, "0000000000000000"))
+                        if getattr(worker, "native_vision", False)
+                        else None
+                    ),
+                )
+            else:
+                # Validate basic message structure for Gemma 4 light mode without Qwen4 formatting.
+                raw_msgs = body.get("messages")
+                if not isinstance(raw_msgs, list) or not raw_msgs:
+                    raise ValueError("messages must be a nonempty list")
             stream = body.get("stream", False)
             if not stream or route or is_responses:
                 body["warp_progress"] = False
@@ -1410,9 +1449,17 @@ if __name__ == "__main__":
     parser.add_argument(
         "--qwen4", metavar="TABLE", help="Qwen4 PLE shard, paired with --model BODY"
     )
+    parser.add_argument(
+        "--gemma4",
+        action="store_true",
+        help="Run Gemma 4 E4B via pascal.exe (light mode, isolated from Qwen4)",
+    )
     parser.add_argument("--expert-cache", action="store_true")
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
+    worker_factory = Worker
+    if args.gemma4 and args.qwen4:
+        parser.error("Choose either --gemma4 or --qwen4, not both")
     if args.qwen4:
         if not args.model or not all(
             Path(p).is_file() for p in (args.model, args.qwen4)
@@ -1421,6 +1468,20 @@ if __name__ == "__main__":
         if args.expert_cache:
             parser.error("--expert-cache is for Cyber-Tiel only")
         MODEL = "qwen4"
+    elif args.gemma4:
+        if args.expert_cache:
+            parser.error("--expert-cache is for Cyber-Tiel only")
+        import gemma_worker
+
+        pascal_bin = gemma_worker.default_pascal_path()
+        if not pascal_bin.is_file():
+            parser.error(f"pascal.exe not found: {pascal_bin}")
+        model_path = Path(args.model) if args.model else gemma_worker.default_model_path()
+        if not model_path.is_file():
+            parser.error(f"Gemma 4 model not found: {model_path}")
+        args.model = str(model_path)
+        MODEL = "gemma4"
+        worker_factory = gemma_worker.GemmaWorker
     if args.ctx is not None and not 1024 <= args.ctx <= 131072:
         parser.error("Choose --ctx between 1024 and 131072")
     ThreadingHTTPServer.allow_reuse_address = False
@@ -1443,7 +1504,7 @@ if __name__ == "__main__":
         server.launch_argv = [sys.executable, *sys.argv]
         server.control = secrets.token_hex(32)
         server.work = Workbench(server)
-        server.runtime = runtime.Runtime(server, args, Worker)
+        server.runtime = runtime.Runtime(server, args, worker_factory)
         url = f"http://127.0.0.1:{args.port}/"
         print(url, flush=True)
         if not args.no_browser:

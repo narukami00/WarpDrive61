@@ -13,7 +13,7 @@ WarpDrive61 runs **Qwen4-35B-A3B** (plus **Cyber-Tiel-Coder 35B A3B** and dense 
 
 [Highlights](#highlights) · [Qwen4 Performance](#qwen4-35b-a3b-performance) · [Engine Optimizations](#pascal--moe-engine-optimizations) · [Web Harness & Studio](#local-web-harness--agent-studio) · [Hermes & Telegram](#hermes-agent--telegram-integration) · [Quick Start](#quick-start--launchers) · [Repo Map](#repository-map) · [Cyber-Tiel & Gemma](#cyber-tiel-coder--gemma-4-e4b)
 
-![WarpDrive61 Chat Mode with Qwen4 80K, Native Vision, Inline LaTeX Math, and Local Python Lab](moe/docs/screenshots/chat.png)
+![WarpDrive61 Supernova Mint Dark Hero with Qwen4 80K, Native Vision, 43-Ribbon Wave, and Quadro P4000 Telemetry](moe/docs/screenshots/chat.png)
 
 ---
 
@@ -129,7 +129,9 @@ Every optimization below preserves exact greedy token IDs and `WARP_Q4_VERIFY=1`
 
 ## Local Web Harness & Agent Studio
 
-WarpDrive61 ships a zero-CDN, loopback-only browser workspace (`moe/server.py` + `moe/ui/`) supporting both **Mint Dark** and **Clay Light** themes, **elastic stretch-and-rebound** `Chat ⇄ Work` transitions, `Ctrl+K` Command Palette, Web Audio completion alerts, and universal drag-resistant 3-zone dialogs.
+WarpDrive61 ships a zero-CDN, loopback-only browser workspace (`moe/server.py` + `moe/ui/`) featuring a bespoke **Supernova** brand identity (`moe/brand_icon.py`, `moe/ui/brand_signature.js`), 6 color palettes (3 dark: **Mint**, **Iris**, **Ember**; 3 light: **Paper**, **Sage**, **Clay**), **elastic stretch-and-rebound** `Chat ⇄ Work` transitions, `Ctrl+K` Command Palette, Web Audio completion alerts, and universal drag-resistant 3-zone dialogs.
+
+- **4 Cosmic Brand Marks & Interactive Hero Wave:** Switch live in the **Color Palette** picker between **Supernova** *(default broken shockwave halo with polar jets)*, **Horizon** *(Event Horizon Kerr black hole)*, **Quasar-61** *(dual plasma spirals)*, and **Eclipse** *(Einstein Ring crescent flare)* — updating the sidebar lockup, bot avatars, SVG favicon, and interactive **43-ribbon silky wave** hero canvas (`#wdWarpCanvas`, zero box edges) alongside the clickable `Quadro P4000 · SM 6.1 · 80K Context · Native Vision` telemetry strip.
 
 ### Chat Mode: Native Vision, Branching, Inline Visuals & Local Python Lab
 
@@ -137,16 +139,16 @@ WarpDrive61 ships a zero-CDN, loopback-only browser workspace (`moe/server.py` +
 - **Rich Zero-CDN Rendering:** Pure-JS XSS-safe inline **LaTeX math**, local **Mermaid** diagrams, **Graphviz DOT**, Desmos-style interactive `f(x)` sliders, and editable SVG/HTML preview canvas with PNG export.
 - **Power-User Ergonomics:** Turn-level **branching/forking** (`< Branch 1/N >`), follow-up message queue, live mid-run reasoning override (`/control/live_budget`), upgraded built-in + custom **Chat Personas**, user-bubble `Undo / Reuse / Copy` actions, subtle boxless clickable `Thought · N tokens` disclosures, and slash commands (`/off`, `/low`, `/medium`, `/high`, `/max`, `/compact`, `/branch`, `/search`, `/preset`, `/clear`).
 
-| Clay Light Theme & Unified `⊞ Tools` Popover | Interactive SVG Canvas & HTML Sandbox Preview |
+| Clay Light Theme & Cosmic Brand Mark Picker | Interactive SVG Canvas & HTML Sandbox Preview |
 |---|---|
-| [![WarpDrive61 Clay Light Chat Mode with Web Search and Python Lab popover](moe/docs/screenshots/chat-light.png)](moe/docs/screenshots/chat-light.png) | [![Editable SVG Canvas Preview](moe/docs/screenshots/svg.png)](moe/docs/screenshots/svg.png)<br>[![Sandboxed HTML Dashboard Preview](moe/docs/screenshots/html.png)](moe/docs/screenshots/html.png) |
+| [![WarpDrive61 Clay Light Theme with Palette and 4 Cosmic Brand Marks modal](moe/docs/screenshots/chat-light.png)](moe/docs/screenshots/chat-light.png) | [![Editable Supernova SVG Canvas Preview](moe/docs/screenshots/svg.png)](moe/docs/screenshots/svg.png)<br>[![Sandboxed Qwen4 Telemetry HTML Preview](moe/docs/screenshots/html.png)](moe/docs/screenshots/html.png) |
 
 ### Work Mode: Multi-Chat Projects, Review Copies & `Auto+` Pi Harness
 
-![WarpDrive61 Work Mode with Multi-Chat Projects, Captures Strip, and Staged Diff Review](moe/docs/screenshots/work.png)
+![WarpDrive61 Work Mode with Chevron Project Tree, GFM Table, Blockquote, Before/After Captures, and Frosted Build Popover](moe/docs/screenshots/work.png)
 
-- **Multi-Chat Project Hub (`project_threads.py`):** Organize multiple conversations under one shared project folder with cross-thread context (`read_thread`), shared `WARP.md` memory distillation (`/control/distill_memory`), lightweight **Sandbox → Project** promotion, **Move to Project** from Chat, and optional **Git Worktree Isolation** (`warp/review-*` branch).
-- **Safe Review-Copy Workflow (`projects.py`, `workbench.py`):** **Plan** explores read-only; **Build** edits an isolated working copy with AST `outline`, fuzzy-snippet `edit` diagnostics, live syntax checking, per-file selective **Apply** checkboxes, single-file **Revert**, one-click **Undo**, and **Named Golden Snapshots**.
+- **Multi-Chat Project Hub (`project_threads.py`):** Organize multiple conversations under one shared project folder with an aligned chevron + folder project tree (zero harsh bar accents), clickable Windows Explorer root path, cross-thread context (`read_thread`), shared `WARP.md` memory distillation (`/control/distill_memory`), lightweight **Sandbox → Project** promotion, **Move to Project** from Chat, and optional **Git Worktree Isolation** (`warp/review-*` branch).
+- **Rich Editorial Output & Safe Review Copies (`projects.py`, `workbench.py`):** Renders full **GFM Markdown tables**, blockquotes, syntax-highlighted code blocks, and crisp git-branch SVG controls. A frosted upward **Plan / Build** popover toggles read-only exploration vs. isolated working-copy editing with AST `outline`, fuzzy-snippet `edit` diagnostics, live syntax checking, per-file selective **Apply** checkboxes, single-file **Revert**, one-click **Undo**, and **Named Golden Snapshots**.
 - **`Auto+` Adaptive Reasoning & `ask_user` (`adaptive_reason.py`):** Dynamically scales per-step reasoning budgets (`512` fast reads/clean edits → `1024` standard → `2048` visual inspection → `2560–4096` deep planning & error recovery) and renders structured multi-choice `ask_user` clarification cards mid-turn without dropping KV cache.
 - **Controlled Execution & Steering:** Interactive command approval (`Once` / `Always allow prefix` / `Allow all` / `Deny`), Next-Turn **Prompt Queue** (`Ctrl+Enter`), and live mid-run **Text + Screenshot Steer** (`/control/steer`) injected directly into the active turn.
 
@@ -156,7 +158,7 @@ WarpDrive61 ships a zero-CDN, loopback-only browser workspace (`moe/server.py` +
 |---|---|
 | [![Viewport-aware Image Inspector in Compare wipe mode](moe/docs/screenshots/shot-inspector.png)](moe/docs/screenshots/shot-inspector.png) | [![HTML5 Canvas Annotator circling a render region to steer Native Vision](moe/docs/screenshots/annotator-steer.png)](moe/docs/screenshots/annotator-steer.png) |
 
-- **Image Inspector & Compare Studio (`ui/shot_inspector.js`):** Full viewport-aware (`94vw × 90vh`) `object-fit: contain` stage supporting `Single`, `Compare` (draggable on-canvas wipe slider), and `Side-by-Side` modes across turns and Golden Snapshots, with `0.25×–8×` cursor-anchored zoom, pointer drag-to-pan, aspect-mismatch hint, crisp pixel-art `Px` mode, and 4-state matte backdrop cycler.
+- **Image Inspector & Compare Studio (`ui/shot_inspector.js`):** Full viewport-aware (`94vw × 90vh`) `object-fit: contain` stage supporting `Single`, `Compare` (draggable on-canvas wipe slider with **Before** on left / **After** on right), and `Side-by-Side` modes across turns and Golden Snapshots, with `0.25×–8×` cursor-anchored zoom, pointer drag-to-pan, aspect-mismatch hint, crisp pixel-art `Px` mode, and 4-state matte backdrop cycler.
 - **Circle-and-Steer Annotator (`ui/annotator.js`):** Click any attached image or capture to draw circles, boxes, arrows, freehand ink, and text pills in-place — then attach or steer Pi mid-run so Qwen4 Native Vision sees the exact marked region.
 - **Director Polish Loop & Dynamic Browser Testing (`director.py`, `webcheck.py`):** Classifies task domains (`svg`, `3d`, `game`, `extension`, `web_ui`, `paintover`, `code`), runs Stage 1 Architect Blueprint + Playwright headless desktop/mobile/SwiftShader-WebGL multi-angle captures (`browser_check`) + Stage 3 Native Vision Inspect→Polish passes.
 - **2D Illustration & Sprite Paintover (`paintover_tools.py`):** Native `paintover` tool (`inspect`, `palette`, `render`, `compare`) with full-canvas coordinate grids, automatic source material swatch extraction, isolated `sharp` rendering, and 5-pillar adversarial critique loops.
@@ -176,6 +178,15 @@ WarpDrive61 ships a zero-CDN, loopback-only browser workspace (`moe/server.py` +
 ![Local Engine Controls and SSD Prefix Cache Slot Inspector](moe/docs/screenshots/engine-cache.png)
 
 Manage context length (`1K–131K`), CPU threads, automatic or manual GPU layers, prefill batch size, live server restart/unload, and inspect, **Pin/Unpin**, or evict individual text & multimodal **SSD Prefix Cache** slots (`cache_admin.py`) without leaving the browser.
+
+### Native Windows System Tray Controller
+
+![Native Windows System Tray showing 5 Supernova icon states, 16x16 Win10 taskbar preview, and context menu](moe/docs/screenshots/tray-states.png)
+
+Launch silently with zero console flash via **[`WarpDrive61-Tray.vbs`](WarpDrive61-Tray.vbs)** (or [`start-warp61-tray.bat`](start-warp61-tray.bat)), powered by [`moe/warp_tray.py`](moe/warp_tray.py) and [`moe/brand_icon.py`](moe/brand_icon.py) using only Python stdlib, Pillow, and `pywin32`:
+
+- **5-State 4×-Supersampled Supernova Icon:** Generates crisp multi-resolution `.ico` assets (`16 / 24 / 32 / 48 / 64 px`) reflecting live stack state: `ready_all` *(green — Qwen4 + Bridge + Sunna ON)*, `ready` *(cyan — Web Harness ready)*, `busy` *(amber — loading / generating)*, `idle` *(slate — stopped / GPU free)*, and `error` *(red — fault)*.
+- **One-Click Stack, Low-RAM & Gaming Controls:** Single-instance tray (`Local\WarpDrive61TrayMutex`) with **Start Everything (Web + Bridge + Sunna)**, **Start Light Mode (Gemma 4 E4B)** (`16K` ctx low-RAM launcher via `server.py --gemma4`), **Unload Model (Free VRAM for Gaming)**, **Stop Server (Free GPU & RAM)**, WSL2 Bridge/Sunna controls (restart, CLI, gateway log), live GPU VRAM/temperature/speed/Sunna tooltip, and optional **Start with Windows** registry toggle.
 
 ---
 
@@ -236,6 +247,7 @@ Tested end-to-end across **Easy (`E1`–`E3`)**, **Medium (`M1`–`M3`)**, and *
 
 | Launcher | What It Starts |
 |---|---|
+| **[`WarpDrive61-Tray.vbs`](WarpDrive61-Tray.vbs)** / [`start-warp61-tray.bat`](start-warp61-tray.bat) | **Zero-console Windows System Tray:** 5-state Supernova taskbar icon, one-click Start Everything, Light Mode (Gemma 4 E4B), Unload VRAM for Gaming, Sunna/WSL2 controls & Start with Windows |
 | **[`start-warp61-sunna.bat`](start-warp61-sunna.bat)** | **All-in-one:** Qwen4 80K + Native Vision server → opens **Web Harness** in browser → starts **WSL2 loopback bridge** (`moe/start-warp61-bridge.sh`) → ensures **WSL2 Hermes gateway** (`moe/start-warp61-gateway.sh`) |
 | [`start-pascal-qwen4-server.bat`](start-pascal-qwen4-server.bat) | Qwen4 Web Harness (`Chat`, `Work`, `Studio`, OpenAI `/v1` on `http://127.0.0.1:8787/`) |
 | [`start-pascal-qwen4-hermes.bat`](start-pascal-qwen4-hermes.bat) | Qwen4 server (`--no-browser` default) + WSL2 loopback bridge for Hermes CLI/agents |
@@ -289,7 +301,8 @@ See [`moe/SERVER.md`](moe/SERVER.md) for full API routes (`/health`, `/v1/chat/c
 | [`moe/webcheck.py`](moe/webcheck.py), [`moe/runcheck.py`](moe/runcheck.py), [`moe/websearch.py`](moe/websearch.py), [`moe/research_tools.py`](moe/research_tools.py) | Playwright dynamic browser testing, shell-free test runner, web search/deep-fetch, academic search, and `outline` |
 | [`moe/doc_tools.py`](moe/doc_tools.py), [`moe/office_helpers/`](moe/office_helpers/), [`moe/paintover_tools.py`](moe/paintover_tools.py), [`moe/skills/`](moe/skills/) | MiKTeX LaTeX, PowerPoint/Word/Excel automation, Crossref/OpenAlex citations, 2D paintover engine, and built-in `SKILL.md` library |
 | [`moe/studio_*.py`](moe/STUDIO.md), [`moe/chat_lab.py`](moe/chat_lab.py), [`moe/cache_admin.py`](moe/cache_admin.py) | Studio live previews, bug replay, frame lab, local Chat Python Lab, and SSD prefix cache administration |
-| [`moe/ui/`](moe/ui/) | Zero-CDN Chat, Work, Studio, Shot Inspector, Canvas Annotator, Goal Mission Control, Skills Drawer, and vendored offline assets (`ui/assets/`) |
+| [`moe/warp_tray.py`](moe/warp_tray.py), [`moe/brand_icon.py`](moe/brand_icon.py) | Native Windows system tray controller (zero console, Gemma 4 E4B Light Mode, gaming VRAM unload) and 4 cosmic SVG/favicon/4×-PIL Supernova icon generators |
+| [`moe/ui/`](moe/ui/) | Zero-CDN Chat, Work, Studio, Shot Inspector, Canvas Annotator, Goal Mission Control, Skills Drawer, cosmic brand layer (`brand_signature.{js,css}`), and vendored offline assets (`ui/assets/`) |
 | [`moe/wsl_bridge.py`](moe/wsl_bridge.py), [`moe/start-warp61-bridge.sh`](moe/start-warp61-bridge.sh), [`moe/start-warp61-gateway.sh`](moe/start-warp61-gateway.sh) | Zero-LAN WSL2↔Windows loopback bridge and idempotent WSL2 Hermes gateway manager |
 | [`moe/docs/`](moe/docs/) | UI showcase screenshots (`docs/screenshots/`) and publication-grade benchmark charts (`docs/charts/`) |
 | [`moe/SERVER.md`](moe/SERVER.md), [`moe/STUDIO.md`](moe/STUDIO.md), [`moe/CAPTURE.md`](moe/CAPTURE.md), [`moe/HANDOVER.md`](moe/HANDOVER.md) | Detailed server API reference, Studio preview guide, bug-capture guide, and engineering handover |

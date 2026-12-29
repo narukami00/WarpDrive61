@@ -15,14 +15,24 @@ DEFAULT = {
     "expert_cache": False,
     "lazy": False,
 }
+GEMMA_DEFAULT = {
+    "ctx": 16384,
+    "threads": 4,
+    "batch": 0,
+    "gpu": -1,
+    "expert_cache": False,
+    "lazy": False,
+}
 STORE = Path(__file__).resolve().parent / "target/workbench/engine.json"
 
 
-def config_file(qwen4):
+def config_file(qwen4=False, gemma4=False):
+    if gemma4:
+        return STORE.with_name("engine-gemma4.json")
     return STORE.with_name("engine-qwen4.json") if qwen4 else STORE
 
 
-def validate(settings, qwen4=False):
+def validate(settings, qwen4=False, gemma4=False):
     if not isinstance(settings, dict) or settings.keys() != DEFAULT.keys():
         raise ValueError("Expected all six engine settings")
     for k, low, high in (
@@ -35,6 +45,10 @@ def validate(settings, qwen4=False):
             raise ValueError(f"{k} must be {low} to {high}")
     if any(type(settings[k]) is not bool for k in ("expert_cache", "lazy")):
         raise ValueError("Invalid switch")
+    if gemma4:
+        if settings["expert_cache"]:
+            raise ValueError("Gemma 4 light mode requires expert cache off")
+        return dict(settings)
     if qwen4:
         if settings["batch"] > 512 or settings["expert_cache"]:
             raise ValueError("Qwen4 requires batch 0–512 and expert cache off")
@@ -48,11 +62,17 @@ def validate(settings, qwen4=False):
 
 
 def initial(args):
+    q4 = getattr(args, "qwen4", None)
+    g4 = bool(getattr(args, "gemma4", False))
+    base = GEMMA_DEFAULT if g4 else DEFAULT
     try:
-        q4 = getattr(args, "qwen4", None)
-        values = validate(json.loads(config_file(q4).read_text(encoding="utf8")), q4)
+        values = validate(
+            json.loads(config_file(q4, gemma4=g4).read_text(encoding="utf8")),
+            q4,
+            gemma4=g4,
+        )
     except (OSError, ValueError):
-        values = DEFAULT.copy()
+        values = base.copy()
     if args.ctx is not None:
         values["ctx"] = args.ctx
     if args.expert_cache:
@@ -62,7 +82,7 @@ def initial(args):
         and (values["batch"] or (128 if values["ctx"] <= 8192 else 5120)) < 192
     ):
         values["batch"] = 512
-    return validate(values, q4)
+    return validate(values, q4, gemma4=g4)
 
 
 def flags(args):
@@ -88,7 +108,8 @@ class Runtime:
         self.factory = factory
         self.model = args.model
         self.qwen4 = getattr(args, "qwen4", None)
-        self.store = config_file(self.qwen4)
+        self.gemma4 = bool(getattr(args, "gemma4", False))
+        self.store = config_file(self.qwen4, gemma4=self.gemma4)
         self.current = initial(args)
         self.transition = False
         self.error = ""
@@ -104,28 +125,35 @@ class Runtime:
             self.current = settings
             self.server.worker = self.factory(
                 SimpleNamespace(
-                    **settings, model=self.model, qwen4=self.qwen4, log=self.log
+                    **settings,
+                    model=self.model,
+                    qwen4=self.qwen4,
+                    gemma4=self.gemma4,
+                    log=self.log,
                 )
             )
 
     def describe(self):
         worker = self.server.worker
+        default_label = (
+            "Gemma 4 E4B · Q4_K_M"
+            if self.gemma4
+            else "Cyber-Tiel Coder · UD-Q4_K_XL"
+        )
         return {
             "config": self.current,
-            "defaults": DEFAULT,
+            "defaults": GEMMA_DEFAULT if self.gemma4 else DEFAULT,
             "changing": self.transition,
             "error": self.error,
             "log": list(self.log.copy()),
-            "model": Path(self.model).name
-            if self.model
-            else "Cyber-Tiel Coder · UD-Q4_K_XL",
+            "model": Path(self.model).name if self.model else default_label,
             "status": worker.status,
             "pid": worker.proc.pid if worker.proc.poll() is None else None,
         }
 
     def change(self, settings):
         if settings is not None:
-            settings = validate(settings, self.qwen4)
+            settings = validate(settings, self.qwen4, gemma4=self.gemma4)
         old = self.server.worker
         if self.transition or old.status == "loading" or not old.lock.acquire(False):
             raise ValueError("Worker busy. Wait for the active request or model load.")

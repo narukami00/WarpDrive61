@@ -1519,6 +1519,26 @@ impl Runner {
                 p.pp_gpu_layers_pending = true;
             }
         }
+        if pos3.is_none() && rewind.is_none() && !prof {
+            if let Some(mut mtp) = self.mtp.take() {
+                if mtp.warm_n > 0 {
+                    let emb_off = self.weights.tensors["token_embd.weight"].offset as usize;
+                    let raw = self.weights.body.bytes();
+                    mtp.warm_kv_tail(
+                        &mut self.g,
+                        |tok, dst| {
+                            let off = emb_off + tok as usize * 1152;
+                            decode_iq4_nl(&raw[off..off + 1152], dst);
+                        },
+                        streams,
+                        tokens,
+                        self.mpos,
+                        self.at == 0,
+                    );
+                }
+                self.mtp = Some(mtp);
+            }
+        }
         if let Some(p3) = pos3 {
             let old = self.tail_pos3;
             for j in 0..3 {

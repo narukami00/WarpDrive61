@@ -451,3 +451,71 @@ Only after review and all checks, preserve the old launcher executable in the ne
 * Profile `WARP_Q4_PROFILE=1` on a fixed layer split and compare with full rank uploads (`WARP_Q4_FULL_RANK_COPY=1`). Disable profiling for headline rates. The toggles `WARP_Q4_PLAIN_SCORE=1` and `WARP_Q4_SERIAL_SELECT=1` isolate the sparse kernels.
 * Measure `copy_bench.py --rows 2 --tasks echo edit --rounds 3 --tokens 224 --log "$run/pair-cost.log"` as a near-perfect-copy control before spending VRAM on MTP. It includes checkpoint costs. Profile two-row verification and rejection separately. Block 40 has 30 tensors, 593,886,208 bytes, 553,648,128 routed. See [PORT.md](PORT.md). Native MTP is unimplemented.
 * Keep ordinary, edit-specific speculative and prompt rates separate. Preserve every target expert, quant, greedy ID, state check and context position. No speculative output before target validation. Abort on any changed IDs or state. Worker stdout remains protocol-only.
+
+## Next Push Prep (Zero-RAM Kernel Micro-Benchmarks & Ready Sweep Queue)
+
+Prepared and verified without loading Qwen4 35B GGUF weights (synthetic VRAM footprint `< 40 MiB`). `target/release/warp-qwen4.exe` is untouched; both features below are opt-in (default off) until paired full-model sweeps confirm end-to-end wins once system RAM clears.
+
+### 1. Specialized `n = 2..5` hot verify kernels (`WARP_Q4_HOT_V4=1`)
+
+- Added `q4_hot_gu12_v4`, `q4_hot_gu23_v4`, and `q4_hot_down13_v4` in `moe/qwen4.cu` (`sm_61` cubin: `994,208` bytes, 0 warnings).
+- Uses warp-0 parallel queue loads via `__shfl_sync` (single `__syncthreads()`), compile-time unrolled `valid = 1, 2, 3, 4` fast paths, exact FP32 `__fadd_rn` / `__fsub_rn` / `__fmul_rn` order, and spill-free `default` fallback for `valid = 5..8`.
+- `ptxas -v` on `sm_61` (all `0` bytes stack frame / `0` spills):
+  - `q4_hot_gu12_v4`: **48 regs** (10 blocks/SM = 62.5% occupancy; baseline `q4_hot_gu12_grp`: 47 regs)
+  - `q4_hot_gu23_v4`: **48 regs** (10 blocks/SM = 62.5% occupancy; baseline `q4_hot_gu23_grp`: 48 regs)
+  - `q4_hot_down13_v4`: **56 regs** (8 blocks/SM = 50% occupancy; baseline `q4_hot_down13_grp`: 54 regs)
+- Wired into `VerifyGraph::capture` (`moe/src/qwen4/decode/vgraph.rs`) behind `WARP_Q4_HOT_V4=1` (active for `n <= 5`).
+- Verified in `cuda_tests::hot_verify_v4_parity_and_bench` on **Quadro P4000 `sm_61` (14 SMs)**: **0 differing bits** (`to_bits()`) across all `n = 2, 3, 4, 5, 8` and all 3 routing patterns (`shared`, `spread`, `same`):
+
+| Pattern | `n` | `gu12` (`_grp` -> `_v4`) | `gu23` (`_grp` -> `_v4`) | `down13` (`_grp` -> `_v4`) | Projected 40L (`9*gu23 + 31*gu12 + 40*down13`) |
+|---|---:|---:|---:|---:|---:|
+| `shared` | 2 | 136.19 -> 123.90 µs (**1.10×**) | 141.31 -> 115.33 µs (**1.23×**) | 83.97 -> 81.92 µs (**1.03×**) | 8.85 -> 8.16 ms (**-0.70 ms**) |
+| `shared` | 3 | 195.58 -> 161.79 µs (**1.21×**) | 189.44 -> 142.34 µs (**1.33×**) | 121.86 -> 114.53 µs (**1.06×**) | 12.64 -> 10.88 ms (**-1.76 ms**) |
+| `shared` | 4 | 227.01 -> 209.92 µs (**1.08×**) | 216.06 -> 168.83 µs (**1.28×**) | 132.10 -> 135.17 µs (0.98×) | 14.27 -> 13.43 ms (**-0.83 ms**) |
+| `shared` | 5 | 283.65 -> 250.88 µs (**1.13×**) | 271.36 -> 214.02 µs (**1.27×**) | 165.89 -> 166.91 µs (0.99×) | 17.87 -> 16.38 ms (**-1.49 ms**) |
+| `spread` | 2 | 174.08 -> 140.26 µs (**1.24×**) | 160.77 -> 122.88 µs (**1.31×**) | 103.42 -> 101.38 µs (**1.02×**) | 10.98 -> 9.51 ms (**-1.47 ms**) |
+| `spread` | 3 | 227.33 -> 190.46 µs (**1.19×**) | 224.26 -> 168.96 µs (**1.33×**) | 139.07 -> 137.89 µs (**1.01×**) | 14.63 -> 12.94 ms (**-1.69 ms**) |
+| `spread` | 4 | 261.12 -> 225.28 µs (**1.16×**) | 258.05 -> 198.66 µs (**1.30×**) | 155.65 -> 155.65 µs (1.00×) | 16.64 -> 15.00 ms (**-1.65 ms**) |
+| `spread` | 5 | 303.07 -> 249.86 µs (**1.21×**) | 290.82 -> 215.04 µs (**1.35×**) | 178.18 -> 168.96 µs (**1.05×**) | 19.14 -> 16.44 ms (**-2.70 ms**) |
+
+### 2. Opt-in `blk.40` MTP prompt-tail KV warmup (`WARP_Q4_MTP_WARM=64`)
+
+- Added `warm_plan`, `parse_warm_n`, `prev_stream` (32 KiB inside existing 6 MiB MTP arena — 0 extra VRAM), and `MtpDrafter::warm_kv_tail` in `moe/src/qwen4/decode/mtp.rs`, plus a minimal tail hook in `moe/src/qwen4/decode/prefill.rs` (only active when `WARP_Q4_MTP_WARM > 0`, `pos3.is_none()`, `rewind.is_none()`, and `!prof`).
+- Writes `blk.40`'s K/V directly via `q4_heads_decode` (skips `attn_q`, attention read, FFN, CPU experts, 248K vocab head, and `argmax`) — exact mathematical parity with `pre_target`'s K/V write.
+- Pure-Rust `warm_plan` guarantees gap-free contiguous KV slots across chunk boundaries (bridges small tail chunks via `prev_stream`; clamps to `MTP_KV_CAP = 2048`; resets on fresh prompt start `self.at == 0`).
+- Preserves freshly warmed KV once across `prepare_copy()`'s immediate post-prefill `m.reset()` call without touching `decode.rs` (note: a future `decode.rs` cleanup can split `reset_stats()` from `reset()`).
+- Unit tests verified: `mtp_warm_parse_bounds` and `mtp_warm_plan_contiguous_windows` (2/2 passed).
+
+### 3. Ready paired sweep commands (run once system RAM clears)
+
+```powershell
+# From moe/ with WARP_TEST_Q4_HEADER and WARP_TEST_Q4_TABLE set, GPU idle:
+$run = "target/perf-next-" + (Get-Date -Format yyyyMMdd-HHmmss)
+New-Item -ItemType Directory -Path $run | Out-Null
+
+# 0. Rebuild candidate into target/qwen4-build (do NOT overwrite warp-qwen4.exe yet)
+python compile.py --qwen4
+cargo +stable-x86_64-pc-windows-gnu build --release --offline --features qwen4 --target-dir target/qwen4-build
+
+# 1. Zero-RAM GPU parity + timing check (optional re-check)
+cargo +stable-x86_64-pc-windows-gnu test --release --offline --features qwen4 --target-dir target/qwen4-build hot_verify_v4_parity_and_bench -- --ignored --nocapture --test-threads=1
+
+# 2. Baseline vs WARP_Q4_HOT_V4=1 paired speculative sweep (verify exact_match=true, 0 differing bits)
+$env:WARP_Q4_VERIFY = '1'
+$env:WARP_Q4_SPEC = '1'
+$env:WARP_Q4_STAGE_TIMES = '1'
+Remove-Item Env:WARP_Q4_HOT_V4, Env:WARP_Q4_MTP_WARM -ErrorAction SilentlyContinue
+python -B research/qwen4/sweep.py --ctx 80000 --gpu 0 --log "$run/base.log" mixed:spec:2:96:512 source:spec:2:96:512 code:spec:3:64:512 novel:spec:2:128:512
+
+$env:WARP_Q4_HOT_V4 = '1'
+python -B research/qwen4/sweep.py --ctx 80000 --gpu 0 --log "$run/hot-v4.log" mixed:spec:2:96:512 source:spec:2:96:512 code:spec:3:64:512 novel:spec:2:128:512
+
+# 3. MTP prompt-tail KV warmup sweep (64 vs 128 tokens) with HOT_V4=1
+$env:WARP_Q4_MTP_WARM = '64'
+python -B research/qwen4/sweep.py --ctx 80000 --gpu 0 --log "$run/hot-v4-warm64.log" mixed:spec:2:96:512 source:spec:2:96:512 code:spec:3:64:512 novel:spec:2:128:512
+
+$env:WARP_Q4_MTP_WARM = '128'
+python -B research/qwen4/sweep.py --ctx 80000 --gpu 0 --log "$run/hot-v4-warm128.log" mixed:spec:2:96:512 source:spec:2:96:512 code:spec:3:64:512 novel:spec:2:128:512
+
+# 4. Promote only if 50K/80K/120K probe matrix + all regression checks pass with 0 differing bits
+```

@@ -61,6 +61,17 @@ def pick(title="WarpDrive61 · Choose a trusted project for Pi"):
     return Path(path) if path else None
 
 
+def _open_in_explorer(path: Path):
+    """Open a directory in the OS file manager."""
+    target = str(path)
+    if os.name == "nt":
+        os.startfile(target)
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", target])
+    else:
+        subprocess.Popen(["xdg-open", target])
+
+
 def pick_parent():
     return pick("WarpDrive61 · Choose destination parent folder")
 
@@ -1566,6 +1577,14 @@ class Workbench:
                 import work_extras
 
                 return {"snapshots": work_extras.list_snapshots(p)}
+            if action == "shot_diff":
+                if not p:
+                    raise ValueError("Choose a project first")
+                import work_extras
+
+                return work_extras.shot_diff(
+                    p, b.get("beforeUrl", ""), b.get("afterUrl", "")
+                )
             if action == "reveal_folder":
                 if not p:
                     raise ValueError("Choose a project first")
@@ -1574,6 +1593,22 @@ class Workbench:
                 if os.name == "nt":
                     subprocess.Popen(["explorer", str(p.root)])
                 return {"opened": True, "path": str(p.root)}
+            if action == "open_folder":
+                if not p:
+                    raise ValueError("Unknown project")
+                is_sandbox = (p.meta.get("kind") == "sandbox") or project_threads.is_sandbox_root(p.root)
+                root_path = Path(p.root) if p.root else None
+                draft_path = Path(p.draft) if p.draft else None
+                if not is_sandbox and root_path and root_path.is_dir():
+                    target = root_path
+                elif draft_path and draft_path.is_dir():
+                    target = draft_path
+                elif root_path and root_path.is_dir():
+                    target = root_path
+                else:
+                    raise ValueError("Project folder does not exist on disk")
+                _open_in_explorer(target)
+                return {"opened": str(target)}
             if action == "thread_rename":
                 if not p:
                     raise ValueError("Choose a project first")

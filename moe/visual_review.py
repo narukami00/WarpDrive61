@@ -181,6 +181,92 @@ def measure(png, before=None):
     return stats
 
 
+def _edge_pct(crop_img, thresh=20):
+    tot = max(1, crop_img.width * crop_img.height)
+    eh = crop_img.histogram()
+    return round(100.0 * sum(eh[thresh:]) / tot, 1)
+
+
+def _count_flat_tiles(rgb_image):
+    width, height = rgb_image.size
+    flat = 0
+    for y in range(4):
+        for x in range(4):
+            box = (
+                x * width // 4,
+                y * height // 4,
+                (x + 1) * width // 4,
+                (y + 1) * height // 4,
+            )
+            tile = rgb_image.crop(box)
+            if (
+                tile.width
+                and tile.height
+                and all(b - a < 10 for a, b in tile.getextrema())
+            ):
+                flat += 1
+    return flat
+
+
+def diff_metrics(before_png: bytes, after_png: bytes) -> dict:
+    """Compute quantitative pixel, luminance, edge-detail, and flat-tile deltas."""
+    from PIL import Image, ImageChops, ImageFilter, ImageStat
+
+    with Image.open(io.BytesIO(after_png)) as after_src:
+        after_rgb = after_src.convert("RGB")
+        after_rgb.thumbnail((384, 384), Image.Resampling.BILINEAR)
+        target_size = after_rgb.size
+
+    with Image.open(io.BytesIO(before_png)) as before_src:
+        before_rgb = before_src.convert("RGB")
+        if before_rgb.size != target_size:
+            before_rgb = before_rgb.resize(target_size, Image.Resampling.BILINEAR)
+
+    width, height = target_size
+    total = max(1, width * height)
+
+    diff = ImageChops.difference(before_rgb, after_rgb)
+    red, green, blue = diff.split()
+    max_diff = ImageChops.lighter(red, ImageChops.lighter(green, blue))
+    changed_pct = round(100.0 * sum(max_diff.histogram()[12:]) / total, 1)
+    mean_delta = round(sum(ImageStat.Stat(diff).mean) / 3.0, 1)
+
+    luma_b_img = before_rgb.convert("L")
+    luma_a_img = after_rgb.convert("L")
+    luma_before = round(ImageStat.Stat(luma_b_img).mean[0], 1)
+    luma_after = round(ImageStat.Stat(luma_a_img).mean[0], 1)
+    luma_delta = round(luma_after - luma_before, 1)
+
+    detail_before = _edge_pct(luma_b_img.filter(ImageFilter.FIND_EDGES), 20)
+    detail_after = _edge_pct(luma_a_img.filter(ImageFilter.FIND_EDGES), 20)
+    detail_delta = round(detail_after - detail_before, 1)
+
+    flat_before = _count_flat_tiles(before_rgb)
+    flat_after = _count_flat_tiles(after_rgb)
+
+    if flat_after >= 10:
+        verdict = f"Warning: {flat_after}/16 flat tiles — check textures & shading"
+    elif changed_pct < 1.0:
+        verdict = f"Nearly identical (Δ {changed_pct:.1f}%)"
+    else:
+        flat_word = "tile" if flat_after == 1 else "tiles"
+        verdict = f"Δ {changed_pct:.1f}% pixels · Detail {detail_delta:+.1f}% · {flat_after} flat {flat_word}"
+
+    return {
+        "changedPct": changed_pct,
+        "meanDelta": mean_delta,
+        "lumaBefore": luma_before,
+        "lumaAfter": luma_after,
+        "lumaDelta": luma_delta,
+        "detailBefore": detail_before,
+        "detailAfter": detail_after,
+        "detailDelta": detail_delta,
+        "flatTilesBefore": flat_before,
+        "flatTilesAfter": flat_after,
+        "verdict": verdict,
+    }
+
+
 def describe(label, stats):
     w, h = stats["size"]
     diff = f", pixels changed {stats['diffPct']}%" if "diffPct" in stats else ""

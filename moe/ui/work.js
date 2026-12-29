@@ -200,8 +200,102 @@
    return node
  }
  const currentRef=()=>({id:selected,revision:project?.revision})
- const hidePanel=()=>{viewID++;$('inspector').hidden=true}
- const hideGoal=()=>{$('goalPanel').hidden=true}
+ const drawerCloseCleanups=new WeakMap()
+ function cancelDrawerClose(node){
+   if(!node)return
+   const cleanup=drawerCloseCleanups.get(node)
+   if(cleanup){drawerCloseCleanups.delete(node);cleanup()}
+   delete node.dataset.closing
+ }
+ function animateOpenDrawer(node){
+   if(!node)return
+   cancelDrawerClose(node)
+   node.hidden=false
+ }
+ function animateCloseDrawer(node,immediate=false){
+   if(!node||node.hidden)return
+   if(immediate||reduce.matches){
+     cancelDrawerClose(node)
+     node.hidden=true
+     return
+   }
+   if(node.dataset.closing==='true')return
+   cancelDrawerClose(node)
+   node.dataset.closing='true'
+   let done=false,timer=0
+   const onEnd=e=>{
+     if(e.target===node&&node.dataset.closing==='true'&&e.animationName==='warpDrawerOut')finish()
+   }
+   const cleanup=()=>{
+     done=true
+     if(timer){clearTimeout(timer);timer=0}
+     node.removeEventListener('animationend',onEnd)
+     delete node.dataset.closing
+   }
+   const finish=()=>{
+     if(done)return
+     drawerCloseCleanups.delete(node)
+     cleanup()
+     node.hidden=true
+   }
+   drawerCloseCleanups.set(node,cleanup)
+   node.addEventListener('animationend',onEnd)
+   timer=setTimeout(finish,210)
+ }
+ const isDrawerOpen=node=>!!node&&!node.hidden&&node.dataset.closing!=='true'
+ const hidePanel=(immediate=false)=>{viewID++;animateCloseDrawer($('inspector'),immediate)}
+ const hideGoal=(immediate=false)=>{animateCloseDrawer($('goalPanel'),immediate)}
+ let studioCloseCleanup=null
+ function cancelStudioClose(){
+   if(studioCloseCleanup){const fn=studioCloseCleanup;studioCloseCleanup=null;fn()}
+   const st=$('studio')
+   if(st)delete st.dataset.closing
+ }
+ function animateCloseStudio(){
+   const st=$('studio')
+   if(!st||st.hidden)return
+   if(reduce.matches||innerWidth<=760){
+     cancelStudioClose()
+     closeStudio()
+     return
+   }
+   if(st.dataset.closing==='true')return
+   cancelStudioClose()
+   st.dataset.closing='true'
+   let done=false,timer=0
+   const onEnd=e=>{
+     if(e.target===st&&st.dataset.closing==='true'&&e.animationName==='warpStudioOut')finish()
+   }
+   const cleanup=()=>{
+     done=true
+     if(timer){clearTimeout(timer);timer=0}
+     st.removeEventListener('animationend',onEnd)
+     delete st.dataset.closing
+   }
+   const finish=()=>{
+     if(done)return
+     studioCloseCleanup=null
+     cleanup()
+     closeStudio()
+   }
+   studioCloseCleanup=cleanup
+   st.addEventListener('animationend',onEnd)
+   timer=setTimeout(finish,210)
+ }
+ if($('studio')&&typeof MutationObserver!=='undefined'){
+   new MutationObserver(()=>{
+     if($('studio').hidden||!$('studio').dataset.closing)cancelStudioClose()
+   }).observe($('studio'),{attributes:true,attributeFilter:['hidden']})
+ }
+ document.addEventListener('click',e=>{
+   const btn=e.target?.closest?.('#closeStudio')
+   if(!btn||reduce.matches||innerWidth<=760)return
+   const st=$('studio')
+   if(!st||st.hidden)return
+   e.preventDefault()
+   e.stopImmediatePropagation()
+   animateCloseStudio()
+ },true)
  function closeMentions(){
    $('mentionMenu').hidden=true
    mentionMatches=[]
@@ -311,8 +405,8 @@
     if(e.ctrlKey&&e.key==='u'){e.preventDefault();e.stopImmediatePropagation();if(project&&!running())mutate('fork')}
     if(e.key==='Escape'){
       if(!$('mentionMenu').hidden){e.stopImmediatePropagation();closeMentions();return}
-      if(!$('goalPanel').hidden){e.stopImmediatePropagation();hideGoal();return}
-      if(!$('inspector').hidden){e.stopImmediatePropagation();hidePanel()}
+      if(isDrawerOpen($('goalPanel'))){e.stopImmediatePropagation();hideGoal();return}
+      if(isDrawerOpen($('inspector'))){e.stopImmediatePropagation();hidePanel()}
     }
  },true)
  function saveOptions(saveGlobal=false){
@@ -643,6 +737,152 @@
    return chunks
  }
 
+ function appendRichText(parent,raw){
+   const text=String(raw??'')
+   const pat=/\*\*([^*\n]+)\*\*|\x60([^\x60\n]+)\x60|~~([^~\n]+)~~|(^|\s)\*([^*\n]+)\*/g
+   let last=0
+   for(const m of text.matchAll(pat)){
+     if(m.index>last)parent.append(document.createTextNode(text.slice(last,m.index)))
+     if(m[1]!==undefined)parent.append(el('strong',m[1]))
+     else if(m[2]!==undefined)parent.append(el('code',m[2]))
+     else if(m[3]!==undefined)parent.append(el('del',m[3]))
+     else if(m[5]!==undefined){
+       if(m[4])parent.append(document.createTextNode(m[4]))
+       parent.append(el('em',m[5]))
+     }
+     last=m.index+m[0].length
+   }
+   if(last<text.length)parent.append(document.createTextNode(text.slice(last)))
+ }
+
+ const TABLE_SEP_RE=/^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/
+ const QUOTE_RE=/^\s*>\s?/
+
+ function splitLinesKeepNL(text){
+   const out=[]
+   let start=0
+   for(let i=0;i<text.length;i++){
+     if(text[i]==='\n'){
+       out.push(text.slice(start,i+1))
+       start=i+1
+     }
+   }
+   if(start<text.length)out.push(text.slice(start))
+   return out
+ }
+
+ function splitTableRow(line){
+   let s=line.trim()
+   if(s.startsWith('|'))s=s.slice(1)
+   if(s.endsWith('|')&&!s.endsWith('\\|'))s=s.slice(0,-1)
+   const cells=[]
+   let cur='',tick=false
+   for(let i=0;i<s.length;i++){
+     const c=s[i]
+     if(c==='\\'&&s[i+1]==='|'){cur+='|';i++;continue}
+     if(c==='\x60'){tick=!tick;cur+=c;continue}
+     if(c==='|'&&!tick){cells.push(cur.trim());cur='';continue}
+     cur+=c
+   }
+   cells.push(cur.trim())
+   return cells
+ }
+
+ function parseTableAlign(line){
+   return splitTableRow(line).map(cell=>{
+     const t=cell.trim()
+     if(t.startsWith(':')&&t.endsWith(':'))return 'center'
+     if(t.endsWith(':'))return 'right'
+     return 'left'
+   })
+ }
+
+ function proseBlocks(text,flush,parts){
+   const lines=splitLinesKeepNL(text)
+   let proseBuf='',waiting=false
+   const flushProse=f=>{
+     if(!proseBuf)return false
+     const w=proseParts(proseBuf,f,parts)
+     proseBuf=''
+     return w
+   }
+   for(let i=0;i<lines.length;i++){
+     const line=lines[i]
+     const raw=line.endsWith('\n')?line.slice(0,-1):line
+     if(raw.includes('|')&&i+1<lines.length){
+       const nextLine=lines[i+1]
+       const nextRaw=nextLine.endsWith('\n')?nextLine.slice(0,-1):nextLine
+       if(!flush&&!nextLine.endsWith('\n')&&/^\s*\|?[\s:|-]*$/.test(nextRaw)){
+         flushProse(true)
+         waiting=true
+         break
+       }
+       if(TABLE_SEP_RE.test(nextRaw)){
+         if(!flush&&!nextLine.endsWith('\n')){
+           flushProse(true)
+           waiting=true
+           break
+         }
+         const head=splitTableRow(raw)
+         const align=parseTableAlign(nextRaw)
+         if(head.length>=2&&head.length===align.length){
+           const rows=[]
+           let j=i+2,partial=false
+           while(j<lines.length){
+             const bLine=lines[j]
+             const bRaw=bLine.endsWith('\n')?bLine.slice(0,-1):bLine
+             if(!bRaw.trim()||!bRaw.includes('|'))break
+             if(!flush&&!bLine.endsWith('\n')){partial=true;break}
+             const cells=splitTableRow(bRaw)
+             while(cells.length<head.length)cells.push('')
+             rows.push(cells.slice(0,head.length))
+             j++
+           }
+           if(rows.length>0){
+             flushProse(true)
+             parts.push({kind:'table',align,head,rows})
+             if(partial){waiting=true;break}
+             i=j-1
+             continue
+           }
+           if(!flush){
+             flushProse(true)
+             waiting=true
+             break
+           }
+         }
+       }
+     }
+     if(QUOTE_RE.test(raw)){
+       if(!flush&&!line.endsWith('\n')){
+         flushProse(true)
+         waiting=true
+         break
+       }
+       const qLines=[]
+       let j=i,partial=false
+       while(j<lines.length){
+         const qLine=lines[j]
+         const qRaw=qLine.endsWith('\n')?qLine.slice(0,-1):qLine
+         if(!QUOTE_RE.test(qRaw))break
+         if(!flush&&!qLine.endsWith('\n')){partial=true;break}
+         qLines.push(qRaw.replace(QUOTE_RE,''))
+         j++
+       }
+       if(qLines.length>0){
+         flushProse(true)
+         parts.push({kind:'quote',text:qLines.join('\n')})
+         if(partial){waiting=true;break}
+         i=j-1
+         continue
+       }
+     }
+     proseBuf+=line
+   }
+   if(proseBuf&&flushProse(flush))waiting=true
+   return waiting
+ }
+
  function splitAnswer(answer,live){
    const text=cleanAnswer(answer).trimStart()
    const parts=[]
@@ -655,7 +895,7 @@
    }
    for(const m of text.matchAll(fences)){
      if(!open){
-       proseParts(text.slice(from,m.index),true,parts)
+       proseBlocks(text.slice(from,m.index),true,parts)
        open={fence:m[1],lang:m[2].trim().split(/\s+/)[0],start:m.index+m[0].length}
      }else if(m[1][0]===open.fence[0]&&m[1].length>=open.fence.length&&!m[2].trim()){
        code(m.index,true)
@@ -664,8 +904,32 @@
      }
    }
    if(open)code(text.length,false)
-   else if(proseParts(text.slice(from),!live,parts))waiting='Writing'
+   else if(proseBlocks(text.slice(from),!live,parts))waiting='Writing'
    return {parts,waiting}
+ }
+
+ function samePart(a,b){
+   if(!a||a.kind!==b.kind)return false
+   if(a.kind==='text'||a.kind==='quote')return a.text===b.text
+   if(a.kind==='table'){
+     return a.align.length===b.align.length&&a.align.every((x,j)=>x===b.align[j])&&
+       a.head.length===b.head.length&&a.head.every((x,j)=>x===b.head[j])&&
+       a.rows.length===b.rows.length&&
+       a.rows.every((r,j)=>r.length===b.rows[j].length&&r.every((c,k)=>c===b.rows[j][k]))
+   }
+   return a.lang===b.lang&&a.closed===b.closed&&a.chunks.length===b.chunks.length&&
+     a.chunks.every((s,j)=>s===b.chunks[j])
+ }
+
+ function buildTableRow(tag,cells,align){
+   const tr=document.createElement('tr')
+   cells.forEach((cell,idx)=>{
+     const cellEl=document.createElement(tag)
+     if(align[idx])cellEl.style.textAlign=align[idx]
+     appendRichText(cellEl,cell)
+     tr.append(cellEl)
+   })
+   return tr
  }
 
  function reveal(node,order){
@@ -688,9 +952,7 @@
    let order=0
    for(const [i,part] of parts.entries()){
      const old=row.parts[i]
-     if(old?.kind===part.kind&&(part.kind==='text'?old.text===part.text:
-         old.lang===part.lang&&old.closed===part.closed&&old.chunks.length===part.chunks.length&&
-         old.chunks.every((s,j)=>s===part.chunks[j])))continue
+     if(samePart(old,part))continue
      let node=row.result.children[i]
      if(part.kind==='text'){
        const span=el('span',undefined,'piSentence')
@@ -698,6 +960,49 @@
        if(node)node.replaceWith(span)
        else row.result.append(span)
        if(animate&&part.text.trim())reveal(span,order++)
+       continue
+     }
+     if(part.kind==='quote'){
+       const bq=el('blockquote',undefined,'piQuote')
+       const lines=part.text.split('\n')
+       lines.forEach((line,idx)=>{
+         if(idx>0)bq.append(document.createElement('br'))
+         appendRichText(bq,line)
+       })
+       if(node)node.replaceWith(bq)
+       else row.result.append(bq)
+       if(animate&&part.text.trim())reveal(bq,order++)
+       continue
+     }
+     if(part.kind==='table'){
+       const sameHeader=old?.kind==='table'&&node?.classList.contains('piTableWrap')&&
+         old.align.length===part.align.length&&old.align.every((x,j)=>x===part.align[j])&&
+         old.head.length===part.head.length&&old.head.every((x,j)=>x===part.head[j])
+       if(sameHeader){
+         const tbody=node.querySelector('tbody')
+         let j=0
+         while(j<tbody.childElementCount&&j<part.rows.length&&
+           old.rows[j]&&old.rows[j].length===part.rows[j].length&&
+           old.rows[j].every((c,k)=>c===part.rows[j][k]))j++
+         while(tbody.childElementCount>j)tbody.lastChild.remove()
+         for(const r of part.rows.slice(j)){
+           const tr=buildTableRow('td',r,part.align)
+           tbody.append(tr)
+           if(animate)reveal(tr,order++)
+         }
+         continue
+       }
+       const wrap=el('div',undefined,'piTableWrap')
+       const tbl=document.createElement('table')
+       const thead=document.createElement('thead')
+       thead.append(buildTableRow('th',part.head,part.align))
+       const tbody=document.createElement('tbody')
+       for(const r of part.rows)tbody.append(buildTableRow('td',r,part.align))
+       tbl.append(thead,tbody)
+       wrap.append(tbl)
+       if(node)node.replaceWith(wrap)
+       else row.result.append(wrap)
+       if(animate)reveal(wrap,order++)
        continue
      }
      if(!node||old?.kind!=='code'||old.lang!==part.lang){
@@ -741,8 +1046,10 @@
 
  let compareShots=[]
  function openShot(shot,shots=[shot]){
+   const dlg=$('shotDialog'),wasOpen=dlg.open,sameShots=wasOpen&&compareShots===shots
+   const prevDiff=!$('shotOverlay').hidden
    compareShots=shots
-   $('shotDialog').querySelector('.shotChoices').hidden=shots.length<2
+   dlg.querySelector('.shotChoices').hidden=shots.length<2
    const strip=$('captureStrip')
    strip.replaceChildren()
    strip.hidden=shots.length<2
@@ -757,11 +1064,14 @@
      const select=$(id);select.replaceChildren()
      shots.forEach((item,i)=>{const option=document.createElement('option');option.value=String(i);option.textContent=(item.label||item.entry||'Capture')+' · '+(i+1);select.append(option)})
    }
-   $('shotBefore').value=String(Math.max(0,shots.indexOf(shot)-1))
-   $('shotAfter').value=String(Math.max(0,shots.indexOf(shot)))
-   $('shotSplit').value='100'
+   const afterIdx=Math.max(0,shots.indexOf(shot))
+   const beforeIdx=Math.max(0,afterIdx-1)
+   const nextDiff=Boolean(shots[beforeIdx]&&shots[afterIdx]&&shots[beforeIdx].url!==shots[afterIdx].url)
+   $('shotBefore').value=String(beforeIdx)
+   $('shotAfter').value=String(afterIdx)
+   if(!sameShots||!prevDiff||!nextDiff)$('shotSplit').value='50'
    updateShotCompare()
-   if(!$('shotDialog').open)$('shotDialog').showModal()
+   if(!wasOpen)dlg.showModal()
    window.warpShotInspector?.sync?.({reset:true})
    strip.querySelector('[aria-pressed=true]')?.scrollIntoView({block:'nearest',inline:'nearest'})
  }
@@ -775,17 +1085,19 @@
 
  function updateShotCompare(){
    const before=compareShots[+$('shotBefore').value],after=compareShots[+$('shotAfter').value]
-   if(before)$('shotImg').src=before.url
+   if(before&&$('shotImg').getAttribute('src')!==before.url)$('shotImg').src=before.url
    if(after){
-     $('shotAfterImg').src=after.url
+     if($('shotAfterImg').getAttribute('src')!==after.url)$('shotAfterImg').src=after.url
      updateShotMeta(after)
      Array.from($('captureStrip').children).forEach((b,i)=>b.setAttribute('aria-pressed',String(i===Number($('shotAfter').value))))
    }
-   const different=before&&after&&before.url!==after.url
+   const different=Boolean(before&&after&&before.url!==after.url)
+   const split=Math.min(100,Math.max(0,Number($('shotSplit').value)||0))
    $('shotOverlay').hidden=!different
    $('shotDialog').querySelector('.shotSlider').hidden=!different
-   $('shotCompare').style.setProperty('--split',$('shotSplit').value+'%')
-   $('shotOverlay').style.clipPath='inset(0 '+(100-+$('shotSplit').value)+'% 0 0)'
+   $('shotCompare').style.setProperty('--split',split+'%')
+   // Left (0..split%) = Before (#shotImg), Right (split%..100%) = After (#shotOverlay)
+   $('shotOverlay').style.clipPath='inset(0 0 0 '+split+'%)'
    window.warpShotInspector?.sync?.({})
  }
  $('captureStrip').onkeydown=e=>{
@@ -798,10 +1110,13 @@
  $('shotBefore').onchange=$('shotAfter').onchange=()=>{$('shotSplit').value='50';updateShotCompare()}
  $('shotSplit').oninput=updateShotCompare
  $('attachCapture').onclick=async()=>{
+   const btn=$('attachCapture'),origText=btn.textContent||'Attach to prompt'
    const session=selected,shot=compareShots[+$('shotAfter').value]
    if(!shot?.url?.startsWith('/preview/'+session+'/.shot/')||!/^shot-\d+-[a-f0-9]{6}\.png$/.test(shot.url.split('/').at(-1)))return
    try{
-     $('attachCapture').disabled=true
+     btn.disabled=true
+     btn.setAttribute('aria-busy','true')
+     btn.textContent='Attaching…'
      const res=await fetch(shot.url)
      if(!res.ok)throw Error('Capture no longer available')
      const blob=await res.blob()
@@ -814,7 +1129,11 @@
        if(innerWidth<=1050||$('studio').classList.contains('wide'))closeStudio()
        $('workPrompt').focus()
      }
-   }catch(e){toast(e.message)}finally{controls()}
+   }catch(e){toast(e.message)}finally{
+     btn.removeAttribute('aria-busy')
+     btn.textContent=origText
+     controls()
+   }
  }
 
  function updateThoughtFade(pre){
@@ -1109,7 +1428,10 @@
      row.turnIndex=index
      if(t.error||row.waiting)actions.before(el('p',[t.error,row.waiting].filter(Boolean).join(' · '),'workError'))
      // Branch from this response when a following checkpoint exists.
-     row.branchButton=button('Branch',()=>mutate('branch',{turnIndex:row.turnIndex}),'branchTurn')
+     row.branchButton=button('',()=>mutate('branch',{turnIndex:row.turnIndex}),'branchTurn')
+     row.branchButton.type='button'
+     row.branchButton.append(tinyIcon('M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 9a9 9 0 0 1-9 9'))
+     row.branchButton.setAttribute('aria-label','Branch from this response')
      row.branchButton.title=t.canBranch?'Create a session from this response':'Branch unavailable for this response'
      row.branchButton.disabled=running()||waiting||!!goal||!t.canBranch
      actions.append(row.branchButton)
@@ -1298,27 +1620,56 @@
    row.dataset.id=s.id;row.dataset.order=String(order)
    const threads=Array.isArray(s.threads)?s.threads:[]
    row.dataset.threads=threads.map(th=>th.title||'').join(' ')
+   const hasThreads=threads.length>0
+   const toggleExpanded=()=>{
+     if(expandedProjects.has(s.id))expandedProjects.delete(s.id)
+     else expandedProjects.add(s.id)
+     saveExpanded()
+     const open=expandedProjects.has(s.id)&&hasThreads
+     const tl=row.querySelector('.threadList')
+     if(tl)tl.hidden=!open
+     mainBtn.setAttribute('aria-expanded',String(open))
+   }
    const mainBtn=button('',()=>{
      if(waiting)return
      if(s.id===selected&&(!pendingSelectId||pendingSelectId===selected)){
-       if(expandedProjects.has(s.id))expandedProjects.delete(s.id)
-       else expandedProjects.add(s.id)
-       saveExpanded()
-       const open=expandedProjects.has(s.id)
-       const tl=row.querySelector('.threadList')
-       if(tl)tl.hidden=!open
-       mainBtn.setAttribute('aria-expanded',String(open))
+       toggleExpanded()
        return
      }
      expandedProjects.add(s.id);saveExpanded()
      refresh(s.id)
      if(mobile())document.body.classList.add('hide')
    },'projectMain')
-   const st=s.id===goalActive?'◉ Goal active':s.id===active?'● Working':(s.goalStatus==='completed'?'✓ Goal · ':s.goalStatus==='paused'?'⏸ Goal · ':'')+(s.pending?s.pending+' pending · ':'')+(s.kind==='sandbox'?'Sandbox':s.id.slice(0,6))
-   mainBtn.append(el('b',s.name),el('small',st))
-   mainBtn.title=s.root
+   mainBtn.dataset.hasThreads=String(hasThreads)
+   const isSandbox=s.kind==='sandbox'
+   const statusBits=[]
+   if(s.id===goalActive)statusBits.push('◉ Goal active')
+   else if(s.id===active)statusBits.push('● Working')
+   else{
+     if(s.goalStatus==='completed')statusBits.push('✓ Goal')
+     else if(s.goalStatus==='paused')statusBits.push('⏸ Goal')
+     if(s.pending)statusBits.push(s.pending+' pending')
+     if(isSandbox)statusBits.push('Sandbox')
+   }
+   const titleWrap=el('span',undefined,'projectMainTitle')
+   const chevron=tinyIcon('M9 6l6 6-6 6')
+   chevron.classList.add('projectChevron')
+   chevron.addEventListener('click',ev=>{
+     ev.stopPropagation()
+     ev.preventDefault()
+     if(waiting||!hasThreads)return
+     toggleExpanded()
+   })
+   const glyph=tinyIcon(isSandbox
+     ?'M9 3h6m-5 0v5l-5 9a2 2 0 0 0 1.7 3h10.6a2 2 0 0 0 1.7-3l-5-9V3'
+     :'M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z')
+   glyph.classList.add('projectGlyph')
+   titleWrap.append(chevron,glyph,el('b',s.name))
+   mainBtn.append(titleWrap)
+   if(statusBits.length)mainBtn.append(el('small',statusBits.join(' · ')))
+   mainBtn.title=s.root||s.id
    mainBtn.classList.toggle('chosen',isSelected)
-   mainBtn.setAttribute('aria-expanded',String(expandedProjects.has(s.id)))
+   mainBtn.setAttribute('aria-expanded',String(expandedProjects.has(s.id)&&hasThreads))
    const newThBtn=button('+',ev=>{ev.stopPropagation();createProjectThread(s.id)},'newThreadBtn')
    newThBtn.type='button'
    newThBtn.title='New thread in '+s.name
@@ -1415,10 +1766,10 @@
       try{Object.assign(config,JSON.parse(localStorage.getItem('warpOptions-'+selected)||'{}'))}catch{}
       $('workPrompt').value=sessionStorage.getItem('warpDraft-'+selected)||''
       goalEditing=false
-      hidePanel();hideGoal();closeMentions()
+      hidePanel(true);hideGoal(true);closeMentions()
    }
    syncSelectedChanges()
-   $('piVersion').textContent=data.pi?'Pi '+data.pi:'Pi missing · Check installation'
+   const pv=$('piVersion');if(pv)pv.textContent=data.pi?'Pi '+data.pi:'Pi missing · Check installation'
    const listKey=JSON.stringify([active,goalActive,selected,waiting,latestProjects.map(s=>[s.id,s.name,s.kind||'',s.pending,s.goalStatus||'',s.activeThreadId||'',(s.threads||[]).map(t=>[t.id,t.title,!!t.pinned,t.kind||'',t.turnCount||0,!!t.isGoal])])])
    if(listKey!==sessionListKey){
      sessionListKey=listKey
@@ -1448,8 +1799,33 @@
    if(project){
       const isSandbox=project.kind==='sandbox'
       if(!$('projectName').hidden)$('projectName').textContent=project.name
-      $('projectRoot').textContent=isSandbox?'Temporary sandbox · Not saved to a folder':project.root
-      $('projectRoot').title=project.root
+      const rootEl=$('projectRoot')
+      rootEl.textContent=isSandbox?'Temporary sandbox · Not saved to a folder':project.root
+      const rootTip=(isSandbox?'Open sandbox folder in File Explorer · ':'Open folder in File Explorer · ')+project.root
+      rootEl.title=rootTip
+      rootEl.classList.add('projectRootLink')
+      rootEl.setAttribute('role','button')
+      rootEl.setAttribute('tabindex','0')
+      rootEl.setAttribute('aria-label',rootTip)
+      if(!rootEl.dataset.openFolderBound){
+        rootEl.dataset.openFolderBound='1'
+        const openProjectFolder=async()=>{
+          if(!selected||!project)return
+          rootEl.dataset.opening='1'
+          setTimeout(()=>{delete rootEl.dataset.opening},260)
+          try{
+            await ask('open_folder',{id:selected})
+            toast('Opened folder in File Explorer')
+          }catch(e){failure(e)}
+        }
+        rootEl.addEventListener('click',openProjectFolder)
+        rootEl.addEventListener('keydown',e=>{
+          if(e.key==='Enter'||e.key===' '){
+            e.preventDefault()
+            openProjectFolder()
+          }
+        })
+      }
       if($('sandboxBadge'))$('sandboxBadge').hidden=!isSandbox
       if($('promoteQuick'))$('promoteQuick').hidden=!isSandbox
       const activeTh=(project.threads||[]).find(t=>t.id===project.activeThreadId)
@@ -1460,8 +1836,8 @@
       window.warpDraftEvent?.(selected,project.turns?.at(-1),project.changes)
       if(lastRevision!==project.revision||active||was){
         renderTurns()
-        if(!active&&was===selected&&project.changes.length&&!mobile()&&$('goalPanel').hidden&&$('studio').hidden)showPanel('changes')
-        else if(!$('inspector').hidden&&lastRevision!==project.revision)showPanel(tab)
+        if(!active&&was===selected&&project.changes.length&&!mobile()&&!isDrawerOpen($('goalPanel'))&&$('studio').hidden)showPanel('changes')
+        else if(isDrawerOpen($('inspector'))&&lastRevision!==project.revision)showPanel(tab)
         lastRevision=project.revision
       }
       window.warpWorkExtras?.setProject?.(project,active)
@@ -1899,11 +2275,11 @@
    }
  }
  function showPanel(which){
-   hideGoal()
+   hideGoal(true)
    viewID++
    tab=which;preview=null
    $('filePreview').hidden=true
-   $('inspector').hidden=false
+   animateOpenDrawer($('inspector'))
    $('fileList').classList.toggle('selected',tab==='files')
    $('changeList').classList.toggle('selected',tab==='changes')
    $('changeList').textContent='Changes · '+project.changes.length
@@ -1923,7 +2299,7 @@
  $('inspectFiles').onclick=()=>showPanel(project.changes.length||project.invalid?'changes':'files')
  $('fileList').onclick=()=>showPanel('files')
  $('changeList').onclick=()=>showPanel('changes')
- $('closeInspector').onclick=hidePanel
+ $('closeInspector').onclick=()=>hidePanel()
  // A docked file list becomes a full overlay when the browser is narrowed.
  matchMedia('(max-width:1120px)').addEventListener('change',e=>{
    if(e.matches&&mode)hidePanel()
@@ -1963,10 +2339,10 @@
    if($('goalCritic').checked)$('goalAutoApply').checked=false
  }
  function openGoalPanel(editMode=false){
-   hidePanel()
+   hidePanel(true)
    goalEditing=editMode||!goal
    if(goalEditing)populateGoalForm(goal)
-   $('goalPanel').hidden=false
+   animateOpenDrawer($('goalPanel'))
    updateGoalUi()
  }
  function updateGoalUi(){
@@ -2128,9 +2504,9 @@
    }catch(e){failure(e)}
    finally{waiting=false;controls()}
  }
- $('goalOpen').onclick=()=>$('goalPanel').hidden?openGoalPanel(false):hideGoal()
+ $('goalOpen').onclick=()=>($('goalPanel').hidden||$('goalPanel').dataset.closing==='true')?openGoalPanel(false):hideGoal()
  $('goalBannerMap').onclick=()=>openGoalPanel(false)
- $('closeGoal').onclick=hideGoal
+ $('closeGoal').onclick=()=>hideGoal()
  $('goalTabMapBtn').onclick=()=>setGoalTab('map')
  $('goalTabNotesBtn').onclick=()=>setGoalTab('notes')
  $('goalTabJournalBtn').onclick=()=>setGoalTab('journal')
@@ -2241,7 +2617,8 @@
        source=await res.text()
      }
      if(!mode||id!==selected||stamp!==viewID||artifact!==previous)return
-     hidePanel()
+     hidePanel(true)
+     cancelStudioClose()
      openStudio(type,source,['html','image'].includes(type)||window.warpStudio?url:null,rel)
      $('filename').value=rel.split('/').at(-1)
      sessionStorage.setItem('warpPreview-'+id,rel)

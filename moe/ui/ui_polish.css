@@ -1,0 +1,953 @@
+/* WarpDrive61 — UI/UX Craft & Micro-Interaction Polish
+ * Peak tactile, editorial polish across Chat & Work modes and all 6 palettes
+ * (dark: mint, iris, ember; light: paper, sage, clay).
+ * Zero external dependencies. Respects prefers-reduced-motion.
+ */
+
+/* ── 1. Tactile Composer Craft (Chat #composer & Work #workComposer) ── */
+#composer,
+#workComposer {
+  position: relative;
+  border: 1px solid color-mix(in srgb, var(--theme-line, var(--line, #364049)) 92%, transparent);
+  background: var(--raised, var(--theme-panel, #191e25));
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, #ffffff 7%, transparent),
+    0 1px 2px color-mix(in srgb, #000000 18%, transparent),
+    0 10px 28px color-mix(in srgb, #000000 16%, transparent);
+  transition: border-color 160ms ease, box-shadow 180ms ease, background-color 180ms ease;
+}
+
+#composer:focus-within,
+#workComposer:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--theme-line, var(--line, #364049)));
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, #ffffff 9%, transparent),
+    0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent),
+    0 12px 32px color-mix(in srgb, #000000 20%, transparent);
+}
+
+/* Grounded, consistent composer tool buttons */
+#composer .tools :is(#attach, #reason, #chatToolsBtn, #chatSettingsButton, #chatPresetBtn),
+#workComposer .workTools :is(#workAttach, #workToolsButton, #workLevel, #taskSettings, #workKind, #workSteer) {
+  transition:
+    background-color 140ms ease,
+    color 140ms ease,
+    border-color 140ms ease,
+    transform 90ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+#composer .tools :is(#attach, #reason, #chatToolsBtn, #chatSettingsButton):hover:not(:disabled),
+#workComposer .workTools :is(#workAttach, #workToolsButton, #workLevel, #taskSettings, #workKind):hover:not(:disabled) {
+  background: color-mix(in srgb, var(--theme-ink, var(--ink, #f2f4f6)) 7%, transparent);
+  color: var(--theme-ink, var(--ink, #f2f4f6));
+}
+
+#composer .tools :is(#attach, #reason, #chatToolsBtn, #chatSettingsButton, #send):active:not(:disabled),
+#workComposer .workTools :is(#workAttach, #workToolsButton, #workLevel, #taskSettings, #workSteer, #workSend):active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+#composer .tools #send,
+#workComposer .workTools #workSend {
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, #ffffff 28%, transparent),
+    0 2px 6px color-mix(in srgb, var(--accent) 22%, transparent);
+  transition:
+    background-color 140ms ease,
+    filter 140ms ease,
+    box-shadow 140ms ease,
+    transform 90ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+#composer .tools #send:hover:not(:disabled),
+#workComposer .workTools #workSend:hover:not(:disabled):not(.stop) {
+  filter: brightness(1.06);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, #ffffff 34%, transparent),
+    0 4px 12px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+#composer .tools #attach,
+#composer .tools #chatToolsBtn {
+  height: 36px;
+  min-width: 36px;
+  border-radius: 10px;
+}
+
+#composer .tools #reason,
+#composer .tools #chatSettingsButton {
+  height: 36px;
+  border-radius: 10px;
+}
+
+/* Tactile press across primary / secondary UI buttons */
+#newChat:active:not(:disabled),
+#projects .pick:active:not(:disabled),
+#suggestions button:active:not(:disabled),
+#modes button:active:not(:disabled),
+#jump:active:not(:disabled),
+.block button:active:not(:disabled),
+.actions button:active:not(:disabled),
+.userActions button:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+#workLatest:active:not(:disabled) {
+  transform: translateX(-50%) scale(0.97);
+}
+
+/* ── 2. Editorial Message & Code Block Craft ── */
+.user {
+  border: 1px solid color-mix(in srgb, var(--theme-line, var(--line, #292e35)) 75%, transparent);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, #ffffff 5%, transparent),
+    0 1px 3px color-mix(in srgb, #000000 10%, transparent);
+}
+
+.answer,
+#workTurns .result {
+  text-rendering: optimizeLegibility;
+}
+
+/* Code blocks (.block) */
+.block {
+  border: 1px solid color-mix(in srgb, var(--theme-line, var(--line, #292e35)) 90%, transparent);
+  border-radius: 12px;
+  background: var(--theme-rail, #0b0f14);
+  box-shadow: 0 2px 10px color-mix(in srgb, #000000 12%, transparent);
+  transition: border-color 150ms ease;
+}
+
+.block:hover {
+  border-color: color-mix(in srgb, var(--theme-line, var(--line, #292e35)) 65%, var(--theme-muted, var(--muted, #969da8)) 35%);
+}
+
+.block > div {
+  background: color-mix(in srgb, var(--raised, var(--theme-panel, #1c2229)) 86%, transparent);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border-bottom: 1px solid color-mix(in srgb, var(--theme-line, var(--line, #292e35)) 78%, transparent);
+  min-height: 36px;
+}
+
+.block pre,
+pre,
+code {
+  font-variant-ligatures: contextual;
+  -webkit-font-smoothing: antialiased;
+}
+
+.block pre {
+  background: var(--theme-rail, #0b0f14);
+}
+
+/* Inline code chip contrast & crispness */
+:is(.answer, .markdown, #workTurns .result, .user) :not(pre) > code {
+  border: 1px solid color-mix(in srgb, var(--theme-line, var(--line, #292e35)) 70%, transparent);
+  background: color-mix(in srgb, var(--hover, #262d36) 88%, var(--theme-panel, #181c22) 12%);
+  padding: 1px 5px;
+  font-size: 0.9em;
+  border-radius: 5px;
+}
+
+/* Editorial blockquotes */
+:is(.answer, .markdown, #workTurns .result) blockquote {
+  margin: 12px 0;
+  padding: 8px 14px 8px 16px;
+  border-left: 3px solid color-mix(in srgb, var(--accent) 68%, var(--theme-line, var(--line, #292e35)));
+  background: color-mix(in srgb, var(--theme-ink, var(--ink, #f2f4f6)) 3%, transparent);
+  border-radius: 0 8px 8px 0;
+  color: var(--theme-muted, var(--muted, #a6b8ca));
+}
+
+:is(.answer, .markdown, #workTurns .result) blockquote > :first-child {
+  margin-top: 0;
+}
+
+:is(.answer, .markdown, #workTurns .result) blockquote > :last-child {
+  margin-bottom: 0;
+}
+
+/* Crisp Markdown tables with subtle zebra striping & row hover */
+:is(.answer, .markdown, #workTurns .result) table {
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid color-mix(in srgb, var(--theme-line, var(--line, #292e35)) 85%, transparent);
+  border-radius: 10px;
+  overflow: auto;
+  margin: 12px 0;
+}
+
+:is(.answer, .markdown, #workTurns .result) th {
+  background: color-mix(in srgb, var(--raised, var(--hover, #202934)) 90%, var(--theme-rail, #0c0e12) 10%);
+  font-weight: 600;
+  border-bottom: 1px solid var(--theme-line, var(--line, #35404c));
+}
+
+:is(.answer, .markdown, #workTurns .result) :is(th, td) {
+  padding: 8px 12px;
+  border-right: 1px solid color-mix(in srgb, var(--theme-line, var(--line, #292e35)) 55%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--theme-line, var(--line, #292e35)) 55%, transparent);
+}
+
+:is(.answer, .markdown, #workTurns .result) :is(th, td):last-child {
+  border-right: 0;
+}
+
+:is(.answer, .markdown, #workTurns .result) tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+:is(.answer, .markdown, #workTurns .result) tbody tr:nth-child(even) {
+  background: color-mix(in srgb, var(--theme-ink, var(--ink, #f2f4f6)) 2.4%, transparent);
+}
+
+:is(.answer, .markdown, #workTurns .result) tbody tr:hover {
+  background: color-mix(in srgb, var(--accent) 5.5%, transparent);
+}
+
+/* Subtle reasoning disclosure polish */
+.thought summary,
+#workTurns details.piThought summary {
+  border-radius: 8px;
+}
+
+/* Refined scrollbars across primary scroll containers */
+:is(#feed, #workFeed, #history, #sessionList, pre) {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--theme-muted, var(--muted, #969da8)) 28%, transparent) transparent;
+}
+
+:is(#feed, #workFeed, #history, #sessionList, pre):hover {
+  scrollbar-color: color-mix(in srgb, var(--theme-muted, var(--muted, #969da8)) 48%, transparent) transparent;
+}
+
+:is(#feed, #workFeed, #history, #sessionList, pre)::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+:is(#feed, #workFeed, #history, #sessionList, pre)::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+:is(#feed, #workFeed, #history, #sessionList, pre)::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--theme-muted, var(--muted, #969da8)) 28%, transparent);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+:is(#feed, #workFeed, #history, #sessionList, pre)::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--theme-muted, var(--muted, #969da8)) 52%, transparent);
+  background-clip: content-box;
+}
+
+/* ── 3. Header & Status Telemetry Craft ── */
+main > header {
+  position: relative;
+  border-bottom: 1px solid transparent;
+  background: var(--theme-base, #101318);
+  transition: border-color 180ms ease, box-shadow 200ms ease, background-color 180ms ease;
+  z-index: 3;
+}
+
+main > header[data-scrolled="true"] {
+  border-bottom-color: color-mix(in srgb, var(--theme-line, var(--line, #292e35)) 82%, transparent);
+  box-shadow: 0 4px 16px color-mix(in srgb, #000000 10%, transparent);
+}
+
+/* Optical baseline harmony for header switcher, engine chip, and telemetry capsule */
+main > header #modes {
+  height: 36px;
+  align-items: center;
+  box-sizing: border-box;
+}
+
+main > header #modes button {
+  height: 28px;
+  padding-block: 0;
+  line-height: 1;
+}
+
+main > header #engineOpen,
+main > header #prefs,
+main > header #chatMoveToProject,
+main > header #projectBar .barIconBtn {
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Unified hardware-telemetry capsule for #status + #speedBadge */
+#status:not(.tracking) {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--theme-line, var(--line, #292e35)) 80%, transparent);
+  background: color-mix(in srgb, var(--theme-rail, #0c0e12) 72%, var(--raised, var(--theme-panel, #181c22)) 28%);
+  font-variant-numeric: tabular-nums;
+  gap: 7px;
+  line-height: 1;
+  transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease;
+}
+
+#status:not(.tracking):hover {
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--theme-line, var(--line, #292e35)));
+  background: color-mix(in srgb, var(--raised, var(--theme-panel, #181c22)) 90%, transparent);
+  color: var(--theme-ink, var(--ink, #f2f4f6));
+}
+
+#status #state {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+#status #speedBadge {
+  font: 500 11.5px/1 var(--mono, Consolas, monospace);
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+  white-space: nowrap;
+  padding-left: 7px;
+  border-left: 1px solid color-mix(in srgb, var(--theme-line, var(--line, #292e35)) 85%, transparent);
+}
+
+/* When Work mode hides #state, remove the redundant left divider on #speedBadge */
+.working #status #speedBadge {
+  padding-left: 0;
+  border-left: 0;
+}
+
+.working #status:not(.tracking):not(:has(#speedBadge:not([hidden]))) {
+  width: 30px;
+  padding: 0;
+}
+
+/* Keep Chat/Work docks and floating jump pills cleanly above scrolled code-block stacking contexts */
+#dock,
+#workDock {
+  position: relative;
+  z-index: 4;
+}
+
+#jump,
+#workLatest {
+  z-index: 6;
+}
+
+/* Smooth #jump ("↓ Latest") pill elevation */
+#jump {
+  background: color-mix(in srgb, var(--raised, #222831) 88%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid color-mix(in srgb, var(--theme-line, var(--line, #48515d)) 92%, transparent);
+  color: var(--theme-ink, var(--ink, #f2f4f6));
+  font-size: 12.5px;
+  font-weight: 550;
+  padding: 6px 13px;
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, #ffffff 8%, transparent),
+    0 6px 20px color-mix(in srgb, #000000 22%, transparent);
+  transition: transform 140ms ease, border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+#jump:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  transform: translateY(-1px);
+}
+
+#workLatest {
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  transition: transform 140ms ease, border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+#workLatest:hover {
+  border-color: var(--accent);
+  transform: translateX(-50%) translateY(-1px);
+}
+
+/* ── 4. Sidebar & Navigation Hierarchy ── */
+#history h3,
+.projectGroupHead {
+  font: 600 10.5px/1.2 var(--mono, Consolas, monospace);
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--theme-muted, var(--muted, #858f9e));
+  margin: 14px 0 5px;
+  padding: 0 11px;
+}
+
+#history h3:first-child {
+  margin-top: 4px;
+}
+
+.historyItem,
+#sessionList .projectLine > .projectMain,
+.threadItem {
+  position: relative;
+  transition: background-color 130ms ease, color 130ms ease;
+}
+
+.historyItem.active,
+.threadItem.active {
+  background: color-mix(in srgb, var(--selected, var(--raised, #20252d)) 72%, var(--raised, #20252d) 28%);
+}
+
+#sessionList .projectLine > .projectMain.chosen {
+  background: transparent;
+}
+
+#sessionList .projectLine:not(:has(.threadItem.active)) > .projectMain.chosen,
+#sessionList .projectLine.chosen:not(:has(.threadItem.active)) > .projectMain {
+  background: color-mix(in srgb, var(--selected, var(--raised, #20252d)) 72%, var(--raised, #20252d) 28%);
+}
+
+/* Active chat indicator bar (Chat history only; Work sidebar stays calm with zero neon bars) */
+.historyItem.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--accent);
+  pointer-events: none;
+  z-index: 1;
+}
+
+/* Remove all left vertical neon bars from Work projects and threads */
+#sessionList .projectLine::before,
+#sessionList .projectLine.chosen::before,
+#sessionList .projectLine > .projectMain.chosen::before,
+#sessionList .projectLine:not(:has(.threadItem.active)) > .projectMain.chosen::before,
+#sessionList .projectLine.chosen:not(:has(.threadItem.active)) > .projectMain::before,
+#sessionList > button.chosen::before,
+#sessionList .threadItem.active::before,
+.threadItem.active::before {
+  content: none !important;
+  display: none !important;
+}
+
+/* Prevent accent bar overlap on active chat item; keep Work project & thread alignment identical */
+.historyItem.active > button:first-child {
+  padding-left: 14px;
+}
+
+#sessionList .projectLine:not(:has(.threadItem.active)) > .projectMain.chosen,
+#sessionList .projectLine.chosen:not(:has(.threadItem.active)) > .projectMain {
+  padding-left: 8px !important;
+}
+
+#sessionList .threadItem.active .threadMain,
+.threadItem.active > .threadMain {
+  padding-left: 8px !important;
+}
+
+.historyItem:not(.active):hover,
+#sessionList .projectLine > .projectMain:not(.chosen):hover,
+#sessionList .projectLine:has(.threadItem.active) > .projectMain:hover,
+.threadItem:not(.active):hover {
+  background: color-mix(in srgb, var(--theme-ink, var(--ink, #f2f4f6)) 5%, transparent);
+}
+
+#sessionList .projectMain .projectMainTitle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+#sessionList .projectMain .projectMainTitle b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#sessionList .projectMain .projectGlyph {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--theme-muted, var(--muted, #858f9e));
+  opacity: 0.85;
+  transition: color 130ms ease, opacity 130ms ease;
+}
+
+#sessionList .projectMain.chosen .projectGlyph,
+#sessionList .projectMain:hover .projectGlyph {
+  color: var(--accent);
+  opacity: 1;
+}
+
+/* ── 4b. Clickable Project Root Link ── */
+#projectBar #projectRoot.projectRootLink {
+  display: inline-block;
+  position: relative;
+  width: fit-content;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  border-radius: 4px;
+  padding-right: 14px;
+  transition: color 140ms ease, opacity 120ms ease;
+}
+
+#projectBar #projectRoot.projectRootLink::after {
+  content: "";
+  position: absolute;
+  right: 1px;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  opacity: 0;
+  transform: translate(-2px, calc(-50% + 1px));
+  background-color: var(--accent);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M3.5 8.5 8.5 3.5M4.5 3.5h4v4' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M3.5 8.5 8.5 3.5M4.5 3.5h4v4' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat;
+  pointer-events: none;
+  transition: opacity 150ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+#projectBar #projectRoot.projectRootLink:hover,
+#projectBar #projectRoot.projectRootLink:focus-visible {
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  text-underline-offset: 2px;
+  outline: none;
+}
+
+#projectBar #projectRoot.projectRootLink:hover::after,
+#projectBar #projectRoot.projectRootLink:focus-visible::after {
+  opacity: 1;
+  transform: translate(0, -50%);
+}
+
+#projectBar #projectRoot.projectRootLink:focus-visible {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+#projectBar #projectRoot.projectRootLink[data-opening="1"],
+#projectBar #projectRoot.projectRootLink:active {
+  opacity: 0.65;
+}
+
+/* ── 4c. Smooth Drawer & Live Preview Animations ── */
+@keyframes warpDrawerIn {
+  from {
+    opacity: 0;
+    transform: translateX(26px) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes warpDrawerOut {
+  from {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(24px) scale(0.992);
+  }
+}
+
+@keyframes warpStudioIn {
+  from {
+    opacity: 0;
+    transform: translateX(30px) scale(0.994);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes warpStudioOut {
+  from {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(28px) scale(0.994);
+  }
+}
+
+body.canvas {
+  overflow-x: clip;
+}
+
+#workApp {
+  overflow-x: clip;
+}
+
+#goalPanel:not([hidden]):not([data-closing="true"]),
+#inspector:not([hidden]):not([data-closing="true"]) {
+  transform-origin: right center;
+  box-shadow: -14px 0 36px color-mix(in srgb, #000000 18%, transparent);
+  animation: warpDrawerIn 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+#goalPanel[data-closing="true"],
+#inspector[data-closing="true"] {
+  transform-origin: right center;
+  pointer-events: none !important;
+  animation: warpDrawerOut 160ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+#studio:not([hidden]):not([data-closing="true"]) {
+  transform-origin: right center;
+  box-shadow: -14px 0 40px color-mix(in srgb, #000000 22%, transparent);
+  animation: warpStudioIn 250ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+#studio[data-closing="true"] {
+  transform-origin: right center;
+  pointer-events: none !important;
+  animation: warpStudioOut 160ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+/* ── 4d. Focus Mode (Zen) Centering & Exit Button Polish ── */
+body.empty.zen #dock {
+  margin-top: auto !important;
+  margin-bottom: auto !important;
+  padding-top: 64px;
+  padding-bottom: 64px;
+}
+
+body.zen main > #feed,
+body.zen #workFeed {
+  padding-top: 52px;
+}
+
+#zenExit {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--theme-line, var(--line, #292e35)) 88%, transparent);
+  background: color-mix(in srgb, var(--raised, var(--theme-panel, #181c22)) 84%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: var(--theme-ink, var(--ink, #f2f4f6));
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1;
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, #ffffff 8%, transparent),
+    0 6px 18px color-mix(in srgb, #000000 20%, transparent);
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease, transform 90ms ease;
+}
+
+body.zen #zenExit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+#zenExit:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--raised, var(--theme-panel, #181c22)) 94%, transparent);
+}
+
+#zenExit:active {
+  transform: scale(0.97);
+}
+
+/* ── 5. Popover, Dropdown & Toast Elevation ── */
+.composerMenu,
+#mentionMenu,
+#threadPickerMenu,
+#skillMenu,
+#chatSlashMenu,
+#threadMentionMenu,
+#runInfo {
+  background: color-mix(in srgb, var(--raised, var(--theme-panel, #20262e)) 90%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid color-mix(in srgb, var(--theme-line, var(--line, #38424e)) 92%, transparent);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, #ffffff 8%, transparent),
+    0 12px 36px color-mix(in srgb, #000000 32%, transparent),
+    0 2px 8px color-mix(in srgb, #000000 18%, transparent);
+}
+
+:is(.composerMenu, #mentionMenu, #threadPickerMenu, #skillMenu, #chatSlashMenu, #threadMentionMenu) button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  background: var(--selected, var(--hover, #2b343d));
+}
+
+/* Crisp elevated toast pill (#notice and subtle polish toast) */
+#notice,
+#warpPolishToast {
+  background: color-mix(in srgb, var(--raised, var(--theme-panel, #20262e)) 94%, transparent);
+  color: var(--theme-ink, var(--ink, #f2f4f6));
+  border: 1px solid color-mix(in srgb, var(--theme-line, var(--line, #38424e)) 95%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, #ffffff 8%, transparent),
+    0 10px 28px color-mix(in srgb, #000000 28%, transparent);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+#warpPolishToast {
+  position: fixed;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%) translateY(6px);
+  padding: 8px 15px;
+  border-radius: 999px;
+  z-index: 95;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 150ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+
+#warpPolishToast[data-open="true"] {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+
+#warpPolishToast::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+
+/* ── 6. Instant "Copied ✓" Tactile Micro-Feedback ── */
+@keyframes warpCopyPop {
+  0% { transform: scale(0.92); }
+  55% { transform: scale(1.04); }
+  100% { transform: scale(1); }
+}
+
+@keyframes warpCopiedBadgeIn {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) translateY(4px) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0) scale(1);
+  }
+}
+
+button[data-copied="1"] {
+  position: relative;
+  color: var(--accent) !important;
+  background: var(--selected, #15342f) !important;
+  border-color: var(--edge, color-mix(in srgb, var(--accent) 45%, transparent)) !important;
+  animation: warpCopyPop 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Text copy buttons (e.g. .copyCode "Copy") show crisp inline check without altering textContent */
+button[data-copied="1"][data-copied-kind="text"]::after {
+  content: "✓";
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--accent);
+  margin-left: 2px;
+}
+
+/* Icon-only copy buttons show a crisp floating "Copied ✓" micro-pill */
+button[data-copied="1"][data-copied-kind="icon"]::after {
+  content: "Copied ✓";
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 6px);
+  transform: translateX(-50%);
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--raised, var(--theme-panel, #20262e));
+  border: 1px solid var(--edge, var(--theme-line, #38424e));
+  color: var(--accent);
+  font: 600 11px/1.25 'Segoe UI', system-ui, sans-serif;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 40;
+  box-shadow: 0 6px 18px color-mix(in srgb, #000000 24%, transparent);
+  animation: warpCopiedBadgeIn 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* ── 7. Light-Theme Contrast Hardening (paper, sage, clay) ── */
+:root[data-theme]:is([data-theme="paper"], [data-theme="sage"], [data-theme="clay"]) {
+  --polish-shadow-ink: color-mix(in srgb, var(--theme-ink, #19293d) 12%, transparent);
+  --polish-shadow-soft: color-mix(in srgb, var(--theme-ink, #19293d) 7%, transparent);
+}
+
+:root[data-theme]:is([data-theme="paper"], [data-theme="sage"], [data-theme="clay"]) :is(#composer, #workComposer) {
+  border-color: color-mix(in srgb, var(--theme-line) 100%, var(--theme-ink) 8%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    0 1px 2px var(--polish-shadow-soft),
+    0 10px 26px var(--polish-shadow-soft);
+}
+
+:root[data-theme]:is([data-theme="paper"], [data-theme="sage"], [data-theme="clay"]) :is(#composer, #workComposer):focus-within {
+  border-color: color-mix(in srgb, var(--accent) 62%, var(--theme-line));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent),
+    0 10px 26px var(--polish-shadow-ink);
+}
+
+:root[data-theme]:is([data-theme="paper"], [data-theme="sage"], [data-theme="clay"]) main > header[data-scrolled="true"] {
+  box-shadow: 0 4px 14px var(--polish-shadow-soft);
+}
+
+:root[data-theme]:is([data-theme="paper"], [data-theme="sage"], [data-theme="clay"]) .user {
+  background: color-mix(in srgb, var(--hover) 72%, var(--panel) 28%);
+  border-color: color-mix(in srgb, var(--theme-line) 95%, var(--theme-ink) 5%);
+  box-shadow: 0 1px 2px var(--polish-shadow-soft);
+}
+
+:root[data-theme]:is([data-theme="paper"], [data-theme="sage"], [data-theme="clay"]) .block {
+  border-color: color-mix(in srgb, var(--theme-line) 96%, var(--theme-ink) 6%);
+  box-shadow: 0 2px 8px var(--polish-shadow-soft);
+}
+
+:root[data-theme]:is([data-theme="paper"], [data-theme="sage"], [data-theme="clay"]) .block > div {
+  background: color-mix(in srgb, var(--raised) 82%, var(--theme-rail) 18%);
+  color: color-mix(in srgb, var(--theme-ink) 80%, var(--theme-muted) 20%);
+}
+
+:root[data-theme]:is([data-theme="paper"], [data-theme="sage"], [data-theme="clay"]) :is(.answer, .markdown, #workTurns .result, .user) :not(pre) > code {
+  background: color-mix(in srgb, var(--hover) 82%, var(--theme-line) 18%);
+  border-color: color-mix(in srgb, var(--theme-line) 85%, transparent);
+  color: color-mix(in srgb, var(--accent) 88%, var(--theme-ink) 12%);
+}
+
+:root[data-theme]:is([data-theme="paper"], [data-theme="sage"], [data-theme="clay"]) :is(#workHint, #note, .thought summary, #workTurns details.piThought summary, #history h3, .projectGroupHead) {
+  opacity: 1;
+  color: color-mix(in srgb, var(--theme-muted) 92%, var(--theme-ink) 8%);
+}
+
+:root[data-theme]:is([data-theme="paper"], [data-theme="sage"], [data-theme="clay"]) #status:not(.tracking) {
+  background: color-mix(in srgb, var(--raised) 84%, var(--theme-rail) 16%);
+  border-color: color-mix(in srgb, var(--theme-line) 95%, var(--theme-ink) 5%);
+  color: color-mix(in srgb, var(--theme-ink) 82%, var(--theme-muted) 18%);
+}
+
+:root[data-theme]:is([data-theme="paper"], [data-theme="sage"], [data-theme="clay"]) :is(.composerMenu, #mentionMenu, #threadPickerMenu, #skillMenu, #chatSlashMenu, #threadMentionMenu, #runInfo, #notice, #warpPolishToast) {
+  background: color-mix(in srgb, var(--raised) 92%, transparent);
+  border-color: color-mix(in srgb, var(--theme-line) 96%, var(--theme-ink) 6%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.8),
+    0 12px 34px var(--polish-shadow-ink),
+    0 2px 6px var(--polish-shadow-soft);
+}
+
+:root[data-theme]:is([data-theme="paper"], [data-theme="sage"], [data-theme="clay"]) :is(#jump, #zenExit) {
+  background: color-mix(in srgb, var(--raised) 92%, transparent);
+  border-color: color-mix(in srgb, var(--theme-line) 96%, var(--theme-ink) 6%);
+  box-shadow: 0 6px 18px var(--polish-shadow-ink);
+}
+
+/* Fix hardcoded pastel danger text on Stop server button in light themes */
+:root[data-theme]:is([data-theme="paper"], [data-theme="sage"], [data-theme="clay"]) #off {
+  color: var(--danger, #ae263c) !important;
+}
+
+/* Ensure subtle highlight on active mode switcher pill in light themes */
+:root[data-theme]:is([data-theme="paper"], [data-theme="sage"], [data-theme="clay"]) #modePill {
+  background: var(--raised);
+  box-shadow:
+    0 1px 3px var(--polish-shadow-ink),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+:root[data-theme]:is([data-theme="paper"], [data-theme="sage"], [data-theme="clay"]) :is(#goalPanel, #inspector, #studio):not([hidden]) {
+  box-shadow: -12px 0 32px var(--polish-shadow-ink);
+}
+
+/* ── 8. Reduced-Motion & Responsive Integrity ── */
+@media (prefers-reduced-motion: reduce) {
+  #composer,
+  #workComposer,
+  #composer .tools button,
+  #workComposer .workTools button,
+  main > header,
+  #status,
+  #jump,
+  #zenExit,
+  #warpPolishToast,
+  .historyItem,
+  #sessionList .projectLine > .projectMain,
+  #sessionList .projectMain .projectGlyph,
+  #projectBar #projectRoot.projectRootLink,
+  #projectBar #projectRoot.projectRootLink::after,
+  .threadItem,
+  .block {
+    transition: none !important;
+  }
+
+  button[data-copied="1"],
+  button[data-copied="1"][data-copied-kind="icon"]::after,
+  #goalPanel,
+  #inspector,
+  #studio {
+    animation: none !important;
+  }
+}
+
+@media (max-width: 1099px) {
+  .working #status:not(.tracking) {
+    width: 30px;
+    padding: 0;
+  }
+}
+
+@media (max-width: 880px) {
+  #projectBar #projectRoot.projectRootLink {
+    display: none;
+  }
+}
+
+@media (max-width: 760px) {
+  #status:not(.tracking) {
+    height: 28px;
+    padding: 0 8px;
+    gap: 5px;
+  }
+
+  button[data-copied="1"][data-copied-kind="icon"]::after {
+    left: auto;
+    right: 0;
+    transform: none;
+  }
+}
+
+@media (max-width: 550px) {
+  #composer,
+  #workComposer {
+    border-radius: 16px;
+  }
+
+  main > header #modes {
+    height: 34px;
+  }
+}

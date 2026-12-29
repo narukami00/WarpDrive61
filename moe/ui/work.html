@@ -9,7 +9,7 @@
 <button id="playground"><svg viewBox="0 0 24 24"><path d="M9 3h6m-5 0v5l-5 9a2 2 0 0 0 1.7 3h10.6a2 2 0 0 0 1.7-3l-5-9V3"/></svg>New sandbox</button>
 <button class="upper" id="showRecentWork" title="Open project home">Work sessions ↗</button>
 <div id="projectFilter"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input id="projectQuery" placeholder="Search projects" aria-label="Search projects"></div><div id="sessionList"></div><p id="projectNone" hidden>No matching projects</p>
-<div id="sideNote"><strong id="piVersion">Pi</strong><small>Local files · Review before apply</small></div>
+<span id="piVersion" hidden></span>
 </div>
 <section id="workApp">
 <div id="workMain">
@@ -23,8 +23,8 @@
 <path d="m128 70-8 7 7 6m20-13 6 7-9 6m-4-16-8 19" stroke="var(--ink)" stroke-width="2.6"/>
 </svg>
 <h1>Work with Pi</h1><p>Open a trusted folder to explore code, plan changes, run live browser &amp; code tests, and review diffs.</p>
-<div><button id="pickStart" class="primary">Open folder</button> <button id="emptyStart">Start empty</button></div>
-<div id="recentWork" class="recentWork" hidden><h2>Recent projects</h2><div id="recentWorkList"></div></div><small>Pi works in a private copy. Your files change only when you apply a diff.</small>
+<div class="landingActions"><button id="pickStart" class="primary">Open folder</button><button id="emptyStart">Start empty</button></div>
+<div id="recentWork" class="recentWork" hidden><h2>Recent projects</h2><div id="recentWorkList"></div></div><small class="landingNote">Private review copy — your files change only when you apply a diff.</small>
 </div>
 <div id="workSession" hidden>
 <div id="projectBar" hidden>
@@ -81,7 +81,26 @@
 <textarea id="workPrompt" aria-label="Pi task" title="Type @ to mention a file" rows="1" maxlength="12000" placeholder="Describe a task for this folder… (type @ to mention files)"></textarea>
 <div class="workTools">
 <button type="button" id="workAttach" aria-label="Attach reference images or files" title="Attach reference images, text or code. Use @ for project files."><svg viewBox="0 0 24 24"><path d="M21 11.5 12 20.4a6.2 6.2 0 0 1-8.8-8.8L13 1.9a4.1 4.1 0 0 1 5.8 5.8l-9.7 9.7a2 2 0 1 1-2.9-2.9L15 5.8"/></svg></button>
-<select id="workKind" aria-label="Pi permissions"><option value="plan">Plan</option><option value="build">Build</option></select>
+<div class="workKindWrap">
+<select id="workKind" aria-label="Pi permissions" tabindex="-1"><option value="plan">Plan</option><option value="build">Build</option></select>
+<button type="button" id="workKindBtn" class="trayButton workKindBtn" popovertarget="workKindMenu" aria-label="Pi mode" aria-haspopup="menu" data-mode="plan">
+<svg class="workKindIcon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>
+<span class="workKindLabel">Plan</span>
+<svg class="workKindCaret" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
+</button>
+<div id="workKindMenu" popover class="composerMenu workKindMenu" role="menu" aria-label="Pi permissions">
+<button type="button" class="workKindOpt" data-mode="plan" role="menuitemradio" aria-checked="true">
+<span class="workKindOptIcon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg></span>
+<span class="workKindOptText"><strong>Plan</strong><small>Read-only · inspect &amp; architect safely</small></span>
+<svg class="workKindCheck" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+</button>
+<button type="button" class="workKindOpt" data-mode="build" role="menuitemradio" aria-checked="false">
+<span class="workKindOptIcon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m14.7 6.3 3 3-9.9 9.9-4 1 1-4zM12.5 8.5l3 3"/></svg></span>
+<span class="workKindOptText"><strong>Build</strong><small>Edit review copy · run tests &amp; verify</small></span>
+<svg class="workKindCheck" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+</button>
+</div>
+</div>
 <button type="button" class="trayButton" id="workToolsButton" aria-label="Tools" popovertarget="workToolsMenu"><svg viewBox="0 0 24 24"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"/></svg></button>
 <div id="workToolsMenu" popover class="composerMenu" aria-label="Pi tools">
 <button id="toggleDirector" type="button" class="iconToggle" aria-pressed="true" aria-label="Guided director" title="Guided Director (Auto): upfront blueprint + visual polish pass in Build (click to toggle; configure Auto / Always / Legacy in Controls)"><svg viewBox="0 0 24 24"><polygon points="12 3 21 8 12 13 3 8 12 3"/><path d="M3 13l9 5 9-5M3 18l9 5 9-5"/></svg>Guided workflow</button>

@@ -197,6 +197,7 @@ impl VerifyGraph {
         } else {
             40
         };
+        let hot_v4 = n <= 5 && std::env::var("WARP_Q4_HOT_V4").as_deref() == Ok("1");
 
         let host_pos = r.g.alloc_pinned(8);
         let host_emb = r.g.alloc_pinned(n * 2048 * 4);
@@ -443,10 +444,16 @@ impl VerifyGraph {
                 let use_hot = i >= hot_min && r.hot.is_some();
                 if use_hot {
                     let hot_tbl = r.hot.as_ref().unwrap().table_for_layer(i);
-                    let gu_kernel = if r.weights.experts[i][0].kind == 23 {
-                        "q4_hot_gu23_grp"
+                    let gu_kernel = match (hot_v4, r.weights.experts[i][0].kind == 23) {
+                        (true, true) => "q4_hot_gu23_v4",
+                        (true, false) => "q4_hot_gu12_v4",
+                        (false, true) => "q4_hot_gu23_grp",
+                        (false, false) => "q4_hot_gu12_grp",
+                    };
+                    let dn_kernel = if hot_v4 {
+                        "q4_hot_down13_v4"
                     } else {
-                        "q4_hot_gu12_grp"
+                        "q4_hot_down13_grp"
                     };
                     launch!("q4_hot_quant_rows", 8, b, 256, norm, hot_q);
                     r.g.clear(counts, 256);
@@ -489,7 +496,7 @@ impl VerifyGraph {
                         hot_h
                     );
                     launch!(
-                        "q4_hot_down13_grp",
+                        dn_kernel,
                         256,
                         max_hot_tiles,
                         128,

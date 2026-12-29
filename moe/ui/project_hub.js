@@ -2057,6 +2057,149 @@
     }
   }
 
+  /* ── 5b. Sleek Plan/Build Popover Sync & Sidebar Hash Cleanup ── */
+  const WORK_KIND_ICONS = {
+    plan: '<circle cx="12" cy="12" r="9"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/>',
+    build: '<path d="m14.7 6.3 3 3-9.9 9.9-4 1 1-4zM12.5 8.5l3 3"/>',
+  }
+
+  function initWorkKindPicker() {
+    const sel = q('workKind')
+    const btnEl = q('workKindBtn')
+    const menu = q('workKindMenu')
+    if (!sel || !btnEl || !menu || btnEl.dataset.bound === '1') return
+    btnEl.dataset.bound = '1'
+
+    const labelEl = btnEl.querySelector('.workKindLabel')
+    const iconEl = btnEl.querySelector('.workKindIcon')
+    const opts = Array.from(menu.querySelectorAll('.workKindOpt'))
+
+    const syncUI = () => {
+      const mode = sel.value === 'build' ? 'build' : 'plan'
+      btnEl.dataset.mode = mode
+      btnEl.disabled = Boolean(sel.disabled)
+      if (labelEl) labelEl.textContent = mode === 'build' ? 'Build' : 'Plan'
+      if (iconEl) iconEl.innerHTML = WORK_KIND_ICONS[mode]
+      btnEl.setAttribute('aria-label', `Pi mode: ${mode === 'build' ? 'Build' : 'Plan'}`)
+      for (const opt of opts) {
+        opt.setAttribute('aria-checked', String(opt.dataset.mode === mode))
+      }
+    }
+
+    const placeMenu = () => {
+      const r = btnEl.getBoundingClientRect()
+      const menuW = menu.offsetWidth || 268
+      const menuH = menu.offsetHeight || 120
+      const left = Math.max(12, Math.min(r.left, window.innerWidth - menuW - 12))
+      const top = Math.max(8, r.top - menuH - 10)
+      menu.style.left = left + 'px'
+      menu.style.top = top + 'px'
+    }
+
+    // Intercept programmatic .value and .disabled assignments from work.js without polling
+    const valDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')
+    if (valDesc?.get && valDesc?.set) {
+      Object.defineProperty(sel, 'value', {
+        configurable: true,
+        get() { return valDesc.get.call(this) },
+        set(v) {
+          valDesc.set.call(this, v)
+          syncUI()
+        },
+      })
+    }
+    const disDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'disabled')
+    if (disDesc?.get && disDesc?.set) {
+      Object.defineProperty(sel, 'disabled', {
+        configurable: true,
+        get() { return disDesc.get.call(this) },
+        set(v) {
+          disDesc.set.call(this, v)
+          syncUI()
+        },
+      })
+    }
+
+    sel.addEventListener('change', syncUI)
+    new MutationObserver(syncUI).observe(sel, { attributes: true, attributeFilter: ['disabled'] })
+
+    for (const opt of opts) {
+      opt.addEventListener('click', () => {
+        if (sel.disabled) return
+        const nextMode = opt.dataset.mode === 'build' ? 'build' : 'plan'
+        if (sel.value !== nextMode) {
+          sel.value = nextMode
+          sel.dispatchEvent(new Event('change', { bubbles: true }))
+        } else {
+          syncUI()
+        }
+        try { menu.hidePopover?.() } catch {}
+        btnEl.focus()
+      })
+    }
+
+    menu.addEventListener('toggle', () => {
+      if (menu.matches?.(':popover-open')) {
+        syncUI()
+        placeMenu()
+        window.addEventListener('resize', placeMenu)
+      } else {
+        window.removeEventListener('resize', placeMenu)
+      }
+    })
+
+    menu.addEventListener('keydown', (e) => {
+      const idx = opts.indexOf(document.activeElement)
+      if (e.key === 'ArrowDown') {
+        e.preventDefault()
+        opts[(idx + 1) % opts.length]?.focus()
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault()
+        opts[(idx - 1 + opts.length) % opts.length]?.focus()
+      } else if (e.key === 'Escape') {
+        e.preventDefault()
+        try { menu.hidePopover?.() } catch {}
+        btnEl.focus()
+      }
+    })
+
+    syncUI()
+  }
+
+  let sessionObserverBound = false
+  function cleanProjectSublabels() {
+    const list = q('sessionList')
+    if (!list) return
+    const smalls = list.querySelectorAll('.projectMain small')
+    for (const sm of smalls) {
+      if (sm.dataset.hashCleaned === '1') continue
+      const raw = (sm.textContent || '').trim()
+      if (/^[0-9a-f]{6,8}$/i.test(raw)) {
+        sm.hidden = true
+        sm.dataset.hashCleaned = '1'
+      } else if (/·\s*[0-9a-f]{6,8}$/i.test(raw)) {
+        sm.textContent = raw.replace(/\s*·\s*[0-9a-f]{6,8}$/i, '').trim()
+        if (!sm.textContent) sm.hidden = true
+        sm.dataset.hashCleaned = '1'
+      }
+    }
+  }
+
+  function initProjectListCleanups() {
+    if (sessionObserverBound) {
+      cleanProjectSublabels()
+      return
+    }
+    const list = q('sessionList')
+    if (!list) return
+    sessionObserverBound = true
+    cleanProjectSublabels()
+    new MutationObserver(() => cleanProjectSublabels()).observe(list, {
+      childList: true,
+      subtree: true,
+    })
+  }
+
   /* ── 6. Command Palette Integration ── */
   function registerCommands() {
     if (state.commandsRegistered) return
@@ -2116,6 +2259,8 @@
       state.initialized = true
       initFileDrop()
       injectChatMoveButton()
+      initWorkKindPicker()
+      initProjectListCleanups()
       const wp = q('workPrompt')
       if (wp) bindThreadMentions(wp)
       registerCommands()
@@ -2148,10 +2293,14 @@
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => {
       injectChatMoveButton()
+      initWorkKindPicker()
+      initProjectListCleanups()
       registerCommands()
     }, { once: true })
   } else {
     injectChatMoveButton()
+    initWorkKindPicker()
+    initProjectListCleanups()
     registerCommands()
   }
 })()

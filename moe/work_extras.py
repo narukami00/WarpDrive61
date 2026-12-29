@@ -9,6 +9,7 @@ import shutil
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 import projects
 import research_tools
@@ -19,7 +20,11 @@ MAX_SNAP_NAME = 80
 MAX_SNAP_NOTE = 240
 MAX_STEER_IMAGES = 2
 MAX_STEER_BYTES = int(1.5 * 1024 * 1024)
+MAX_DIFF_IMAGE_BYTES = 20 * 1024 * 1024
 SHOT_FILE_RE = re.compile(r"^shot-[0-9]+-[a-f0-9]{6}\.png$")
+DIFF_URL_RE = re.compile(
+    r"^/preview/([^/]+)/\.(shot|snapshots)/([A-Za-z0-9][A-Za-z0-9._-]{0,120}\.png)$"
+)
 SNAP_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,40}$")
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 JPEG_MAGIC = b"\xff\xd8\xff"
@@ -95,11 +100,69 @@ def _latest_turn_shot(project):
     return None
 
 
+def _snapshot_quality(png_bytes):
+    """Compute lightweight visual quality summary from a snapshot PNG, if possible."""
+    if not png_bytes:
+        return None
+    try:
+        import visual_review
+
+        stats = visual_review.measure(png_bytes)
+        regs = stats.get("regions") or {}
+        edge_vals = [float(r.get("edgePct", 0.0)) for r in regs.values() if isinstance(r, dict)]
+        edge_pct = round(sum(edge_vals) / len(edge_vals), 1) if edge_vals else 0.0
+        return {
+            "flatTiles": int(stats.get("flatTiles", 0)),
+            "meanLuma": round(float(stats.get("meanLuma", 0.0)), 1),
+            "edgePct": edge_pct,
+        }
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _resolve_project_image_url(project, url):
+    """Strictly resolve a /preview/<id>/.shot|snapshots/<file>.png URL inside project."""
+    raw = str(url or "").strip()
+    if not raw or "\x00" in raw or "\\" in raw:
+        raise ValueError("Invalid screenshot URL.")
+    path = unquote(urlsplit(raw).path)
+    if ".." in path or "\x00" in path or "\\" in path:
+        raise ValueError("Invalid screenshot URL path.")
+    m = DIFF_URL_RE.match(path)
+    if not m:
+        raise ValueError("Screenshot URL must point to this project's .shot or .snapshots folder.")
+    pid, bucket, filename = m.group(1), m.group(2), m.group(3)
+    expected_pid = str(project.meta.get("id") or "")
+    if not expected_pid or pid != expected_pid:
+        raise ValueError("Screenshot URL does not belong to the selected project.")
+    if ".." in filename:
+        raise ValueError("Invalid screenshot filename.")
+    base_dir = project.shots if bucket == "shot" else (project.home / "snapshots")
+    if not base_dir.is_dir():
+        raise ValueError("Screenshot directory does not exist.")
+    base_resolved = base_dir.resolve(strict=True)
+    target = (base_dir / filename).resolve(strict=True)
+    if target.parent != base_resolved or not target.is_file():
+        raise ValueError("Screenshot path escapes project directory.")
+    if target.stat().st_size > MAX_DIFF_IMAGE_BYTES:
+        raise ValueError("Screenshot exceeds maximum comparison size.")
+    return target
+
+
+def shot_diff(project, before_url, after_url):
+    """Compute quantitative visual diff metrics between two project screenshots."""
+    before_path = _resolve_project_image_url(project, before_url)
+    after_path = _resolve_project_image_url(project, after_url)
+    import visual_review
+
+    return visual_review.diff_metrics(before_path.read_bytes(), after_path.read_bytes())
+
+
 def _format_record(project, rec):
     shot_file = rec.get("shotFile") or ""
     if shot_file and (not SHOT_FILE_RE.match(shot_file) or not (project.shots / shot_file).is_file()):
         shot_file = ""
-    return {
+    out = {
         "id": rec["id"],
         "name": rec["name"],
         "note": rec.get("note", ""),
@@ -109,6 +172,14 @@ def _format_record(project, rec):
         "shotFile": shot_file,
         "shotUrl": _shot_url(project, shot_file),
     }
+    quality = rec.get("quality")
+    if isinstance(quality, dict):
+        out["quality"] = {
+            "flatTiles": int(quality.get("flatTiles", 0)),
+            "meanLuma": round(float(quality.get("meanLuma", 0.0)), 1),
+            "edgePct": round(float(quality.get("edgePct", 0.0)), 1),
+        }
+    return out
 
 
 def list_snapshots(project):
@@ -146,6 +217,7 @@ def save_snapshot(project, name, note=""):
             dest.write_bytes(data)
 
         shot_file = ""
+        quality = None
         latest_shot = _latest_turn_shot(project)
         if latest_shot is not None:
             project.shots.mkdir(parents=True, exist_ok=True)
@@ -156,6 +228,10 @@ def save_snapshot(project, name, note=""):
                     break
             if shot_file:
                 shutil.copy2(latest_shot, project.shots / shot_file)
+                try:
+                    quality = _snapshot_quality((project.shots / shot_file).read_bytes())
+                except OSError:
+                    quality = None
 
         record = {
             "id": snap_id,
@@ -166,6 +242,8 @@ def save_snapshot(project, name, note=""):
             "fileCount": len(names),
             "shotFile": shot_file,
         }
+        if quality is not None:
+            record["quality"] = quality
 
         items = _read_index(project)
         items.insert(0, record)

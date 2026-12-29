@@ -21,7 +21,11 @@
 
   const HEADER_SELECTOR = [
     '.engineTitle',
+    '#prefTitle',
     '.prefTitle',
+    '.prefHead',
+    '.dialogHead',
+    '.sheetHead',
     '.ph-head',
     '.ws-head',
     '.chat-preset-head',
@@ -107,7 +111,17 @@
   function isHeaderElement(el) {
     if (!el || el.nodeType !== 1) return false
     if (el.tagName === 'HEADER') return true
-    return el.matches(HEADER_SELECTOR)
+    if (el.matches(HEADER_SELECTOR)) return true
+    // Adopt a compact first-child header container pairing a heading with a close button
+    if (
+      (el.tagName === 'DIV' || el.tagName === 'SECTION') &&
+      el.querySelector(':scope > h1, :scope > h2, :scope > h3') &&
+      !el.querySelector('form, textarea, select, input:not([type="hidden"]), p, table') &&
+      findExistingCloseButton(el)
+    ) {
+      return true
+    }
+    return false
   }
 
   function isHiddenInput(node) {

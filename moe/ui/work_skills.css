@@ -231,45 +231,63 @@
   opacity: 0.82;
 }
 
-/* ── 3. Quiet Starter Templates strip on Work Landing (#landing) ── */
+/* ── 3. Starter Template Cards on Work Landing (#landing) ── */
 #landingTemplates {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  margin: 18px auto 0;
+  display: block;
+  width: 100%;
   max-width: 560px;
+  margin: 28px auto 0;
+  text-align: center;
 }
 
 #landingTemplates .templateStripLabel {
-  font-size: 12px;
-  color: var(--theme-muted, var(--muted, #969da8));
-  margin-right: 2px;
-  white-space: nowrap;
+  display: block;
+  font: 600 10.5px/1.2 var(--mono, ui-monospace, monospace);
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--theme-muted, var(--muted, #8e96a3));
+  margin: 0 0 11px;
+  opacity: 0.82;
+}
+
+#landingTemplates .templateGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  width: 100%;
 }
 
 #landing #landingTemplates .templateChip {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 11px;
-  border-radius: 999px;
-  border: 1px solid var(--theme-line, var(--line, #354049));
-  background: transparent;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  min-height: 62px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--theme-line, var(--line, #354049)) 88%, transparent);
+  background: color-mix(in srgb, var(--theme-panel, var(--panel, #161b22)) 78%, transparent);
   color: var(--theme-ink, var(--ink, #f2f4f6));
-  font-size: 12px;
-  font-weight: 500;
+  text-align: left;
   cursor: pointer;
-  white-space: nowrap;
-  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+  transition: border-color 0.16s ease, background 0.16s ease, transform 0.16s ease, box-shadow 0.16s ease;
 }
 
 #landing #landingTemplates .templateChip:hover:not(:disabled) {
-  border-color: var(--accent, #78f5d0);
-  color: var(--accent, #78f5d0);
-  background: color-mix(in srgb, var(--accent, #78f5d0) 8%, transparent);
+  border-color: color-mix(in srgb, var(--accent, #78f5d0) 52%, var(--theme-line, var(--line, #354049)));
+  background: color-mix(in srgb, var(--accent, #78f5d0) 6%, var(--theme-panel, var(--panel, #161b22)));
+  transform: translateY(-1px);
+  box-shadow: 0 6px 18px color-mix(in srgb, #000 16%, transparent);
+}
+
+#landing #landingTemplates .templateChip:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+#landing #landingTemplates .templateChip:focus-visible {
+  outline: 2px solid var(--accent, #78f5d0);
+  outline-offset: 2px;
 }
 
 #landing #landingTemplates .templateChip:disabled {
@@ -277,17 +295,72 @@
   cursor: wait;
 }
 
-.templateChipDot {
-  width: 5px;
-  height: 5px;
-  border-radius: 999px;
-  background: var(--theme-muted, var(--muted, #969da8));
-  opacity: 0.55;
+.templateChipIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--theme-ink, var(--ink, #fff)) 6%, transparent);
+  border: 1px solid color-mix(in srgb, var(--theme-line, var(--line, #354049)) 65%, transparent);
+  color: var(--theme-muted, var(--muted, #9aa3b0));
+  transition: color 0.16s ease, background 0.16s ease, border-color 0.16s ease;
 }
 
-#landing #landingTemplates .templateChip:hover .templateChipDot {
-  background: var(--accent, #78f5d0);
-  opacity: 1;
+.templateChipIcon svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+}
+
+#landing #landingTemplates .templateChip:hover:not(:disabled) .templateChipIcon {
+  color: var(--accent, #78f5d0);
+  background: color-mix(in srgb, var(--accent, #78f5d0) 12%, transparent);
+  border-color: color-mix(in srgb, var(--accent, #78f5d0) 32%, transparent);
+}
+
+.templateChipBody {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.templateChipTitle {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+  color: var(--theme-ink, var(--ink, #f2f4f6));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.templateChipBody::after {
+  content: attr(data-subtitle);
+  display: block;
+  margin-top: 2px;
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 1.3;
+  color: var(--theme-muted, var(--muted, #8e96a3));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 460px) {
+  #landingTemplates .templateGrid {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+  #landing #landingTemplates .templateChip {
+    min-height: 56px;
+    padding: 10px 12px;
+  }
 }
 
 /* ── 4. Skills Manager (inside #projectDrawer tab & #skillsModal fallback) ── */

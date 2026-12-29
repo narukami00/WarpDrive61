@@ -322,11 +322,24 @@ body.working #studioSendToChat {
   height: 15px;
 }
 #chatPresetMenu {
-  width: min(300px, calc(100vw - 24px));
+  box-sizing: border-box;
+  width: min(352px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  max-height: min(70dvh, 460px);
   padding: 8px;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+#chatPresetMenu:popover-open {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
 }
 #chatPresetMenu header {
   min-height: 0;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: 6px 10px;
   font-size: 13px;
   font-weight: 600;
@@ -339,11 +352,18 @@ body.working #studioSendToChat {
   display: flex;
   align-items: center;
   gap: 4px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   border-radius: 9px;
 }
-.preset-item > button.preset-select {
+.preset-item > button.preset-select,
+.preset-main {
   flex: 1;
   min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   justify-content: flex-start;
   flex-direction: column;
   align-items: flex-start;
@@ -354,13 +374,26 @@ body.working #studioSendToChat {
   color: var(--ink, #f2f4f6);
   font-size: 13px;
 }
-.preset-item > button.preset-select small {
-  font-size: 11px;
-  color: var(--theme-muted, var(--muted, #969da8));
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.preset-item > button.preset-select > span,
+.preset-name {
+  min-width: 0;
   max-width: 100%;
+  font-weight: 550;
+  line-height: 1.3;
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+.preset-item > button.preset-select small,
+.preset-desc {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--theme-muted, var(--muted, #969da8));
+  white-space: normal;
+  overflow-wrap: break-word;
 }
 .preset-item > button.preset-select[aria-pressed="true"] {
   background: var(--selected, #15342f);
@@ -387,10 +420,18 @@ body.working #studioSendToChat {
   padding-top: 8px;
   border-top: 1px solid var(--theme-line, var(--line, #292e35));
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 .preset-create .preset-new-btn {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: 7px 10px;
   font-size: 12.5px;
   font-weight: 550;
@@ -398,6 +439,9 @@ body.working #studioSendToChat {
   background: var(--soft, rgba(255, 255, 255, 0.05));
   color: var(--theme-ink, var(--ink, #f2f4f6));
   justify-content: center;
+  white-space: normal;
+  overflow-wrap: break-word;
+  text-align: center;
 }
 .preset-create .preset-new-btn:hover {
   background: var(--selected, rgba(120, 245, 208, 0.14));
@@ -483,12 +527,15 @@ body.working #studioSendToChat {
 
 /* Slash Command Palette */
 #chatSlashMenu {
+  box-sizing: border-box;
   position: absolute;
   left: 0;
   right: 0;
   bottom: calc(100% + 6px);
   z-index: 30;
+  max-width: 100%;
   max-height: 260px;
+  overflow-x: hidden;
   overflow-y: auto;
   padding: 6px;
   background: var(--raised, #20262e);
@@ -498,7 +545,10 @@ body.working #studioSendToChat {
 }
 #chatSlashMenu[hidden] { display: none !important; }
 .chat-slash-item {
+  box-sizing: border-box;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   display: flex;
   align-items: center;
   justify-content: flex-start;
@@ -516,6 +566,8 @@ body.working #studioSendToChat {
   min-width: 96px;
 }
 .chat-slash-item .slash-desc {
+  min-width: 0;
+  flex: 1 1 auto;
   font-size: 12px;
   color: var(--theme-muted, var(--muted, #969da8));
   overflow: hidden;

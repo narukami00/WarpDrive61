@@ -214,7 +214,7 @@ TEST_HTML = """<!doctype html>
 </dialog>
 
 <dialog id="preferences" aria-label="Preferences">
-  <div class="prefTitle">Preferences<button id="closePrefs" aria-label="Close preferences">✕</button></div>
+  <div id="prefTitle">Preferences<button id="closePrefs" aria-label="Close preferences">✕</button></div>
   <h3>Appearance</h3>
   <button data-target="paletteButton"><span>Color palette</span></button>
   <h3>Workspace</h3>
@@ -575,6 +575,43 @@ class TestDialogsUx(unittest.TestCase):
             # Engine dialog adopts existing .engineTitle without duplicate X buttons
             self.assertEqual(page.evaluate("() => document.querySelectorAll('#engineDialog .warp-dlg-head button').length"), 1)
 
+            # Preferences dialog adopts #prefTitle (ID, matching index.html) without duplicate empty header or X
+            self.assertEqual(page.evaluate("() => document.querySelectorAll('#preferences .warp-dlg-head').length"), 1)
+            self.assertEqual(page.evaluate("() => document.querySelectorAll('#preferences .warp-dlg-head-minimal').length"), 0)
+            self.assertEqual(page.evaluate("() => document.querySelectorAll('#preferences .warp-dlg-head button').length"), 1)
+
+            # Structural fallback adopts generic header div containing h2 + close button
+            struct_ok = page.evaluate(
+                """() => {
+                    const d = document.createElement('dialog');
+                    d.id = 'structHeadDialog';
+                    const h = document.createElement('div');
+                    h.className = 'customRow';
+                    const t = document.createElement('h2');
+                    t.textContent = 'Custom header';
+                    const x = document.createElement('button');
+                    x.type = 'button';
+                    x.setAttribute('aria-label', 'Close dialog');
+                    x.textContent = '✕';
+                    h.append(t, x);
+                    const p = document.createElement('p');
+                    p.textContent = 'Body content';
+                    d.append(h, p);
+                    document.body.append(d);
+                    d.showModal();
+                    const res = {
+                        heads: d.querySelectorAll('.warp-dlg-head').length,
+                        minimal: d.querySelectorAll('.warp-dlg-head-minimal').length,
+                        closeBtns: d.querySelectorAll('.warp-dlg-head button').length,
+                        adopted: h.classList.contains('warp-dlg-head'),
+                    };
+                    d.close();
+                    d.remove();
+                    return res;
+                }"""
+            )
+            self.assertEqual(struct_ok, {"heads": 1, "minimal": 0, "closeBtns": 1, "adopted": True})
+
             # Re-running upgradeAll / upgradeDialog is completely idempotent
             page.evaluate("() => { window.warpDialogsUx.upgradeAll(); window.warpDialogsUx.upgradeDialog(document.getElementById('piOptions')); }")
             for dlg_id in ("piOptions", "dialog", "sessionActions", "engineDialog", "paletteDialog"):
@@ -602,6 +639,329 @@ class TestDialogsUx(unittest.TestCase):
             self.assertEqual(errors, [])
         finally:
             ctx.close()
+
+    def test_real_app_popovers_and_dialogs_regression(self) -> None:
+        """Regression tests against the real assembled WarpDrive61 UI HTML (no GPU/LLM)."""
+        import sys
+        import tempfile
+
+        moe_dir = str(Path(__file__).resolve().parent)
+        if moe_dir not in sys.path:
+            sys.path.insert(0, moe_dir)
+        import server as warp_server
+
+        html = (UI_DIR / "index.html").read_text(encoding="utf8")
+        panel = (UI_DIR / "work.html").read_text(encoding="utf8")
+        css = (UI_DIR / "work.css").read_text(encoding="utf8")
+        js = (UI_DIR / "work.js").read_text(encoding="utf8").replace("__CONTROL__", "test-token")
+        js += "\n;\n" + (UI_DIR / "workspace.js").read_text(encoding="utf8")
+        js += "\n;\n" + warp_server.ui_bundle("studio")
+        css += "\n" + warp_server.ui_bundle("studio", "css")
+        for ext_name in (
+            "annotator",
+            "chat_ext",
+            "chat_visuals",
+            "work_queue_snaps",
+            "power_tools",
+            "project_hub",
+            "work_skills",
+            "dialogs_ux",
+            "shot_inspector",
+            "brand_signature",
+            "ui_polish",
+        ):
+            ext_css = UI_DIR / f"{ext_name}.css"
+            ext_js = UI_DIR / f"{ext_name}.js"
+            if ext_css.is_file():
+                css += "\n" + ext_css.read_text(encoding="utf8")
+            if ext_js.is_file():
+                js += "\n;\n" + ext_js.read_text(encoding="utf8")
+        css += "\n" + (UI_DIR / "assets/terminal.css").read_text(encoding="utf8")
+        html = html.replace("</head>", "<style>" + css + "</style></head>", 1)
+        html = html.replace(
+            "</script></body></html>",
+            "</script>" + panel + "<script>" + js + "</script></body></html>",
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app_html = Path(tmpdir) / "app.html"
+            app_html.write_text(html, encoding="utf8")
+
+            for vp_w, vp_h in ((1280, 800), (320, 640)):
+                ctx, page, errors = self._new_page("mint", width=vp_w, height=vp_h)
+                try:
+                    page.route(
+                        "**/health",
+                        lambda r: r.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body='{"status":"ready","model":"TestModel","context":32768,"nativeVision":false,"changing":false,"working":false}',
+                        ),
+                    )
+                    page.route(
+                        "**/v1/**",
+                        lambda r: r.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body='{"data":[]}',
+                        ),
+                    )
+                    page.route(
+                        "**/projects**",
+                        lambda r: r.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body='{"projects":[]}',
+                        ),
+                    )
+                    page.route(
+                        "**/studio-assets/**",
+                        lambda r: r.fulfill(
+                            status=200,
+                            content_type="application/javascript",
+                            body="",
+                        ),
+                    )
+                    page.goto(app_html.as_uri(), wait_until="domcontentloaded")
+                    page.wait_for_timeout(250)
+
+                    # 1. Preferences dialog: exactly 1 visible close button, no empty duplicate header
+                    prefs = page.evaluate(
+                        """() => {
+                            const d = document.getElementById('preferences');
+                            d.showModal();
+                            const closeBtns = [...d.querySelectorAll('button')].filter(b => {
+                                const cs = getComputedStyle(b);
+                                if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+                                return /close/i.test(b.getAttribute('aria-label') || '') ||
+                                    /^[×✕✖]$/.test((b.textContent || '').trim()) ||
+                                    b.classList.contains('warp-dlg-x') ||
+                                    b.classList.contains('warp-dlg-x-native');
+                            });
+                            const res = {
+                                heads: d.querySelectorAll('.warp-dlg-head').length,
+                                minimalHeads: d.querySelectorAll('.warp-dlg-head-minimal').length,
+                                prefTitleAdopted: document.getElementById('prefTitle').classList.contains('warp-dlg-head'),
+                                closeCount: closeBtns.length,
+                            };
+                            d.close();
+                            return res;
+                        }"""
+                    )
+                    self.assertEqual(prefs["heads"], 1, f"({vp_w}x{vp_h}) #preferences heads: {prefs}")
+                    self.assertEqual(prefs["minimalHeads"], 0, f"({vp_w}x{vp_h}) #preferences empty header: {prefs}")
+                    self.assertTrue(prefs["prefTitleAdopted"], f"({vp_w}x{vp_h}) #prefTitle not adopted: {prefs}")
+                    self.assertEqual(prefs["closeCount"], 1, f"({vp_w}x{vp_h}) #preferences close buttons: {prefs}")
+
+                    # 2. #chatPresetMenu: zero horizontal overflow & no child clipped past right border
+                    page.click("#chatPresetBtn")
+                    page.wait_for_timeout(150)
+                    preset = page.evaluate(
+                        """() => {
+                            const menu = document.getElementById('chatPresetMenu');
+                            const mr = menu.getBoundingClientRect();
+                            const overflowing = [];
+                            for (const el of menu.querySelectorAll('*')) {
+                                const er = el.getBoundingClientRect();
+                                if (er.width > 0 && er.right > mr.right + 0.5) {
+                                    overflowing.push({ tag: el.tagName, cls: el.className, over: +(er.right - mr.right).toFixed(1) });
+                                }
+                            }
+                            const descs = [...menu.querySelectorAll('.preset-select small')].map(s => getComputedStyle(s).whiteSpace);
+                            const out = {
+                                open: menu.matches(':popover-open'),
+                                scrollW: menu.scrollWidth,
+                                clientW: menu.clientWidth,
+                                overflowing,
+                                descs,
+                                count: menu.querySelectorAll('.preset-item').length,
+                            };
+                            menu.hidePopover();
+                            return out;
+                        }"""
+                    )
+                    self.assertTrue(preset["open"], f"({vp_w}x{vp_h}) #chatPresetMenu did not open")
+                    self.assertGreater(preset["count"], 0, f"({vp_w}x{vp_h}) #chatPresetMenu empty")
+                    self.assertLessEqual(
+                        preset["scrollW"],
+                        preset["clientW"],
+                        f"({vp_w}x{vp_h}) #chatPresetMenu horizontal overflow: {preset}",
+                    )
+                    self.assertEqual(
+                        preset["overflowing"],
+                        [],
+                        f"({vp_w}x{vp_h}) #chatPresetMenu children extend past right border: {preset}",
+                    )
+                    self.assertTrue(
+                        all(ws == "normal" for ws in preset["descs"]),
+                        f"({vp_w}x{vp_h}) preset descriptions should wrap: {preset['descs']}",
+                    )
+
+                    # 3. #dialog ("Chat settings") at 1280x800: 1 close button & budgetHint fully visible
+                    if vp_w == 1280 and vp_h == 800:
+                        chat_dlg = page.evaluate(
+                            """() => {
+                                document.getElementById('prefs').click();
+                                const d = document.getElementById('dialog');
+                                const body = d.querySelector('.warp-dlg-body');
+                                const foot = d.querySelector('.warp-dlg-foot');
+                                const saveBtn = foot.querySelector('button.primary');
+                                const hint = document.getElementById('budgetHint');
+                                const sysLabel = d.querySelector('label[for="sys"]');
+                                const sysInput = document.getElementById('sys');
+                                const maxLabel = d.querySelector('label[for="max"]');
+                                const maxInput = document.getElementById('max');
+                                const thinkLabel = document.getElementById('manualThinking').closest('label');
+                                const dr = d.getBoundingClientRect();
+                                const br = body.getBoundingClientRect();
+                                const fr = foot.getBoundingClientRect();
+                                const sr = saveBtn.getBoundingClientRect();
+                                const hr = hint.getBoundingClientRect();
+                                const footStyle = getComputedStyle(foot);
+                                const res = {
+                                    closeCount: d.querySelectorAll('.warp-dlg-head button').length,
+                                    hintTop: hr.top,
+                                    hintBottom: hr.bottom,
+                                    bodyTop: br.top,
+                                    bodyBottom: br.bottom,
+                                    bodyPadBottom: getComputedStyle(body).paddingBottom,
+                                    footPadBottom: parseFloat(footStyle.paddingBottom),
+                                    footPadRight: parseFloat(footStyle.paddingRight),
+                                    saveClearBottom: dr.bottom - sr.bottom,
+                                    saveClearRight: dr.right - sr.right,
+                                    sysLabelGap: sysInput.getBoundingClientRect().top - sysLabel.getBoundingClientRect().bottom,
+                                    maxLabelGap: maxInput.getBoundingClientRect().top - maxLabel.getBoundingClientRect().bottom,
+                                    thinkGapAbove: thinkLabel.getBoundingClientRect().top - maxInput.getBoundingClientRect().bottom,
+                                    hintText: hint.textContent,
+                                };
+                                d.close();
+                                return res;
+                            }"""
+                        )
+                        self.assertEqual(chat_dlg["closeCount"], 1)
+                        self.assertEqual(chat_dlg["bodyPadBottom"], "24px")
+                        self.assertGreaterEqual(chat_dlg["footPadBottom"], 16, f"footer padding-bottom too tight: {chat_dlg}")
+                        self.assertGreaterEqual(chat_dlg["footPadRight"], 20, f"footer padding-right too tight: {chat_dlg}")
+                        self.assertGreaterEqual(chat_dlg["saveClearBottom"], 16, f"Save button too close to bottom edge: {chat_dlg}")
+                        self.assertGreaterEqual(chat_dlg["saveClearRight"], 16, f"Save button too close to right edge: {chat_dlg}")
+                        self.assertGreaterEqual(chat_dlg["sysLabelGap"], 6, f"sys label-to-input gap too tight: {chat_dlg}")
+                        self.assertGreaterEqual(chat_dlg["maxLabelGap"], 6, f"max label-to-input gap too tight: {chat_dlg}")
+                        self.assertGreaterEqual(chat_dlg["thinkGapAbove"], 10, f"Enable thinking hugs input above: {chat_dlg}")
+                        self.assertIn("Up to", chat_dlg["hintText"])
+                        self.assertGreaterEqual(chat_dlg["hintTop"], chat_dlg["bodyTop"])
+                        self.assertLessEqual(
+                            chat_dlg["hintBottom"],
+                            chat_dlg["bodyBottom"] + 0.5,
+                            f"#budgetHint clipped inside #dialog at 1280x800: {chat_dlg}",
+                        )
+
+                        # 4. Empty-chat Focus mode (body.empty.zen): composer stays centered with zero overlap against #zenExit
+                        zen = page.evaluate(
+                            """() => {
+                                document.body.classList.add('empty', 'zen');
+                                const composer = document.getElementById('composer').getBoundingClientRect();
+                                const exitBtn = document.getElementById('zenExit').getBoundingClientRect();
+                                const res = {
+                                    composerTop: composer.top,
+                                    composerBottom: composer.bottom,
+                                    exitTop: exitBtn.top,
+                                    exitBottom: exitBtn.bottom,
+                                    viewportH: window.innerHeight,
+                                };
+                                document.body.classList.remove('zen');
+                                return res;
+                            }"""
+                        )
+                        self.assertGreaterEqual(
+                            zen["composerTop"],
+                            zen["exitBottom"] + 40,
+                            f"Empty focus mode #composer overlaps/crowds #zenExit: {zen}",
+                        )
+
+                        # 5. Work sidebar #sessionList has zero left vertical neon bars on chosen project or active thread
+                        sidebar_bar = page.evaluate(
+                            """() => {
+                                const list = document.getElementById('sessionList');
+                                if (!list) return null;
+                                const probe = document.createElement('div');
+                                probe.className = 'projectLine chosen';
+                                const main = document.createElement('button');
+                                main.type = 'button';
+                                main.className = 'projectMain chosen';
+                                main.textContent = 'Probe';
+                                const tl = document.createElement('div');
+                                tl.className = 'threadList';
+                                const ti = document.createElement('div');
+                                ti.className = 'threadItem active';
+                                const tm = document.createElement('button');
+                                tm.type = 'button';
+                                tm.className = 'threadMain';
+                                tm.textContent = 'Thread';
+                                ti.append(tm);
+                                tl.append(ti);
+                                probe.append(main, tl);
+                                list.append(probe);
+                                const mainBeforeWithThread = getComputedStyle(main, '::before');
+                                const tiBefore = getComputedStyle(ti, '::before');
+                                const mainContent = mainBeforeWithThread.content;
+                                const mainDisplay = mainBeforeWithThread.display;
+                                const tiContent = tiBefore.content;
+                                const tiDisplay = tiBefore.display;
+                                ti.classList.remove('active');
+                                const mainBeforeAlone = getComputedStyle(main, '::before');
+                                const mainAloneContent = mainBeforeAlone.content;
+                                const mainAloneDisplay = mainBeforeAlone.display;
+                                const chosenPadLeft = getComputedStyle(main).paddingLeft;
+                                main.classList.remove('chosen');
+                                const inactivePadLeft = getComputedStyle(main).paddingLeft;
+                                const res = {
+                                    mainContent,
+                                    mainDisplay,
+                                    mainAloneContent,
+                                    mainAloneDisplay,
+                                    tiContent,
+                                    tiDisplay,
+                                    chosenPadLeft,
+                                    inactivePadLeft,
+                                };
+                                probe.remove();
+                                return res;
+                            }"""
+                        )
+                        if sidebar_bar is not None:
+                            self.assertEqual(sidebar_bar["mainContent"], "none", f"Project neon bar still present: {sidebar_bar}")
+                            self.assertEqual(sidebar_bar["mainAloneContent"], "none", f"Standalone chosen project neon bar still present: {sidebar_bar}")
+                            self.assertEqual(sidebar_bar["tiContent"], "none", f"Thread neon bar still present: {sidebar_bar}")
+                            self.assertEqual(sidebar_bar["chosenPadLeft"], sidebar_bar["inactivePadLeft"], f"Project padding-left shifts when chosen: {sidebar_bar}")
+
+                        # Audit every single dialog in the real app for <= 1 header close button
+                        all_dlgs = page.evaluate(
+                            """() => [...document.querySelectorAll('dialog')].map(d => {
+                                const btns = [...d.querySelectorAll('button')].filter(b =>
+                                    /close/i.test(b.getAttribute('aria-label') || '') ||
+                                    /^[×✕✖]$/.test((b.textContent || '').trim()) ||
+                                    b.classList.contains('warp-dlg-x') ||
+                                    b.classList.contains('warp-dlg-x-native')
+                                );
+                                return { id: d.id, closeCount: btns.length };
+                            })"""
+                        )
+                        for entry in all_dlgs:
+                            self.assertLessEqual(
+                                entry["closeCount"],
+                                1,
+                                f"Dialog #{entry['id']} has duplicate close buttons: {entry}",
+                            )
+
+                        # Switch across all 6 dark & light themes with zero errors
+                        for theme in ("mint", "iris", "ember", "paper", "sage", "clay"):
+                            page.evaluate("(t) => { document.documentElement.dataset.theme = t; }", theme)
+                            page.evaluate("() => document.getElementById('dialog').showModal()")
+                            page.evaluate("() => document.getElementById('dialog').close()")
+
+                    self.assertEqual(errors, [], f"({vp_w}x{vp_h}) unexpected console/page errors: {errors}")
+                finally:
+                    ctx.close()
 
 
 if __name__ == "__main__":

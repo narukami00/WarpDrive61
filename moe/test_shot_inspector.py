@@ -141,7 +141,7 @@ FIXTURE_HTML = r"""<!doctype html>
     $('shotOverlay').hidden = !diff;
     $('shotDialog').querySelector('.shotSlider').hidden = !diff;
     $('shotCompare').style.setProperty('--split', $('shotSplit').value + '%');
-    $('shotOverlay').style.clipPath = 'inset(0 ' + (100 - Number($('shotSplit').value)) + '% 0 0)';
+    $('shotOverlay').style.clipPath = 'inset(0 0 0 ' + Number($('shotSplit').value) + '%)';
   };
   $('shotBefore').onchange = $('shotAfter').onchange = () => { $('shotSplit').value = '50'; window.updateCompareFixture(); };
   $('shotSplit').oninput = window.updateCompareFixture;
@@ -559,6 +559,139 @@ class TestShotInspector(unittest.TestCase):
                 self.assertEqual(errors, [], f"Errors in theme {theme}: {errors}")
             finally:
                 page.close()
+
+    def test_compare_wipe_orientation_single_mode_peek_and_hint(self) -> None:
+        page, errors = self._new_page("mint", width=1280, height=800)
+        try:
+            # Add a focusable trigger button to test focus restoration on close
+            page.evaluate(
+                """() => {
+                  const btn = document.createElement('button');
+                  btn.id = 'openTrigger';
+                  btn.textContent = 'Open shot';
+                  document.body.prepend(btn);
+                  btn.focus();
+                  window.openShotFixture(
+                    [
+                      { label: 'Before shot', url: '/img/square.png' },
+                      { label: 'After shot', url: '/img/square_alt.png' }
+                    ],
+                    0, 1, 50
+                  );
+                }"""
+            )
+            self._wait_images_loaded(page)
+
+            # 1) Compare wipe orientation at split=50: Left (0..50%) = Before, Right (50..100%) = After
+            info_50 = page.evaluate(
+                """() => {
+                  const cmp = document.getElementById('shotCompare').getBoundingClientRect();
+                  const ov = document.getElementById('shotOverlay');
+                  const handle = document.getElementById('shotDividerHandle').getBoundingClientRect();
+                  const bBadge = document.querySelector('.si-corner-badge--before').getBoundingClientRect();
+                  const aBadge = document.querySelector('.si-corner-badge--after').getBoundingClientRect();
+                  return {
+                    inlineClip: ov.style.clipPath,
+                    computedClip: getComputedStyle(ov).clipPath,
+                    handleCenterX: handle.left + handle.width / 2,
+                    cmpMidX: cmp.left + cmp.width * 0.5,
+                    beforeLeft: bBadge.left,
+                    afterLeft: aBadge.left,
+                  };
+                }"""
+            )
+            self.assertEqual(info_50["computedClip"], "inset(0px 0px 0px 50%)")
+            self.assertAlmostEqual(info_50["handleCenterX"], info_50["cmpMidX"], delta=2.0)
+            self.assertLess(info_50["beforeLeft"], info_50["afterLeft"])
+
+            # Verify split=25 and split=75 wipe Left -> Right cleanly
+            for val in (25, 75):
+                page.locator("#shotSplit").fill(str(val))
+                page.locator("#shotSplit").dispatch_event("input")
+                clip = page.evaluate("getComputedStyle(document.getElementById('shotOverlay')).clipPath")
+                self.assertEqual(clip, f"inset(0px 0px 0px {val}%)")
+
+            # 2) Space peek in Compare mode preserves exact split value (35%)
+            page.locator("#shotSplit").fill("35")
+            page.locator("#shotSplit").dispatch_event("input")
+            page.click("#shotFrame")
+            page.keyboard.down("Space")
+            page.wait_for_timeout(40)
+            peek_cmp = page.evaluate(
+                """() => ({
+                  peek: document.getElementById('shotDialog').dataset.siPeek,
+                  beforeOpacity: getComputedStyle(document.getElementById('shotImg')).opacity,
+                  overlayOpacity: getComputedStyle(document.getElementById('shotOverlay')).opacity,
+                  handleOpacity: getComputedStyle(document.getElementById('shotDividerHandle')).opacity,
+                })"""
+            )
+            self.assertEqual(peek_cmp["peek"], "true")
+            self.assertEqual(peek_cmp["beforeOpacity"], "1")
+            self.assertEqual(peek_cmp["overlayOpacity"], "0")
+            self.assertEqual(peek_cmp["handleOpacity"], "0")
+
+            page.keyboard.up("Space")
+            page.wait_for_timeout(40)
+            after_peek_cmp = page.evaluate(
+                """() => ({
+                  peek: document.getElementById('shotDialog').dataset.siPeek || null,
+                  split: document.getElementById('shotSplit').value,
+                  clip: getComputedStyle(document.getElementById('shotOverlay')).clipPath,
+                  overlayOpacity: getComputedStyle(document.getElementById('shotOverlay')).opacity,
+                })"""
+            )
+            self.assertIsNone(after_peek_cmp["peek"])
+            self.assertEqual(after_peek_cmp["split"], "35")
+            self.assertEqual(after_peek_cmp["clip"], "inset(0px 0px 0px 35%)")
+            self.assertEqual(after_peek_cmp["overlayOpacity"], "1")
+
+            # 3) Single mode with pair loaded shows After 100% unclipped & Space peeks Before
+            page.click('[data-si-mode="single"]')
+            page.wait_for_timeout(60)
+            single_state = page.evaluate(
+                """() => ({
+                  mode: document.getElementById('shotDialog').dataset.siMode,
+                  clip: getComputedStyle(document.getElementById('shotOverlay')).clipPath,
+                  beforeOpacity: getComputedStyle(document.getElementById('shotImg')).opacity,
+                  overlayOpacity: getComputedStyle(document.getElementById('shotOverlay')).opacity,
+                })"""
+            )
+            self.assertEqual(single_state["mode"], "single")
+            self.assertEqual(single_state["clip"], "none")
+            self.assertEqual(single_state["beforeOpacity"], "0")
+            self.assertEqual(single_state["overlayOpacity"], "1")
+
+            page.click("#shotFrame")
+            page.keyboard.down("Space")
+            page.wait_for_timeout(40)
+            self.assertEqual(page.get_attribute("#shotDialog", "data-si-peek"), "true")
+            self.assertEqual(page.evaluate("getComputedStyle(document.getElementById('shotImg')).opacity"), "1")
+            self.assertEqual(page.evaluate("getComputedStyle(document.getElementById('shotOverlay')).opacity"), "0")
+            self.assertTrue(page.is_visible(".si-corner-badge--before"))
+            page.keyboard.up("Space")
+            page.wait_for_timeout(40)
+            self.assertIsNone(page.get_attribute("#shotDialog", "data-si-peek"))
+            self.assertEqual(page.evaluate("getComputedStyle(document.getElementById('shotImg')).opacity"), "0")
+
+            # 4) Keyboard shortcuts hint visible on desktop, hidden on narrow viewport
+            self.assertTrue(page.is_visible("#shotKbdHint"))
+            page.set_viewport_size({"width": 900, "height": 800})
+            page.wait_for_timeout(60)
+            self.assertFalse(page.is_visible("#shotKbdHint"))
+            page.set_viewport_size({"width": 1280, "height": 800})
+
+            # 5) Download button instant visual feedback
+            page.click("#shotDownloadBtn")
+            self.assertEqual(page.get_attribute("#shotDownloadBtn", "data-si-feedback"), "saved")
+
+            # 6) Close restores focus cleanly to the opener trigger button
+            page.locator("#shotDialog [data-dismiss]").first.click()
+            page.wait_for_timeout(80)
+            self.assertEqual(page.evaluate("document.activeElement?.id"), "openTrigger")
+
+            self.assertEqual(errors, [])
+        finally:
+            page.close()
 
 
 if __name__ == "__main__":

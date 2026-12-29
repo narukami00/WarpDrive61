@@ -62,6 +62,9 @@
       { d: 'm7 10 5 5 5-5' },
       { d: 'M12 15V3' },
     ]),
+    check: () => svgIcon([
+      { d: 'M20 6 9 17l-5-5' },
+    ]),
     grip: () => svgIcon([
       { d: 'm9 7-5 5 5 5' },
       { d: 'm15 7 5 5-5 5' },
@@ -185,6 +188,9 @@
       panOriginX: 0,
       panOriginY: 0,
       draggingDivider: false,
+      peekingBefore: false,
+      lastFocused: null,
+      downloadTimer: 0,
     };
 
     // ---- Build 3-Zone Editorial Shell ----
@@ -388,7 +394,16 @@
 
     const bottomBar = el('div', 'si-bottom-bar');
     if (strip) bottomBar.append(strip);
+    const kbdHint = el(
+      'span',
+      'si-kbd-hint',
+      'Wheel zoom · Drag pan · Space peek · ←/→ captures · 0 fit',
+    );
+    kbdHint.id = 'shotKbdHint';
+    kbdHint.setAttribute('aria-hidden', 'true');
+    footer.prepend(kbdHint);
     bottomBar.append(footer);
+    frame.tabIndex = -1;
 
     dock.append(compareBar, bottomBar);
     shell.append(header, frame, dock);
@@ -427,9 +442,21 @@
       const value = clamp(Number(pct) || 0, 0, 100);
       compare.style.setProperty('--split', `${value}%`);
       if (state.hasPair) {
-        overlay.style.clipPath = `inset(0 ${100 - value}% 0 0)`;
+        // Left (0..value%) = Before (#shotImg), Right (value%..100%) = After (#shotOverlay)
+        overlay.style.clipPath = state.mode === 'compare' ? `inset(0 0 0 ${value}%)` : 'none';
       }
       dividerHandle.setAttribute('aria-valuenow', String(Math.round(value)));
+    }
+
+    function setPeekBefore(active) {
+      const next = Boolean(active && dialog.open && state.hasPair && (state.mode === 'single' || state.mode === 'compare'));
+      if (state.peekingBefore === next) return;
+      state.peekingBefore = next;
+      if (next) {
+        dialog.dataset.siPeek = 'true';
+      } else {
+        delete dialog.dataset.siPeek;
+      }
     }
 
     function updateDimsReadout() {
@@ -637,6 +664,9 @@
         state.boxW = fit.w;
         state.boxH = fit.h;
         state.fitScale = fit.scale;
+        if (state.hasPair) {
+          overlay.style.clipPath = 'none';
+        }
       }
 
       updateDimsReadout();
@@ -667,6 +697,11 @@
       if (slider) {
         slider.style.visibility = state.mode === 'compare' && state.hasPair ? '' : 'hidden';
       }
+      if (swapBtn && beforeSel && afterSel) {
+        swapBtn.disabled = beforeSel.value === afterSel.value;
+      }
+      const dlSrc = getActiveImg()?.getAttribute('src') || '';
+      downloadBtn.disabled = !isSafeImageUrl(dlSrc);
     }
 
     function resetView() {
@@ -684,6 +719,7 @@
       if (!state.hasPair && target !== 'single') target = 'single';
       const changed = state.mode !== target;
       state.mode = target;
+      if (target === 'split') setPeekBefore(false);
       updateChromeVisibility();
       if (changed) {
         state.zoom = 1;
@@ -762,6 +798,10 @@
         state.lastHasPair = nextHasPair;
 
         if (justOpened) {
+          if (document.activeElement && !dialog.contains(document.activeElement)) {
+            state.lastFocused = document.activeElement;
+          }
+          setPeekBefore(false);
           state.metaExpanded = false;
           header.classList.remove('si-meta-expanded');
           state.mode = nextHasPair ? 'compare' : 'single';
@@ -771,6 +811,7 @@
           state.tx = 0;
           state.ty = 0;
         } else if (options.autoMode !== false && pairChanged) {
+          setPeekBefore(false);
           state.mode = nextHasPair ? 'compare' : 'single';
           state.zoom = 1;
           state.minZoom = MIN_ZOOM;
@@ -778,7 +819,18 @@
           state.tx = 0;
           state.ty = 0;
         } else if (!nextHasPair && state.mode !== 'single') {
+          setPeekBefore(false);
           state.mode = 'single';
+        } else if (options.reset) {
+          setPeekBefore(false);
+          state.zoom = 1;
+          state.minZoom = MIN_ZOOM;
+          state.maxZoom = MAX_ZOOM;
+          state.tx = 0;
+          state.ty = 0;
+        }
+        if (!nowOpen) {
+          setPeekBefore(false);
         }
 
         mirrorSplitSources();
@@ -803,6 +855,18 @@
       document.body.append(a);
       a.click();
       a.remove();
+      if (state.downloadTimer) clearTimeout(state.downloadTimer);
+      downloadBtn.dataset.siFeedback = 'saved';
+      downloadBtn.title = 'Downloaded';
+      downloadBtn.setAttribute('aria-label', 'Downloaded active image');
+      downloadBtn.replaceChildren(ICONS.check());
+      state.downloadTimer = window.setTimeout(() => {
+        state.downloadTimer = 0;
+        delete downloadBtn.dataset.siFeedback;
+        downloadBtn.title = 'Download active image';
+        downloadBtn.setAttribute('aria-label', 'Download active image');
+        downloadBtn.replaceChildren(ICONS.download());
+      }, 1400);
     }
 
     function openSingle(src, opts = {}) {
@@ -821,10 +885,13 @@
         togglePixelated();
       }
       if (opts.matte) setMatte(opts.matte);
+      if (document.activeElement && !dialog.contains(document.activeElement)) {
+        state.lastFocused = document.activeElement;
+      }
       if (!dialog.open && typeof dialog.showModal === 'function') {
         dialog.showModal();
       }
-      sync();
+      sync({ reset: true });
       return true;
     }
 
@@ -848,10 +915,13 @@
       swapBtn.addEventListener('click', () => {
         const bVal = beforeSel.value;
         const aVal = afterSel.value;
+        if (bVal === aVal) return;
+        setPeekBefore(false);
         beforeSel.value = aVal;
         afterSel.value = bVal;
         afterSel.dispatchEvent(new Event('change', { bubbles: true }));
         sync();
+        applySplit(getSplitValue());
       });
     }
 
@@ -860,6 +930,19 @@
     if (splitInput) {
       splitInput.addEventListener('input', () => applySplit(getSplitValue()));
     }
+
+    // Release peek and restore focus cleanly on dialog close
+    dialog.addEventListener('close', () => {
+      setPeekBefore(false);
+      const returnTarget = state.lastFocused;
+      state.lastFocused = null;
+      if (!returnTarget || !returnTarget.isConnected || typeof returnTarget.focus !== 'function') return;
+      requestAnimationFrame(() => {
+        const active = document.activeElement;
+        if (active && active !== document.body && !dialog.contains(active)) return;
+        try { returnTarget.focus({ preventScroll: true }); } catch {}
+      });
+    });
 
     // Backdrop click-to-close (only when clicking outside dialog rectangle)
     dialog.addEventListener('click', (e) => {
@@ -921,6 +1004,7 @@
     frame.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
       if (e.target.closest?.('#shotDividerHandle, #shotAspectHint')) return;
+      try { frame.focus({ preventScroll: true }); } catch {}
       if (!isPannable()) return;
       state.draggingPan = true;
       state.panStartX = e.clientX;
@@ -1000,6 +1084,16 @@
       if (target && target.closest?.('input, select, textarea, [contenteditable]')) return;
       if (target === dividerHandle) return;
 
+      if (e.code === 'Space' || e.key === ' ') {
+        if (!target || !target.closest?.('button, a, summary')) {
+          if (state.hasPair && (state.mode === 'single' || state.mode === 'compare')) {
+            e.preventDefault();
+            if (!e.repeat) setPeekBefore(true);
+            return;
+          }
+        }
+      }
+
       if (e.key === '+' || e.key === '=') {
         e.preventDefault();
         zoomBy(1.25);
@@ -1021,6 +1115,15 @@
         const nextIdx = clamp((currentIdx >= 0 ? currentIdx : 0) + (e.key === 'ArrowLeft' ? -1 : 1), 0, buttons.length - 1);
         buttons[nextIdx]?.click();
       }
+    });
+
+    window.addEventListener('keyup', (e) => {
+      if (state.peekingBefore && (e.code === 'Space' || e.key === ' ')) {
+        setPeekBefore(false);
+      }
+    });
+    window.addEventListener('blur', () => {
+      if (state.peekingBefore) setPeekBefore(false);
     });
 
     // Observers for automatic integration with work.js / index.html / chat_visuals.js
@@ -1076,7 +1179,7 @@
   }
 
   window.warpShotInspector = {
-    sync: () => mount()?.sync(),
+    sync: (options) => mount()?.sync(options),
     resetView: () => mount()?.resetView(),
     setMode: (mode) => mount()?.setMode(mode),
     zoomBy: (factor) => mount()?.zoomBy(factor),

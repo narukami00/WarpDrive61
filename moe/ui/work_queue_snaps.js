@@ -4,6 +4,7 @@
 
   const QUEUE_PREFIX = 'warpQueue-'
   const MAX_QUEUE = 20
+  const DIFF_URL_RE = /^\/preview\/([^/]+)\/\.(shot|snapshots)\/[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.png$/i
 
   const state = {
     configured: false,
@@ -16,6 +17,14 @@
     snapshotsProjectId: null,
     allGalleryActive: false,
     lastOpenShots: null,
+    fallbackShots: [],
+    diffCache: new Map(),
+    diffReqSeq: 0,
+    diffTimer: 0,
+    lastDiffKey: '',
+    pinFeedbackTimer: 0,
+    shotObserversBound: false,
+    fallbackBound: false,
     handlers: {
       ask: null,
       getProject: () => state.project,
@@ -351,6 +360,7 @@
         seen.add(s.url)
         shots.push({
           ...s,
+          _source: 'turn',
           label: `T${tIdx + 1} · ${s.label || s.entry || 'Capture'}`,
         })
       })
@@ -362,6 +372,7 @@
       seen.add(snap.shotUrl)
       shots.push({
         url: snap.shotUrl,
+        _source: 'golden',
         label: `★ ${snap.name}`,
         entry: snap.fileCount ? `${snap.fileCount} files` : '',
         viewport: [],
@@ -373,12 +384,76 @@
     return shots
   }
 
+  function applyFallbackPair() {
+    const shots = state.fallbackShots || []
+    if (!shots.length) return
+    const beforeSel = document.getElementById('shotBefore')
+    const afterSel = document.getElementById('shotAfter')
+    const beforeImg = document.getElementById('shotImg')
+    const afterImg = document.getElementById('shotAfterImg')
+    const overlay = document.getElementById('shotOverlay')
+    const compare = document.getElementById('shotCompare')
+    const slider = document.querySelector('#shotDialog .shotSlider')
+    const splitInput = document.getElementById('shotSplit')
+    const title = document.getElementById('shotTitle')
+    const meta = document.getElementById('shotMeta')
+    const strip = document.getElementById('captureStrip')
+
+    const bIdx = Math.max(0, Math.min(shots.length - 1, Number(beforeSel?.value || 0)))
+    const aIdx = Math.max(0, Math.min(shots.length - 1, Number(afterSel?.value || 0)))
+    const bItem = shots[bIdx]
+    const aItem = shots[aIdx]
+    if (beforeImg && bItem) beforeImg.src = bItem.url
+    if (afterImg && aItem) afterImg.src = aItem.url
+    if (title && aItem) title.textContent = aItem.label || 'Browser capture'
+    if (meta && aItem) meta.textContent = aItem.observation || aItem.entry || ''
+    if (strip) {
+      Array.from(strip.children).forEach((btn, i) => btn.setAttribute('aria-pressed', String(i === aIdx)))
+    }
+    const diff = Boolean(bItem && aItem && bItem.url !== aItem.url)
+    const split = Math.min(100, Math.max(0, Number(splitInput?.value ?? 50) || 0))
+    if (overlay) {
+      overlay.hidden = !diff
+      overlay.style.clipPath = diff ? `inset(0 0 0 ${split}%)` : 'none'
+    }
+    if (compare) compare.style.setProperty('--split', `${split}%`)
+    if (slider) slider.hidden = !diff
+    window.warpShotInspector?.sync?.({})
+    scheduleDiffMetrics()
+  }
+
+  function bindFallbackControls() {
+    if (state.fallbackBound || typeof state.handlers.openShot === 'function') return
+    const beforeSel = document.getElementById('shotBefore')
+    const afterSel = document.getElementById('shotAfter')
+    const splitInput = document.getElementById('shotSplit')
+    if (!beforeSel || !afterSel) return
+    state.fallbackBound = true
+    beforeSel.addEventListener('change', () => {
+      if (typeof state.handlers.openShot === 'function') return
+      if (splitInput) splitInput.value = '50'
+      applyFallbackPair()
+    })
+    afterSel.addEventListener('change', () => {
+      if (typeof state.handlers.openShot === 'function') return
+      if (splitInput) splitInput.value = '50'
+      applyFallbackPair()
+    })
+    splitInput?.addEventListener('input', () => {
+      if (typeof state.handlers.openShot === 'function') return
+      applyFallbackPair()
+    })
+  }
+
   function fallbackOpenShotDialog(selected, shots) {
     const dialog = document.getElementById('shotDialog')
     if (!dialog) return
+    state.fallbackShots = shots
+    bindFallbackControls()
     const strip = document.getElementById('captureStrip')
     const beforeSel = document.getElementById('shotBefore')
     const afterSel = document.getElementById('shotAfter')
+    const splitInput = document.getElementById('shotSplit')
     const choices = dialog.querySelector('.shotChoices')
     if (choices) choices.hidden = shots.length < 2
     if (strip) {
@@ -409,22 +484,494 @@
       })
       el.value = String(val)
     }
+    if (splitInput) splitInput.value = '50'
+    applyFallbackPair()
+    if (!dialog.open && typeof dialog.showModal === 'function') dialog.showModal()
+    ensureShotEnhancements()
+  }
+
+  function extractShotUrlPath(rawUrl) {
+    const raw = String(rawUrl || '').trim()
+    if (!raw) return ''
+    try {
+      const parsed = new URL(raw, window.location?.href || 'http://127.0.0.1/')
+      return parsed.pathname || ''
+    } catch {
+      return raw.split('?', 1)[0].split('#', 1)[0]
+    }
+  }
+
+  function isProjectShotUrl(rawUrl) {
+    const path = extractShotUrlPath(rawUrl)
+    const m = DIFF_URL_RE.exec(path)
+    if (!m) return false
+    const pid = currentProjectId()
+    if (pid && m[1] !== pid) return false
+    return true
+  }
+
+  function formatSigned(val, suffix = '') {
+    const n = Number(val || 0)
+    const sign = n > 0 ? '+' : ''
+    return `${sign}${n.toFixed(1)}${suffix}`
+  }
+
+  function renderDiffPill(metrics) {
+    const pill = ensureDiffMetricsPill()
+    if (!pill) return
+    if (!metrics || typeof metrics !== 'object') {
+      pill.hidden = true
+      pill.textContent = ''
+      pill.title = ''
+      pill.classList.remove('is-warning', 'is-identical', 'is-loading')
+      return
+    }
+    const flatAfter = Number(metrics.flatTilesAfter || 0)
+    const changedPct = Number(metrics.changedPct || 0)
+    const fallbackVerdict = flatAfter >= 10
+      ? `Warning: ${flatAfter}/16 flat tiles — check textures & shading`
+      : changedPct < 1.0
+        ? `Nearly identical (Δ ${changedPct.toFixed(1)}%)`
+        : `Δ ${changedPct.toFixed(1)}% changed · Detail ${formatSigned(metrics.detailDelta, '%')} · ${flatAfter} flat tile${flatAfter === 1 ? '' : 's'}`
+    pill.textContent = String(metrics.verdict || fallbackVerdict)
+    pill.classList.remove('is-loading')
+    pill.classList.toggle('is-warning', flatAfter >= 10)
+    pill.classList.toggle('is-identical', flatAfter < 10 && changedPct < 1.0)
+    pill.title = [
+      `Mean Δ: ${Number(metrics.meanDelta || 0).toFixed(1)}/255`,
+      `Luma: ${Number(metrics.lumaBefore || 0).toFixed(1)} → ${Number(metrics.lumaAfter || 0).toFixed(1)} (${formatSigned(metrics.lumaDelta)})`,
+      `Detail: ${Number(metrics.detailBefore || 0).toFixed(1)}% → ${Number(metrics.detailAfter || 0).toFixed(1)}% (${formatSigned(metrics.detailDelta, '%')})`,
+      `Flat tiles: ${Number(metrics.flatTilesBefore || 0)}/16 → ${flatAfter}/16`,
+    ].join(' · ')
+    pill.hidden = false
+  }
+
+  async function updateDiffMetrics(force = false) {
+    const dialog = document.getElementById('shotDialog')
+    const pill = ensureDiffMetricsPill()
+    if (!dialog || !pill) return
+    if (!dialog.open) {
+      pill.hidden = true
+      return
+    }
+    const overlay = document.getElementById('shotOverlay')
     const beforeImg = document.getElementById('shotImg')
     const afterImg = document.getElementById('shotAfterImg')
-    const overlay = document.getElementById('shotOverlay')
-    const slider = dialog.querySelector('.shotSlider')
-    const title = document.getElementById('shotTitle')
-    const meta = document.getElementById('shotMeta')
-    const bItem = shots[prevIdx]
-    const aItem = shots[selIdx]
-    if (beforeImg && bItem) beforeImg.src = bItem.url
-    if (afterImg && aItem) afterImg.src = aItem.url
-    if (title && aItem) title.textContent = aItem.label || 'Browser capture'
-    if (meta && aItem) meta.textContent = aItem.observation || aItem.entry || ''
-    const diff = Boolean(bItem && aItem && bItem.url !== aItem.url)
-    if (overlay) overlay.hidden = !diff
-    if (slider) slider.hidden = !diff
-    if (!dialog.open && typeof dialog.showModal === 'function') dialog.showModal()
+    const siMode = dialog.dataset.siMode
+    const comparing = Boolean(
+      overlay && !overlay.hidden && (!siMode || siMode === 'compare' || siMode === 'split')
+    )
+    const beforeUrl = beforeImg?.getAttribute('src') || ''
+    const afterUrl = afterImg?.getAttribute('src') || ''
+    const beforePath = extractShotUrlPath(beforeUrl)
+    const afterPath = extractShotUrlPath(afterUrl)
+
+    if (!comparing || !beforePath || !afterPath || beforePath === afterPath || !isProjectShotUrl(beforeUrl) || !isProjectShotUrl(afterUrl)) {
+      state.lastDiffKey = ''
+      renderDiffPill(null)
+      return
+    }
+
+    const pid = currentProjectId()
+    if (!pid) {
+      renderDiffPill(null)
+      return
+    }
+
+    const key = `${pid}|${beforePath}|${afterPath}`
+    if (!force && state.lastDiffKey === key && !pill.hidden && !pill.classList.contains('is-loading')) {
+      return
+    }
+    state.lastDiffKey = key
+
+    if (state.diffCache.has(key)) {
+      renderDiffPill(state.diffCache.get(key))
+      return
+    }
+
+    const seq = ++state.diffReqSeq
+    pill.textContent = 'Measuring diff…'
+    pill.classList.remove('is-warning', 'is-identical')
+    pill.classList.add('is-loading')
+    pill.hidden = false
+
+    try {
+      const data = await apiAsk('shot_diff', { id: pid, beforeUrl: beforePath, afterUrl: afterPath })
+      if (seq !== state.diffReqSeq) return
+      if (!data || typeof data.changedPct !== 'number') {
+        renderDiffPill(null)
+        return
+      }
+      state.diffCache.set(key, data)
+      if (state.diffCache.size > 60) {
+        const firstKey = state.diffCache.keys().next().value
+        state.diffCache.delete(firstKey)
+      }
+      renderDiffPill(data)
+    } catch {
+      if (seq !== state.diffReqSeq) return
+      // Silent graceful fallback when offline or mocked
+      renderDiffPill(null)
+    }
+  }
+
+  function scheduleDiffMetrics(delay = 40) {
+    if (state.diffTimer) window.clearTimeout(state.diffTimer)
+    state.diffTimer = window.setTimeout(() => {
+      state.diffTimer = 0
+      updateDiffMetrics()
+    }, delay)
+  }
+
+  function suggestPinName() {
+    const rawTitle = document.getElementById('shotTitle')?.textContent || ''
+    const cleaned = rawTitle
+      .replace(/^T\d+\s*·\s*/i, '')
+      .replace(/^★\s*/, '')
+      .split(' · ')[0]
+      .trim()
+      .slice(0, 80)
+    if (cleaned && cleaned.toLowerCase() !== 'browser capture' && cleaned.toLowerCase() !== 'image preview') {
+      return cleaned
+    }
+    const turnCount = (currentProject()?.turns || []).length
+    return turnCount ? `Milestone T${turnCount}` : 'Golden milestone'
+  }
+
+  function closePinPopover() {
+    const pop = document.getElementById('shotPinPopover')
+    if (pop) pop.hidden = true
+    const btn = document.getElementById('shotPinGoldenBtn')
+    if (btn) btn.setAttribute('aria-expanded', 'false')
+  }
+
+  function togglePinPopover() {
+    const dialog = document.getElementById('shotDialog')
+    if (!dialog) return
+    const pop = ensurePinPopover()
+    if (!pop) return
+    const willOpen = pop.hidden
+    if (!willOpen) {
+      closePinPopover()
+      return
+    }
+    const nameInput = document.getElementById('shotPinNameInput')
+    const noteInput = document.getElementById('shotPinNoteInput')
+    const errEl = document.getElementById('shotPinError')
+    if (nameInput) nameInput.value = suggestPinName()
+    if (noteInput) noteInput.value = ''
+    if (errEl) errEl.textContent = ''
+    pop.hidden = false
+    const btn = document.getElementById('shotPinGoldenBtn')
+    if (btn) btn.setAttribute('aria-expanded', 'true')
+    if (nameInput) {
+      nameInput.focus()
+      nameInput.select()
+    }
+  }
+
+  function ensurePinPopover() {
+    let pop = document.getElementById('shotPinPopover')
+    const dialog = document.getElementById('shotDialog')
+    if (!dialog) return null
+    if (pop) {
+      if (pop.parentElement !== dialog) dialog.append(pop)
+      return pop
+    }
+    pop = makeEl('div', undefined, 'shotPinPopover')
+    pop.id = 'shotPinPopover'
+    pop.hidden = true
+    pop.setAttribute('role', 'dialog')
+    pop.setAttribute('aria-label', 'Pin golden snapshot')
+
+    const head = makeEl('div', undefined, 'shotPinHead')
+    head.append(makeEl('strong', '★ Pin golden snapshot'))
+    const cancelBtn = makeBtn('Cancel', closePinPopover, 'shotPinClose', 'Cancel (Esc)')
+    cancelBtn.setAttribute('aria-label', 'Cancel pinning snapshot')
+    head.append(cancelBtn)
+
+    const form = makeEl('form', undefined, 'shotPinForm')
+    form.id = 'shotPinForm'
+    const nameInput = document.createElement('input')
+    nameInput.id = 'shotPinNameInput'
+    nameInput.type = 'text'
+    nameInput.maxLength = 80
+    nameInput.required = true
+    nameInput.placeholder = 'Snapshot name (e.g. Hero v2)'
+
+    const noteInput = document.createElement('input')
+    noteInput.id = 'shotPinNoteInput'
+    noteInput.type = 'text'
+    noteInput.maxLength = 240
+    noteInput.placeholder = 'Optional note'
+
+    const errEl = makeEl('div', '', 'shotPinError')
+    errEl.id = 'shotPinError'
+    errEl.setAttribute('role', 'alert')
+
+    const actions = makeEl('div', undefined, 'shotPinActions')
+    const manageBtn = makeBtn('Manage all…', () => {
+      const draftName = nameInput.value.trim()
+      closePinPopover()
+      openGoldenDialog(draftName)
+    }, 'shotPinManageBtn', 'Open Golden Snapshots modal')
+    const saveBtn = makeEl('button', 'Pin ★', 'shotPinSaveBtn')
+    saveBtn.type = 'submit'
+    saveBtn.id = 'shotPinSaveBtn'
+    actions.append(manageBtn, saveBtn)
+
+    form.append(nameInput, noteInput, errEl, actions)
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault()
+      const pid = currentProjectId()
+      const name = nameInput.value.trim()
+      const note = noteInput.value.trim()
+      if (!pid) {
+        errEl.textContent = 'Select a project first.'
+        return
+      }
+      if (!name) {
+        errEl.textContent = 'Enter a snapshot name.'
+        nameInput.focus()
+        return
+      }
+      errEl.textContent = ''
+      saveBtn.disabled = true
+      try {
+        await apiAsk('snapshot_save', { id: pid, name, note })
+        closePinPopover()
+        await refreshSnapshots(pid)
+        const trigger = document.getElementById('shotPinGoldenBtn')
+        if (trigger) {
+          if (state.pinFeedbackTimer) window.clearTimeout(state.pinFeedbackTimer)
+          trigger.textContent = 'Pinned ★'
+          trigger.dataset.pinned = '1'
+          state.pinFeedbackTimer = window.setTimeout(() => {
+            state.pinFeedbackTimer = 0
+            trigger.textContent = 'Pin Golden ★'
+            delete trigger.dataset.pinned
+          }, 1800)
+        }
+        state.handlers.toast?.(`Pinned golden snapshot "${name}".`)
+      } catch (err) {
+        errEl.textContent = err?.message || 'Could not save snapshot'
+      } finally {
+        saveBtn.disabled = false
+      }
+    })
+
+    pop.append(head, form)
+    dialog.append(pop)
+    return pop
+  }
+
+  function ensureDiffMetricsPill() {
+    let pill = document.getElementById('shotDiffMetrics')
+    const dialog = document.getElementById('shotDialog')
+    if (!dialog) return null
+    if (!pill) {
+      pill = makeEl('div', '', 'shotDiffPill')
+      pill.id = 'shotDiffMetrics'
+      pill.hidden = true
+      pill.setAttribute('role', 'status')
+      pill.setAttribute('aria-live', 'polite')
+    }
+    const compareBar = dialog.querySelector('.si-compare-bar')
+    if (compareBar) {
+      if (pill.parentElement !== compareBar) {
+        const slider = compareBar.querySelector('.shotSlider')
+        if (slider) slider.before(pill)
+        else compareBar.append(pill)
+      }
+    } else {
+      const choices = dialog.querySelector('.shotChoices')
+      if (choices && choices.parentElement && pill.parentElement !== choices.parentElement) {
+        choices.after(pill)
+      } else if (!pill.parentElement) {
+        dialog.prepend(pill)
+      }
+    }
+    return pill
+  }
+
+  function ensurePinGoldenButton() {
+    let btn = document.getElementById('shotPinGoldenBtn')
+    const dialog = document.getElementById('shotDialog')
+    if (!dialog) return null
+    if (!btn) {
+      btn = makeBtn('Pin Golden ★', togglePinPopover, 'shotPinGoldenBtn', 'Pin current draft & capture as a Golden Snapshot')
+      btn.id = 'shotPinGoldenBtn'
+      btn.setAttribute('aria-expanded', 'false')
+      btn.setAttribute('aria-controls', 'shotPinPopover')
+    }
+    const galleryBtn = document.getElementById('shotAllGalleryBtn')
+    const compareBar = dialog.querySelector('.si-compare-bar')
+    if (compareBar && state.shotMutationObserver && compareBar.dataset.wqObserved !== '1') {
+      compareBar.dataset.wqObserved = '1'
+      state.shotMutationObserver.observe(compareBar, { attributes: true, attributeFilter: ['hidden'] })
+    }
+    const footer = dialog.querySelector('footer')
+
+    if (compareBar && compareBar.hidden && footer) {
+      if (btn.parentElement !== footer) {
+        const closeBtn = footer.querySelector('[data-dismiss]')
+        if (closeBtn) footer.insertBefore(btn, closeBtn)
+        else footer.append(btn)
+      }
+    } else if (galleryBtn && galleryBtn.parentElement) {
+      if (btn.previousElementSibling !== galleryBtn) {
+        galleryBtn.after(btn)
+      }
+    } else if (compareBar) {
+      compareBar.prepend(btn)
+    } else if (footer) {
+      const closeBtn = footer.querySelector('[data-dismiss]')
+      if (closeBtn) footer.insertBefore(btn, closeBtn)
+      else footer.append(btn)
+    } else if (!btn.parentElement) {
+      dialog.prepend(btn)
+    }
+    return btn
+  }
+
+  function bindShotDialogObservers() {
+    if (state.shotObserversBound) return
+    const dialog = document.getElementById('shotDialog')
+    if (!dialog) return
+    state.shotObserversBound = true
+
+    dialog.addEventListener('close', () => {
+      closePinPopover()
+      state.lastDiffKey = ''
+      renderDiffPill(null)
+    })
+
+    dialog.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        const pop = document.getElementById('shotPinPopover')
+        if (pop && !pop.hidden) {
+          e.preventDefault()
+          e.stopPropagation()
+          closePinPopover()
+        }
+      }
+    })
+
+    dialog.addEventListener('click', (e) => {
+      const pop = document.getElementById('shotPinPopover')
+      const btn = document.getElementById('shotPinGoldenBtn')
+      if (pop && !pop.hidden && !pop.contains(e.target) && (!btn || !btn.contains(e.target))) {
+        closePinPopover()
+      }
+    })
+
+    const beforeSel = document.getElementById('shotBefore')
+    const afterSel = document.getElementById('shotAfter')
+    beforeSel?.addEventListener('change', () => scheduleDiffMetrics())
+    afterSel?.addEventListener('change', () => scheduleDiffMetrics())
+
+    if (typeof MutationObserver === 'function') {
+      const mo = new MutationObserver(() => {
+        ensurePinGoldenButton()
+        ensurePinPopover()
+        ensureDiffMetricsPill()
+        if (dialog.open) scheduleDiffMetrics()
+      })
+      state.shotMutationObserver = mo
+      mo.observe(dialog, { attributes: true, attributeFilter: ['open', 'data-si-mode', 'data-si-has-pair'] })
+      const beforeImg = document.getElementById('shotImg')
+      const afterImg = document.getElementById('shotAfterImg')
+      const overlay = document.getElementById('shotOverlay')
+      if (beforeImg) mo.observe(beforeImg, { attributes: true, attributeFilter: ['src'] })
+      if (afterImg) mo.observe(afterImg, { attributes: true, attributeFilter: ['src'] })
+      if (overlay) mo.observe(overlay, { attributes: true, attributeFilter: ['hidden'] })
+      const compareBar = dialog.querySelector('.si-compare-bar')
+      if (compareBar) {
+        compareBar.dataset.wqObserved = '1'
+        mo.observe(compareBar, { attributes: true, attributeFilter: ['hidden'] })
+      }
+    }
+  }
+
+  function ensureShotEnhancements() {
+    ensureShotGalleryToggle()
+    ensurePinGoldenButton()
+    ensurePinPopover()
+    ensureDiffMetricsPill()
+    bindShotDialogObservers()
+  }
+
+  async function openSnapshotDiff(snap) {
+    if (!snap || !snap.shotUrl) return openAllShotsCompare()
+    const pid = currentProjectId()
+    if (pid && state.snapshotsProjectId !== pid) {
+      try {
+        await refreshSnapshots(pid)
+      } catch {
+        // Ignore if unavailable
+      }
+    }
+    const all = collectAllShots()
+    let goldenIdx = all.findIndex((s) => s.url === snap.shotUrl)
+    if (goldenIdx === -1) {
+      all.push({
+        url: snap.shotUrl,
+        _source: 'golden',
+        label: `★ ${snap.name}`,
+        entry: snap.fileCount ? `${snap.fileCount} files` : '',
+        viewport: [],
+        errors: [],
+        observation: snap.note || '',
+      })
+      goldenIdx = all.length - 1
+    }
+
+    // Prefer the latest turn capture that differs from the pinned golden snapshot.
+    let latestIdx = -1
+    for (let i = all.length - 1; i >= 0; i--) {
+      if (all[i]._source === 'turn' && all[i].url !== snap.shotUrl) {
+        latestIdx = i
+        break
+      }
+    }
+    if (latestIdx === -1) {
+      for (let i = all.length - 1; i >= 0; i--) {
+        if (i !== goldenIdx && all[i].url !== snap.shotUrl) {
+          latestIdx = i
+          break
+        }
+      }
+    }
+    if (latestIdx === -1) latestIdx = goldenIdx
+
+    const target = all[latestIdx]
+    state.allGalleryActive = true
+    const toggle = document.getElementById('shotAllGalleryBtn')
+    if (toggle) toggle.setAttribute('aria-pressed', 'true')
+
+    const goldenDlg = document.getElementById('goldenDialog')
+    if (goldenDlg?.open) goldenDlg.close()
+
+    if (typeof state.handlers.openShot === 'function') {
+      state.handlers.openShot(target, all)
+    } else {
+      fallbackOpenShotDialog(target, all)
+    }
+
+    const beforeSel = document.getElementById('shotBefore')
+    const afterSel = document.getElementById('shotAfter')
+    const splitInput = document.getElementById('shotSplit')
+    if (beforeSel && afterSel && goldenIdx !== latestIdx) {
+      beforeSel.value = String(goldenIdx)
+      afterSel.value = String(latestIdx)
+      if (splitInput) splitInput.value = '50'
+      beforeSel.dispatchEvent(new Event('change', { bubbles: true }))
+      splitInput?.dispatchEvent(new Event('input', { bubbles: true }))
+      window.warpShotInspector?.setMode?.('compare')
+    }
+    ensureShotEnhancements()
+    scheduleDiffMetrics(10)
+    return true
   }
 
   async function openAllShotsCompare(preferredUrl) {
@@ -454,14 +1001,16 @@
     } else {
       fallbackOpenShotDialog(target, all)
     }
+    ensureShotEnhancements()
+    scheduleDiffMetrics(10)
     return true
   }
 
   function ensureShotGalleryToggle() {
     let btn = document.getElementById('shotAllGalleryBtn')
-    if (btn) return btn
     const dialog = document.getElementById('shotDialog')
     if (!dialog) return null
+    if (btn) return btn
     const choices = dialog.querySelector('.shotChoices')
     btn = makeBtn('All turns & snapshots', () => openAllShotsCompare(), '', 'Compare screenshots across all turns and golden snapshots')
     btn.id = 'shotAllGalleryBtn'
@@ -516,7 +1065,21 @@
       }
 
       const info = makeEl('div', undefined, 'goldenInfo')
-      info.append(makeEl('strong', snap.name, 'goldenName'))
+      const titleRow = makeEl('div', undefined, 'goldenNameRow')
+      titleRow.append(makeEl('strong', snap.name, 'goldenName'))
+      if (snap.quality && typeof snap.quality === 'object') {
+        const flat = Number(snap.quality.flatTiles || 0)
+        const luma = Math.round(Number(snap.quality.meanLuma || 0))
+        const edge = Number(snap.quality.edgePct || 0).toFixed(1)
+        const badge = makeEl(
+          'span',
+          `Luma ${luma} · Detail ${edge}% · ${flat}/16 flat`,
+          'goldenQuality' + (flat >= 10 ? ' is-warning' : ''),
+        )
+        if (flat >= 10) badge.title = 'High flat/untextured tile count — check textures & shading'
+        titleRow.append(badge)
+      }
+      info.append(titleRow)
       const metaBits = [
         snap.fileCount ? `${snap.fileCount} files` : '',
         snap.turnCount ? `Turn ${snap.turnCount}` : '',
@@ -526,7 +1089,13 @@
       if (snap.note) info.append(makeEl('span', snap.note, 'goldenNote'))
 
       const actions = makeEl('div', undefined, 'goldenActions')
-      const cmpBtn = makeBtn('Compare', () => openAllShotsCompare(snap.shotUrl), '', 'Open all turns & snapshots in visual diff slider')
+      const cmpBtn = makeBtn(
+        'Compare',
+        () => openSnapshotDiff(snap),
+        'goldenCompareBtn',
+        snap.shotUrl ? 'Diff vs Latest capture (50% split)' : 'Open all turns & snapshots in visual diff slider',
+      )
+      cmpBtn.setAttribute('aria-label', snap.shotUrl ? `Compare ${snap.name} with latest capture` : `Open visual diff gallery`)
       const restoreBtn = makeBtn('Restore', async () => {
         if (!window.confirm(`Restore draft files from golden snapshot "${snap.name}"? Unpinned draft changes will be replaced.`)) return
         setGoldenError('')
@@ -638,11 +1207,15 @@
     return dialog
   }
 
-  async function openGoldenDialog() {
+  async function openGoldenDialog(prefillName = '') {
     const dialog = ensureGoldenDialog()
     const sessionDlg = document.getElementById('sessionActions')
     if (sessionDlg?.open) sessionDlg.close()
     setGoldenError('')
+    const nameInput = document.getElementById('goldenNameInput')
+    if (prefillName && typeof prefillName === 'string' && nameInput && !nameInput.value.trim()) {
+      nameInput.value = prefillName.trim().slice(0, 80)
+    }
     renderGoldenList()
     if (!dialog.open && typeof dialog.showModal === 'function') dialog.showModal()
     try {
@@ -670,7 +1243,7 @@
     ensureQueueBar()
     ensureSessionActionButton()
     ensureGoldenDialog()
-    ensureShotGalleryToggle()
+    ensureShotEnhancements()
     bindPromptShortcuts()
     updateQueueButton()
     renderQueueBar()
@@ -684,12 +1257,17 @@
   }
 
   function setProject(project, activeId) {
+    const prevId = state.projectId
     state.project = project || null
     state.projectId = project?.id || null
     state.activeId = activeId || null
     if (state.snapshotsProjectId !== state.projectId) {
       state.snapshots = []
       state.snapshotsProjectId = null
+    }
+    if (prevId !== state.projectId) {
+      state.diffCache.clear()
+      state.lastDiffKey = ''
     }
     init()
   }
@@ -707,6 +1285,8 @@
     refreshSnapshots,
     collectAllShots,
     openAllShotsCompare,
+    openSnapshotDiff,
+    updateDiffMetrics,
   }
 
   if (document.readyState === 'loading') {

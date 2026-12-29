@@ -2880,3 +2880,420 @@ K qsa_pool_decode(const float* pos,const float* raw,const float* tail,const floa
     }
     pooled[(last/4)*128+T]=qsa_norm(v*0.25f,gamma,(int)pos[1]+Y-3);
 }
+
+// ============================================================================
+// Verify-specialized Hot-Cache DP4A Kernels (n = 2..5, bit-exact with _grp).
+// Eliminates local-memory spill of float total[8] in q4_hot_gu*_grp and
+// fully unrolls valid = 1, 2, 3, 4 with parallel warp-0 queue loads + ILP.
+// Preserves exact FP32 __fadd_rn / __fsub_rn / __fmul_rn accumulation order.
+// ============================================================================
+template<int M>
+D void q4_hot_gu12_unroll(const u8* __restrict__ w,const int4* __restrict__ q_rows,
+                          float* __restrict__ eg,float* __restrict__ eu,
+                          const int* __restrict__ sh_tok,const int* __restrict__ sh_slot,int row){
+    const int j=W&7;
+    const int sh=(j&1)*4;
+    float total[M];
+    #pragma unroll
+    for(int m=0;m<M;m++)total[m]=0.f;
+    #pragma unroll
+    for(int k=0;k<8;k+=4){
+        int b=k+(W>>3);
+        const u8* p=w+(size_t)(row*8+b)*144;
+        uint4 hdr=__ldg((const uint4*)p);
+        int sc,mn;
+        if(j<4){
+            sc=(hdr.y>>(j*8))&63;
+            mn=(hdr.z>>(j*8))&63;
+        }else{
+            int s=(j-4)*8;
+            sc=((hdr.w>>s)&15)|(((hdr.y>>(s+6))&3)<<4);
+            mn=((hdr.w>>(s+4))&15)|(((hdr.z>>(s+6))&3)<<4);
+        }
+        const int4* lo=(const int4*)(p+16+32*(j>>1));
+        int4 l0=__ldg(lo),l1=__ldg(lo+1);
+        int q0x=(l0.x>>sh)&0x0f0f0f0f,q0y=(l0.y>>sh)&0x0f0f0f0f,q0z=(l0.z>>sh)&0x0f0f0f0f,q0w=(l0.w>>sh)&0x0f0f0f0f;
+        int q1x=(l1.x>>sh)&0x0f0f0f0f,q1y=(l1.y>>sh)&0x0f0f0f0f,q1z=(l1.z>>sh)&0x0f0f0f0f,q1w=(l1.w>>sh)&0x0f0f0f0f;
+        float dh=fp(hdr.x&0xffffu),mh=fp(hdr.x>>16);
+        int off=(b*8+j)*2;
+        int d[M],bias[M];
+        #pragma unroll
+        for(int m=0;m<M;m++){
+            const int4* q=q_rows+(size_t)sh_tok[m]*160;
+            int4 x0=__ldg(q+off),x1=__ldg(q+off+1);
+            int dm=0;
+            dm=dp_u(q0x,x0.x,dm);dm=dp_u(q0y,x0.y,dm);dm=dp_u(q0z,x0.z,dm);dm=dp_u(q0w,x0.w,dm);
+            dm=dp_u(q1x,x1.x,dm);dm=dp_u(q1y,x1.y,dm);dm=dp_u(q1z,x1.z,dm);dm=dp_u(q1w,x1.w,dm);
+            d[m]=dm*sc;
+            bias[m]=__ldg((const int*)(q+128)+b*8+j)*mn;
+        }
+        #pragma unroll
+        for(int t=4;t;t>>=1){
+            #pragma unroll
+            for(int m=0;m<M;m++){
+                d[m]+=__shfl_xor_sync(FULL,d[m],t,8);
+                bias[m]+=__shfl_xor_sync(FULL,bias[m],t,8);
+            }
+        }
+        #pragma unroll
+        for(int m=0;m<M;m++){
+            const int4* q=q_rows+(size_t)sh_tok[m]*160;
+            float v=__fmul_rn(__fsub_rn(__fmul_rn(float(d[m]),dh),__fmul_rn(float(bias[m]),mh)),__ldg((const float*)(q+144)+b));
+            #pragma unroll
+            for(int t=0;t<4;t++)total[m]=__fadd_rn(total[m],__shfl_sync(FULL,v,t*8));
+        }
+    }
+    if(!W){
+        float* dst=row<512?eg:eu;
+        int rdst=row<512?row:(row-512);
+        #pragma unroll
+        for(int m=0;m<M;m++)dst[(size_t)sh_slot[m]*512+rdst]=total[m];
+    }
+}
+
+K q4_hot_gu12_v4(const u8* const* __restrict__ table,const int4* __restrict__ q_rows,
+                 float* __restrict__ eg,float* __restrict__ eu,int n,
+                 const int* __restrict__ queues,const int* __restrict__ counts,const int* __restrict__ tiles){
+    __shared__ int sh_tok[8];
+    __shared__ int sh_slot[8];
+    __shared__ int sh_valid;
+    __shared__ const u8* sh_w;
+    __shared__ float sh_acc[4][8];
+    if(T<32){
+        int v=0,e=0,s=0;
+        if(!T){
+            if(Y>=tiles[0]){sh_valid=0;}
+            else{
+                int tile=tiles[1+Y];
+                e=tile&255;s=tile>>8;
+                const u8* wp=table[e];
+                sh_w=wp;
+                v=wp?min(8,counts[e]-s):0;
+                sh_valid=v;
+            }
+        }
+        e=__shfl_sync(FULL,e,0);
+        s=__shfl_sync(FULL,s,0);
+        v=__shfl_sync(FULL,v,0);
+        if(T<v){
+            int sl=queues[e*n+s+T];
+            sh_slot[T]=sl;
+            sh_tok[T]=sl>>3;
+        }
+    }
+    __syncthreads();
+    int valid=sh_valid;
+    if(!valid)return;
+    const u8* w=sh_w;
+    const int warp=T>>5;
+    const int row=B*4+warp;
+    switch(valid){
+        case 1: q4_hot_gu12_unroll<1>(w,q_rows,eg,eu,sh_tok,sh_slot,row); return;
+        case 2: q4_hot_gu12_unroll<2>(w,q_rows,eg,eu,sh_tok,sh_slot,row); return;
+        case 3: q4_hot_gu12_unroll<3>(w,q_rows,eg,eu,sh_tok,sh_slot,row); return;
+        case 4: q4_hot_gu12_unroll<4>(w,q_rows,eg,eu,sh_tok,sh_slot,row); return;
+        default: break;
+    }
+    const int j=W&7;
+    const int sh=(j&1)*4;
+    #pragma unroll
+    for(int k=0;k<8;k+=4){
+        int b=k+(W>>3);
+        const u8* p=w+(size_t)(row*8+b)*144;
+        uint4 hdr=__ldg((const uint4*)p);
+        int sc,mn;
+        if(j<4){
+            sc=(hdr.y>>(j*8))&63;
+            mn=(hdr.z>>(j*8))&63;
+        }else{
+            int s=(j-4)*8;
+            sc=((hdr.w>>s)&15)|(((hdr.y>>(s+6))&3)<<4);
+            mn=((hdr.w>>(s+4))&15)|(((hdr.z>>(s+6))&3)<<4);
+        }
+        const int4* lo=(const int4*)(p+16+32*(j>>1));
+        int4 l0=__ldg(lo),l1=__ldg(lo+1);
+        int q0x=(l0.x>>sh)&0x0f0f0f0f,q0y=(l0.y>>sh)&0x0f0f0f0f,q0z=(l0.z>>sh)&0x0f0f0f0f,q0w=(l0.w>>sh)&0x0f0f0f0f;
+        int q1x=(l1.x>>sh)&0x0f0f0f0f,q1y=(l1.y>>sh)&0x0f0f0f0f,q1z=(l1.z>>sh)&0x0f0f0f0f,q1w=(l1.w>>sh)&0x0f0f0f0f;
+        float dh=fp(hdr.x&0xffffu),mh=fp(hdr.x>>16);
+        int off=(b*8+j)*2;
+        for(int m=0;m<valid;m++){
+            const int4* q=q_rows+(size_t)sh_tok[m]*160;
+            int4 x0=__ldg(q+off),x1=__ldg(q+off+1);
+            int d=0;
+            d=dp_u(q0x,x0.x,d);d=dp_u(q0y,x0.y,d);d=dp_u(q0z,x0.z,d);d=dp_u(q0w,x0.w,d);
+            d=dp_u(q1x,x1.x,d);d=dp_u(q1y,x1.y,d);d=dp_u(q1z,x1.z,d);d=dp_u(q1w,x1.w,d);
+            d*=sc;
+            int bias=__ldg((const int*)(q+128)+b*8+j)*mn;
+            #pragma unroll
+            for(int t=4;t;t>>=1){
+                d+=__shfl_xor_sync(FULL,d,t,8);
+                bias+=__shfl_xor_sync(FULL,bias,t,8);
+            }
+            float v=__fmul_rn(__fsub_rn(__fmul_rn(float(d),dh),__fmul_rn(float(bias),mh)),__ldg((const float*)(q+144)+b));
+            float tot=(k==0||W)?0.f:sh_acc[warp][m];
+            #pragma unroll
+            for(int t=0;t<4;t++)tot=__fadd_rn(tot,__shfl_sync(FULL,v,t*8));
+            if(!W){
+                if(k==0)sh_acc[warp][m]=tot;
+                else{
+                    int sl=sh_slot[m];
+                    if(row<512)eg[(size_t)sl*512+row]=tot;
+                    else eu[(size_t)sl*512+(row-512)]=tot;
+                }
+            }
+        }
+    }
+}
+
+template<int M>
+D void q4_hot_gu23_unroll(const u8* __restrict__ mat,const int4* __restrict__ q_rows,
+                          float* __restrict__ eg,float* __restrict__ eu,
+                          const int* __restrict__ sh_tok,const int* __restrict__ sh_slot,int row,int rloc){
+    const int j=W&7;
+    float total[M];
+    #pragma unroll
+    for(int m=0;m<M;m++)total[m]=0.f;
+    #pragma unroll
+    for(int k=0;k<8;k+=4){
+        int b=k+(W>>3);
+        const u8* p=mat+(size_t)(rloc*8+b)*136;
+        uint2 hdr=__ldg((const uint2*)p);
+        int hi=(int)(hdr.x>>16);
+        int low=(int)((hdr.y>>(4*j))&15);
+        int sc=(low|(((hi>>(2*j))&3)<<4))-32;
+        const uint2* wp=(const uint2*)(p+8+j*16);
+        uint2 p0=__ldg(wp),p1=__ldg(wp+1);
+        int wl0=iq4_lut4(p0.x),wh0=iq4_lut4(p0.x>>4);
+        int wl1=iq4_lut4(p0.y),wh1=iq4_lut4(p0.y>>4);
+        int wl2=iq4_lut4(p1.x),wh2=iq4_lut4(p1.x>>4);
+        int wl3=iq4_lut4(p1.y),wh3=iq4_lut4(p1.y>>4);
+        float dh=fp(hdr.x&0xffffu);
+        int off=(b*8+j)*2;
+        int d[M];
+        #pragma unroll
+        for(int m=0;m<M;m++){
+            const int4* q=q_rows+(size_t)sh_tok[m]*160;
+            int4 xl=__ldg(q+off),xh=__ldg(q+off+1);
+            int dm=0;
+            dm=dp(wl0,xl.x,dm);dm=dp(wh0,xh.x,dm);
+            dm=dp(wl1,xl.y,dm);dm=dp(wh1,xh.y,dm);
+            dm=dp(wl2,xl.z,dm);dm=dp(wh2,xh.z,dm);
+            dm=dp(wl3,xl.w,dm);dm=dp(wh3,xh.w,dm);
+            d[m]=dm*sc;
+        }
+        #pragma unroll
+        for(int t=4;t;t>>=1){
+            #pragma unroll
+            for(int m=0;m<M;m++)d[m]+=__shfl_xor_sync(FULL,d[m],t,8);
+        }
+        #pragma unroll
+        for(int m=0;m<M;m++){
+            const int4* q=q_rows+(size_t)sh_tok[m]*160;
+            float v=__fmul_rn(__fmul_rn(float(d[m]),dh),__ldg((const float*)(q+144)+b));
+            #pragma unroll
+            for(int t=0;t<4;t++)total[m]=__fadd_rn(total[m],__shfl_sync(FULL,v,t*8));
+        }
+    }
+    if(!W){
+        float* dst=row<512?eg:eu;
+        int rdst=row<512?row:(row-512);
+        #pragma unroll
+        for(int m=0;m<M;m++)dst[(size_t)sh_slot[m]*512+rdst]=total[m];
+    }
+}
+
+K q4_hot_gu23_v4(const u8* const* __restrict__ table,const int4* __restrict__ q_rows,
+                 float* __restrict__ eg,float* __restrict__ eu,int n,
+                 const int* __restrict__ queues,const int* __restrict__ counts,const int* __restrict__ tiles){
+    __shared__ int sh_tok[8];
+    __shared__ int sh_slot[8];
+    __shared__ int sh_valid;
+    __shared__ const u8* sh_w;
+    __shared__ float sh_acc[4][8];
+    if(T<32){
+        int v=0,e=0,s=0;
+        if(!T){
+            if(Y>=tiles[0]){sh_valid=0;}
+            else{
+                int tile=tiles[1+Y];
+                e=tile&255;s=tile>>8;
+                const u8* wp=table[e];
+                sh_w=wp;
+                v=wp?min(8,counts[e]-s):0;
+                sh_valid=v;
+            }
+        }
+        e=__shfl_sync(FULL,e,0);
+        s=__shfl_sync(FULL,s,0);
+        v=__shfl_sync(FULL,v,0);
+        if(T<v){
+            int sl=queues[e*n+s+T];
+            sh_slot[T]=sl;
+            sh_tok[T]=sl>>3;
+        }
+    }
+    __syncthreads();
+    int valid=sh_valid;
+    if(!valid)return;
+    const int warp=T>>5;
+    const int row=B*4+warp;
+    const u8* mat=row<512?sh_w:(sh_w+HOT_UP_OFF);
+    const int rloc=row<512?row:(row-512);
+    switch(valid){
+        case 1: q4_hot_gu23_unroll<1>(mat,q_rows,eg,eu,sh_tok,sh_slot,row,rloc); return;
+        case 2: q4_hot_gu23_unroll<2>(mat,q_rows,eg,eu,sh_tok,sh_slot,row,rloc); return;
+        case 3: q4_hot_gu23_unroll<3>(mat,q_rows,eg,eu,sh_tok,sh_slot,row,rloc); return;
+        case 4: q4_hot_gu23_unroll<4>(mat,q_rows,eg,eu,sh_tok,sh_slot,row,rloc); return;
+        default: break;
+    }
+    const int j=W&7;
+    #pragma unroll
+    for(int k=0;k<8;k+=4){
+        int b=k+(W>>3);
+        const u8* p=mat+(size_t)(rloc*8+b)*136;
+        uint2 hdr=__ldg((const uint2*)p);
+        int hi=(int)(hdr.x>>16);
+        int low=(int)((hdr.y>>(4*j))&15);
+        int sc=(low|(((hi>>(2*j))&3)<<4))-32;
+        const uint2* wp=(const uint2*)(p+8+j*16);
+        uint2 p0=__ldg(wp),p1=__ldg(wp+1);
+        int wl0=iq4_lut4(p0.x),wh0=iq4_lut4(p0.x>>4);
+        int wl1=iq4_lut4(p0.y),wh1=iq4_lut4(p0.y>>4);
+        int wl2=iq4_lut4(p1.x),wh2=iq4_lut4(p1.x>>4);
+        int wl3=iq4_lut4(p1.y),wh3=iq4_lut4(p1.y>>4);
+        float dh=fp(hdr.x&0xffffu);
+        int off=(b*8+j)*2;
+        for(int m=0;m<valid;m++){
+            const int4* q=q_rows+(size_t)sh_tok[m]*160;
+            int4 xl=__ldg(q+off),xh=__ldg(q+off+1);
+            int d=0;
+            d=dp(wl0,xl.x,d);d=dp(wh0,xh.x,d);
+            d=dp(wl1,xl.y,d);d=dp(wh1,xh.y,d);
+            d=dp(wl2,xl.z,d);d=dp(wh2,xh.z,d);
+            d=dp(wl3,xl.w,d);d=dp(wh3,xh.w,d);
+            d*=sc;
+            #pragma unroll
+            for(int t=4;t;t>>=1)d+=__shfl_xor_sync(FULL,d,t,8);
+            float v=__fmul_rn(__fmul_rn(float(d),dh),__ldg((const float*)(q+144)+b));
+            float tot=(k==0||W)?0.f:sh_acc[warp][m];
+            #pragma unroll
+            for(int t=0;t<4;t++)tot=__fadd_rn(tot,__shfl_sync(FULL,v,t*8));
+            if(!W){
+                if(k==0)sh_acc[warp][m]=tot;
+                else{
+                    int sl=sh_slot[m];
+                    if(row<512)eg[(size_t)sl*512+row]=tot;
+                    else eu[(size_t)sl*512+(row-512)]=tot;
+                }
+            }
+        }
+    }
+}
+
+template<int M>
+D void q4_hot_down13_unroll(const signed char* __restrict__ h_all,float* __restrict__ ex,
+                            const int* __restrict__ sh_slot,int m0,int row,int lane16,int b,int j,
+                            int q0x,int q0y,int q0z,int q0w,int q1x,int q1y,int q1z,int q1w,
+                            int sc,int mn,float dh,float mh){
+    int off=(b*8+j)*2;
+    int d[M],bias[M];
+    #pragma unroll
+    for(int m=0;m<M;m++){
+        const signed char* hs=h_all+(size_t)sh_slot[m0+m]*HOT_H_STRIDE;
+        int4 x0=__ldg((const int4*)hs+off),x1=__ldg((const int4*)hs+off+1);
+        int dm=0;
+        dm=dp_u(q0x,x0.x,dm);dm=dp_u(q0y,x0.y,dm);dm=dp_u(q0z,x0.z,dm);dm=dp_u(q0w,x0.w,dm);
+        dm=dp_u(q1x,x1.x,dm);dm=dp_u(q1y,x1.y,dm);dm=dp_u(q1z,x1.z,dm);dm=dp_u(q1w,x1.w,dm);
+        d[m]=dm*sc;
+        bias[m]=__ldg((const int*)(hs+512)+b*8+j)*mn;
+    }
+    #pragma unroll
+    for(int t=4;t;t>>=1){
+        #pragma unroll
+        for(int m=0;m<M;m++){
+            d[m]+=__shfl_xor_sync(FULL,d[m],t,8);
+            bias[m]+=__shfl_xor_sync(FULL,bias[m],t,8);
+        }
+    }
+    float v[M],u[M];
+    #pragma unroll
+    for(int m=0;m<M;m++){
+        const signed char* hs=h_all+(size_t)sh_slot[m0+m]*HOT_H_STRIDE;
+        v[m]=__fmul_rn(__fsub_rn(__fmul_rn(float(d[m]),dh),__fmul_rn(float(bias[m]),mh)),__ldg((const float*)(hs+576)+b));
+        u[m]=__shfl_xor_sync(FULL,v[m],8,16);
+    }
+    if(!lane16){
+        #pragma unroll
+        for(int m=0;m<M;m++)ex[(size_t)sh_slot[m0+m]*2048+row]=__fadd_rn(v[m],u[m]);
+    }
+}
+
+K q4_hot_down13_v4(const u8* const* __restrict__ table,const signed char* __restrict__ h_all,
+                   float* __restrict__ ex,int n,
+                   const int* __restrict__ queues,const int* __restrict__ counts,const int* __restrict__ tiles){
+    __shared__ int sh_slot[8];
+    __shared__ int sh_valid;
+    __shared__ const u8* sh_down;
+    if(T<32){
+        int v=0,e=0,s=0;
+        if(!T){
+            if(Y>=tiles[0]){sh_valid=0;}
+            else{
+                int tile=tiles[1+Y];
+                e=tile&255;s=tile>>8;
+                const u8* wp=table[e];
+                sh_down=wp?(wp+HOT_DOWN_OFF):nullptr;
+                v=wp?min(8,counts[e]-s):0;
+                sh_valid=v;
+            }
+        }
+        e=__shfl_sync(FULL,e,0);
+        s=__shfl_sync(FULL,s,0);
+        v=__shfl_sync(FULL,v,0);
+        if(T<v)sh_slot[T]=queues[e*n+s+T];
+    }
+    __syncthreads();
+    int valid=sh_valid;
+    if(!valid)return;
+    const u8* down=sh_down;
+    const int row=B*8+T/16;
+    const int lane16=T&15;
+    const int b=lane16>>3;
+    const int j=lane16&7;
+    const u8* p=down+(size_t)(row*2+b)*176;
+    uint4 hdr=__ldg((const uint4*)p);
+    int sc,mn;
+    if(j<4){
+        sc=(hdr.y>>(j*8))&63;
+        mn=(hdr.z>>(j*8))&63;
+    }else{
+        int s=(j-4)*8;
+        sc=((hdr.w>>s)&15)|(((hdr.y>>(s+6))&3)<<4);
+        mn=((hdr.w>>(s+4))&15)|(((hdr.z>>(s+6))&3)<<4);
+    }
+    const int4* lo=(const int4*)(p+48+32*(j>>1));
+    const int4* hi=(const int4*)(p+16);
+    int sh=(j&1)*4;
+    int4 l0=__ldg(lo),h0=__ldg(hi),l1=__ldg(lo+1),h1=__ldg(hi+1);
+    int q0x=((l0.x>>sh)&0x0f0f0f0f)|(((h0.x>>j)&0x01010101)<<4);
+    int q0y=((l0.y>>sh)&0x0f0f0f0f)|(((h0.y>>j)&0x01010101)<<4);
+    int q0z=((l0.z>>sh)&0x0f0f0f0f)|(((h0.z>>j)&0x01010101)<<4);
+    int q0w=((l0.w>>sh)&0x0f0f0f0f)|(((h0.w>>j)&0x01010101)<<4);
+    int q1x=((l1.x>>sh)&0x0f0f0f0f)|(((h1.x>>j)&0x01010101)<<4);
+    int q1y=((l1.y>>sh)&0x0f0f0f0f)|(((h1.y>>j)&0x01010101)<<4);
+    int q1z=((l1.z>>sh)&0x0f0f0f0f)|(((h1.z>>j)&0x01010101)<<4);
+    int q1w=((l1.w>>sh)&0x0f0f0f0f)|(((h1.w>>j)&0x01010101)<<4);
+    float dh=fp(hdr.x&0xffffu),mh=fp(hdr.x>>16);
+    int m=0;
+    if(valid>=4){
+        q4_hot_down13_unroll<4>(h_all,ex,sh_slot,0,row,lane16,b,j,q0x,q0y,q0z,q0w,q1x,q1y,q1z,q1w,sc,mn,dh,mh);
+        m=4;
+    }
+    switch(valid-m){
+        case 1: q4_hot_down13_unroll<1>(h_all,ex,sh_slot,m,row,lane16,b,j,q0x,q0y,q0z,q0w,q1x,q1y,q1z,q1w,sc,mn,dh,mh); break;
+        case 2: q4_hot_down13_unroll<2>(h_all,ex,sh_slot,m,row,lane16,b,j,q0x,q0y,q0z,q0w,q1x,q1y,q1z,q1w,sc,mn,dh,mh); break;
+        case 3: q4_hot_down13_unroll<3>(h_all,ex,sh_slot,m,row,lane16,b,j,q0x,q0y,q0z,q0w,q1x,q1y,q1z,q1w,sc,mn,dh,mh); break;
+        case 4: q4_hot_down13_unroll<4>(h_all,ex,sh_slot,m,row,lane16,b,j,q0x,q0y,q0z,q0w,q1x,q1y,q1z,q1w,sc,mn,dh,mh); break;
+        default: break;
+    }
+}

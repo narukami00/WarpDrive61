@@ -290,9 +290,14 @@
   cursor: default;
 }
 
-#shotDialog .si-tool-btn[aria-pressed="true"] {
+#shotDialog .si-tool-btn[aria-pressed="true"],
+#shotDialog #shotDownloadBtn[data-si-feedback="saved"] {
   background: var(--si-selected);
   color: var(--si-accent);
+}
+
+#shotDialog .si-tool-btn:active:not(:disabled) {
+  transform: scale(0.95);
 }
 
 #shotDialog .si-tool-btn svg {
@@ -477,8 +482,34 @@
   opacity: 0;
 }
 
+#shotDialog #shotFrame:focus {
+  outline: none;
+}
+
 #shotDialog[data-si-mode="single"][data-si-has-pair="true"] #shotCompare #shotOverlay {
   clip-path: none !important;
+}
+
+/* Hold Space to Peek Before */
+#shotDialog[data-si-peek="true"] #shotCompare #shotImg {
+  opacity: 1 !important;
+}
+
+#shotDialog[data-si-peek="true"] #shotCompare #shotOverlay {
+  opacity: 0 !important;
+}
+
+#shotDialog[data-si-peek="true"] .si-divider-handle,
+#shotDialog[data-si-peek="true"] .si-corner-badge--after {
+  opacity: 0 !important;
+}
+
+#shotDialog[data-si-peek="true"] .si-corner-badge--before {
+  display: inline-flex !important;
+  opacity: 1 !important;
+  background: color-mix(in srgb, var(--si-accent) 90%, #000 10%);
+  border-color: color-mix(in srgb, var(--si-accent) 95%, #fff 5%);
+  color: var(--si-on-accent);
 }
 
 /* On-canvas draggable wipe divider handle */
@@ -811,10 +842,15 @@
   transition: background 0.14s var(--si-ease), color 0.14s var(--si-ease), border-color 0.14s var(--si-ease);
 }
 
-#shotDialog #shotSwapBtn:hover {
+#shotDialog #shotSwapBtn:hover:not(:disabled) {
   background: var(--si-hover);
   color: var(--si-accent);
   border-color: color-mix(in srgb, var(--si-accent) 45%, var(--si-line));
+}
+
+#shotDialog #shotSwapBtn:disabled {
+  opacity: 0.38;
+  cursor: default;
 }
 
 #shotDialog #shotSwapBtn svg {
@@ -944,6 +980,18 @@
   background: transparent;
 }
 
+#shotDialog .si-kbd-hint {
+  flex: 0 1 auto;
+  margin-right: 4px;
+  color: var(--si-muted);
+  opacity: 0.72;
+  font: 500 10.5px/1 var(--si-font-mono);
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  user-select: none;
+  pointer-events: none;
+}
+
 #shotDialog footer button {
   height: 32px;
   padding: 0 13px;
@@ -955,12 +1003,25 @@
   font-weight: 580;
   white-space: nowrap;
   cursor: pointer;
-  transition: background 0.14s var(--si-ease), border-color 0.14s var(--si-ease), color 0.14s var(--si-ease);
+  transition: background 0.14s var(--si-ease), border-color 0.14s var(--si-ease), color 0.14s var(--si-ease), transform 0.08s var(--si-ease), opacity 0.14s var(--si-ease);
 }
 
 #shotDialog footer button:hover:not(:disabled) {
   background: var(--si-hover);
   border-color: color-mix(in srgb, var(--si-accent) 40%, var(--si-line));
+}
+
+#shotDialog footer button:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
+#shotDialog footer button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+#shotDialog footer button[aria-busy="true"] {
+  cursor: progress;
 }
 
 #shotDialog footer button.primary {
@@ -986,6 +1047,12 @@
 /* ============================================================================
  * Responsive Narrow Viewports
  * ============================================================================ */
+
+@media (max-width: 1120px) {
+  #shotDialog .si-kbd-hint {
+    display: none;
+  }
+}
 
 @media (max-width: 900px) {
   #shotDialog {

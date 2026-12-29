@@ -1,0 +1,269 @@
+/* WarpDrive61 bespoke brand identity & signature hero layer.
+ * Adapts cleanly across all 6 themes: mint, iris, ember, paper, sage, clay.
+ */
+
+:root {
+  --wd-cut: var(--theme-rail, var(--rail, #0c0e12));
+  --wd-chip-bg: color-mix(in srgb, var(--accent) 12%, transparent);
+  --wd-chip-edge: color-mix(in srgb, var(--accent) 32%, var(--theme-line, var(--line, #2a333e)));
+  --wd-spec-bg: color-mix(in srgb, var(--raised, var(--panel, #181c22)) 84%, transparent);
+  --wd-spec-edge: color-mix(in srgb, var(--theme-line, var(--line, #2e3640)) 85%, transparent);
+}
+
+:root[data-theme="paper"],
+:root[data-theme="sage"],
+:root[data-theme="clay"] {
+  --wd-chip-bg: color-mix(in srgb, var(--accent) 10%, transparent);
+  --wd-chip-edge: color-mix(in srgb, var(--accent) 28%, var(--theme-line, var(--line, #c9d4e3)));
+  --wd-spec-bg: color-mix(in srgb, var(--panel, #ffffff) 88%, transparent);
+}
+
+/* Override index.html's monochrome fill rule for our multi-layer vector mark */
+.brand svg.wd-logo-svg,
+.bot svg.wd-logo-svg,
+.wd-brand-option svg.wd-logo-svg {
+  fill: none;
+  stroke: none;
+  color: var(--accent);
+  overflow: visible;
+  flex: none;
+}
+
+.brand svg.wd-logo-svg {
+  width: 28px;
+  height: 28px;
+  --wd-cut: var(--theme-rail, var(--rail, #0c0e12));
+  transition: transform 0.38s cubic-bezier(0.22, 1, 0.36, 1), color 0.2s ease;
+  transform-origin: center;
+}
+
+.brand:hover svg.wd-logo-svg {
+  transform: rotate(15deg) scale(1.04);
+}
+
+.bot svg.wd-logo-svg {
+  width: 22px;
+  height: 22px;
+  --wd-cut: var(--theme-base, var(--base, #101318));
+  transition: color 0.2s ease;
+}
+
+/* Subtle breathing core only while actively generating / working */
+body.wd-working .brand svg.wd-logo-svg,
+.bot.live svg.wd-logo-svg {
+  animation: wdLogoPulse 2.4s ease-in-out infinite;
+}
+
+@keyframes wdLogoPulse {
+  0%, 100% {
+    opacity: 1;
+    filter: drop-shadow(0 0 0 transparent);
+  }
+  50% {
+    opacity: 0.84;
+    filter: drop-shadow(0 0 6px color-mix(in srgb, var(--accent) 34%, transparent));
+  }
+}
+
+/* Precision aerospace wordmark lockup: WarpDrive + mono 61 chip */
+.brand .wd-brand-lockup {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  letter-spacing: -0.04em;
+  font-weight: 660;
+  color: var(--theme-ink, var(--ink, #f2f4f6));
+  line-height: 1;
+}
+
+.brand .wd-brand-lockup .wd-brand-chip {
+  font: 600 10.5px/1 var(--mono, Consolas, monospace);
+  letter-spacing: 0.04em;
+  color: var(--accent);
+  background: var(--wd-chip-bg);
+  border: 1px solid var(--wd-chip-edge);
+  padding: 3px 5px 2.5px;
+  border-radius: 5px;
+  transform: translateY(-0.5px);
+}
+
+body.rail .brand .wd-brand-lockup {
+  display: none;
+}
+
+/* Hero interactive wave canvas — seamlessly fused into background with zero clipped box edges */
+body.wd-warp-ready #wave {
+  display: none !important;
+}
+
+#hero {
+  overflow: visible !important;
+}
+
+#hero::before {
+  display: none !important;
+  content: none !important;
+}
+
+#wdWarpCanvas {
+  width: min(740px, 100%);
+  height: 184px;
+  display: block;
+  margin: -10px auto -8px;
+  pointer-events: none;
+  background: transparent;
+  filter: none;
+  -webkit-mask-image:
+    linear-gradient(to right, transparent 0%, #000 10%, #000 90%, transparent 100%),
+    linear-gradient(to bottom, transparent 0%, #000 14%, #000 86%, transparent 100%);
+  -webkit-mask-composite: source-in;
+  mask-image:
+    linear-gradient(to right, transparent 0%, #000 10%, #000 90%, transparent 100%),
+    linear-gradient(to bottom, transparent 0%, #000 14%, #000 86%, transparent 100%);
+  mask-composite: intersect;
+}
+
+@media (max-width: 550px) {
+  #wdWarpCanvas {
+    height: 128px;
+    margin: -4px auto -4px;
+  }
+}
+
+@media (max-height: 580px) {
+  #wdWarpCanvas,
+  .wd-hero-specs {
+    display: none !important;
+  }
+}
+
+/* Quiet aerospace telemetry readout strip below #hero p */
+.wd-hero-specs {
+  margin: 14px auto 0;
+  padding: 6px 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 0;
+  max-width: min(94%, 640px);
+  border-radius: 999px;
+  border: 1px solid var(--wd-spec-edge);
+  background: var(--wd-spec-bg);
+  color: var(--theme-muted, var(--muted, #969da8));
+  font: 11.5px/1.3 var(--mono, Consolas, monospace);
+  letter-spacing: 0.015em;
+  transition: border-color 0.18s ease, color 0.18s ease, background-color 0.18s ease;
+}
+
+.wd-hero-specs:hover {
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--wd-spec-edge));
+  color: var(--theme-ink, var(--ink, #f2f4f6));
+  background: color-mix(in srgb, var(--accent) 6%, var(--wd-spec-bg));
+}
+
+.wd-hero-specs .wd-spec-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  margin-right: 8px;
+  flex: none;
+  opacity: 0.85;
+}
+
+.wd-hero-specs .wd-spec-sep {
+  margin: 0 7px;
+  opacity: 0.42;
+}
+
+.wd-hero-specs .wd-spec-key {
+  color: var(--theme-ink, var(--ink, #f2f4f6));
+  font-weight: 500;
+}
+
+/* Live Brand Mark picker inside #paletteDialog */
+.wd-brand-picker {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--theme-line, var(--line, #2a333e));
+}
+
+.wd-brand-picker-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.wd-brand-picker-head strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--theme-ink, var(--ink, #f2f4f6));
+}
+
+.wd-brand-picker-head span {
+  font-size: 11.5px;
+  color: var(--theme-muted, var(--muted, #969da8));
+}
+
+.wd-brand-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.wd-brand-option {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 10px 6px 8px;
+  border-radius: 12px;
+  border: 1.5px solid var(--theme-line, var(--line, #2a333e));
+  background: var(--theme-panel, var(--panel, #181c22));
+  color: var(--theme-muted, var(--muted, #969da8));
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.1;
+  transition: border-color 0.16s ease, background-color 0.16s ease, color 0.16s ease;
+}
+
+.wd-brand-option:hover {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--theme-line, var(--line, #2a333e)));
+  color: var(--theme-ink, var(--ink, #f2f4f6));
+}
+
+.wd-brand-option[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--selected, color-mix(in srgb, var(--accent) 13%, var(--theme-panel, #181c22)));
+  color: var(--theme-ink, var(--ink, #f2f4f6));
+}
+
+.wd-brand-option svg.wd-logo-svg {
+  width: 28px;
+  height: 28px;
+  --wd-cut: var(--theme-panel, var(--panel, #181c22));
+}
+
+.wd-brand-option[aria-pressed="true"] svg.wd-logo-svg {
+  --wd-cut: var(--selected, color-mix(in srgb, var(--accent) 13%, var(--theme-panel, #181c22)));
+}
+
+@media (max-width: 420px) {
+  .wd-brand-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .brand svg.wd-logo-svg,
+  .wd-hero-specs,
+  .wd-brand-option {
+    transition: none !important;
+  }
+  body.wd-working .brand svg.wd-logo-svg,
+  .bot.live svg.wd-logo-svg {
+    animation: none !important;
+  }
+}

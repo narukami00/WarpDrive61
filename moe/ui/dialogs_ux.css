@@ -47,7 +47,7 @@ dialog#shotDialog[open] {
 dialog.warp-dlg-upgraded {
   padding: 0 !important;
   overflow: hidden !important;
-  max-height: min(88dvh, 780px) !important;
+  max-height: min(92dvh, 840px) !important;
   border-radius: 16px;
   border: 1px solid color-mix(in srgb, var(--theme-line, var(--line, #303842)) 90%, transparent);
   background: var(--theme-panel, var(--panel, #181c22));
@@ -86,7 +86,7 @@ dialog.warp-dlg-upgraded .warp-dlg-head {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 16px 20px 14px;
+  padding: 18px 24px 16px;
   margin: 0 !important;
   border-bottom: 1px solid color-mix(in srgb, var(--theme-line, var(--line, #292e35)) 75%, transparent);
   background: var(--theme-panel, var(--panel, #181c22));
@@ -113,15 +113,17 @@ dialog.warp-dlg-upgraded .warp-dlg-head h3 {
 }
 
 dialog.warp-dlg-upgraded#preferences .warp-dlg-head {
+  padding: 18px 24px 16px;
   font-size: 17px;
   font-weight: 600;
   letter-spacing: -0.015em;
+  line-height: 1.3;
   color: var(--theme-ink, var(--ink, #f2f4f6));
 }
 
 /* ── Crisp top-right × close button ── */
 .warp-dlg-x,
-dialog.warp-dlg-upgraded .warp-dlg-head > button.warp-dlg-x-native {
+dialog.warp-dlg-upgraded .warp-dlg-head button.warp-dlg-x-native {
   flex: none;
   width: 32px;
   height: 32px;
@@ -143,24 +145,25 @@ dialog.warp-dlg-upgraded .warp-dlg-head > button.warp-dlg-x-native {
 }
 
 .warp-dlg-x:hover,
-dialog.warp-dlg-upgraded .warp-dlg-head > button.warp-dlg-x-native:hover {
+dialog.warp-dlg-upgraded .warp-dlg-head button.warp-dlg-x-native:hover {
   background: var(--hover, color-mix(in srgb, var(--theme-ink, #fff) 8%, transparent));
   color: var(--theme-ink, var(--ink, #f2f4f6));
   border-color: color-mix(in srgb, var(--theme-line, var(--line, #292e35)) 60%, transparent);
 }
 
 .warp-dlg-x:active,
-dialog.warp-dlg-upgraded .warp-dlg-head > button.warp-dlg-x-native:active {
+dialog.warp-dlg-upgraded .warp-dlg-head button.warp-dlg-x-native:active {
   background: color-mix(in srgb, var(--theme-ink, #fff) 12%, transparent);
 }
 
 .warp-dlg-x:focus-visible,
-dialog.warp-dlg-upgraded .warp-dlg-head > button.warp-dlg-x-native:focus-visible {
+dialog.warp-dlg-upgraded .warp-dlg-head button.warp-dlg-x-native:focus-visible {
   outline: 2px solid var(--accent, var(--theme-accent, #78f5d0));
   outline-offset: 1px;
 }
 
-.warp-dlg-x svg {
+.warp-dlg-x svg,
+dialog.warp-dlg-upgraded .warp-dlg-head button.warp-dlg-x-native svg {
   width: 16px;
   height: 16px;
   display: block;
@@ -174,7 +177,7 @@ dialog.warp-dlg-upgraded .warp-dlg-head > button.warp-dlg-x-native:focus-visible
 /* ── Optional pinned search bar (#commandDialog) ── */
 dialog.warp-dlg-upgraded .warp-dlg-search {
   flex: none;
-  padding: 12px 20px 10px;
+  padding: 12px 24px 10px;
   border-bottom: 1px solid color-mix(in srgb, var(--theme-line, var(--line, #292e35)) 60%, transparent);
   background: var(--theme-panel, var(--panel, #181c22));
 }
@@ -201,7 +204,8 @@ dialog.warp-dlg-upgraded .warp-dlg-body {
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
-  padding: 16px 20px;
+  padding: 20px 24px 24px;
+  scroll-padding-bottom: 24px;
   scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--theme-muted, var(--muted, #8e98a6)) 35%, transparent) transparent;
 }
@@ -219,16 +223,17 @@ dialog.warp-dlg-upgraded .warp-dlg-body > :last-child {
 }
 
 /* ── Zone 3: Sticky Footer ── */
-dialog.warp-dlg-upgraded .warp-dlg-foot {
+dialog.warp-dlg-upgraded .warp-dlg-foot,
+#dialog.warp-dlg-upgraded .warp-dlg-foot {
   position: static !important;
   bottom: auto !important;
   flex: none;
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 8px;
+  gap: 10px !important;
   flex-wrap: wrap;
-  padding: 12px 20px 16px;
+  padding: 16px 24px 20px !important;
   margin: 0 !important;
   border-top: 1px solid color-mix(in srgb, var(--theme-line, var(--line, #292e35)) 75%, transparent);
   background: color-mix(in srgb, var(--raised, var(--theme-panel, var(--panel, #181c22))) 94%, transparent);
@@ -245,10 +250,11 @@ dialog.warp-dlg-upgraded .warp-dlg-foot #engineDefaults {
   margin-right: auto;
 }
 
-dialog.warp-dlg-upgraded .warp-dlg-foot > button {
+dialog.warp-dlg-upgraded .warp-dlg-foot > button,
+#dialog.warp-dlg-upgraded .warp-dlg-foot > button {
   border-radius: 10px;
   font-size: 13.5px;
-  padding: 8px 14px;
+  padding: 9px 16px;
 }
 
 /* ── Per-dialog craft polish inside .warp-dlg-body ── */
@@ -309,12 +315,18 @@ dialog.warp-dlg-upgraded .warp-dlg-foot > button {
   line-height: 1.5;
 }
 
+#displayDialog.warp-dlg-upgraded .warp-dlg-body label {
+  margin: 16px 0 8px;
+  font-size: 13px;
+  font-weight: 500;
+}
+
 #displayDialog.warp-dlg-upgraded .warp-dlg-body label:first-child {
   margin-top: 0;
 }
 
 #displayDialog.warp-dlg-upgraded .warp-dlg-body select {
-  margin-top: 6px;
+  margin-top: 8px;
 }
 
 #commandDialog.warp-dlg-upgraded .warp-dlg-body {
@@ -394,24 +406,131 @@ dialog.warp-dlg-upgraded .warp-dlg-foot > button {
   line-height: 1.45;
 }
 
+#piOptions.warp-dlg-upgraded .warp-dlg-body .fields label {
+  margin: 14px 0 6px;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+#piOptions.warp-dlg-upgraded .warp-dlg-body .fields label > :is(input, select) {
+  margin-top: 8px;
+}
+
 #piOptions.warp-dlg-upgraded .warp-dlg-body .switchStack {
-  margin: 10px 0 6px;
+  margin: 12px 0 8px;
 }
 
 #piOptions.warp-dlg-upgraded .warp-dlg-body label.switch {
-  margin: 8px 0;
+  margin: 10px 0;
+  gap: 10px;
   line-height: 1.4;
 }
 
+#piOptions.warp-dlg-upgraded .warp-dlg-body > label,
+#engineDialog.warp-dlg-upgraded .warp-dlg-body label {
+  margin: 16px 0 8px;
+  font-size: 13px;
+  font-weight: 500;
+}
+
 #dialog.warp-dlg-upgraded .warp-dlg-body #modelSpec {
-  margin-bottom: 10px;
+  margin: 0 0 14px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--theme-muted, var(--muted, #969da8));
+}
+
+#dialog.warp-dlg-upgraded .warp-dlg-body label {
+  margin: 16px 0 8px;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+#dialog.warp-dlg-upgraded .warp-dlg-body #modelSpec + label {
+  margin-top: 12px;
+}
+
+#dialog.warp-dlg-upgraded .warp-dlg-body label:has(> input[type="checkbox"]) {
+  display: flex;
+  width: fit-content;
+  margin: 14px 0 6px;
+  gap: 10px;
+  font-weight: 500;
+}
+
+#dialog.warp-dlg-upgraded .warp-dlg-body #budgetHint {
+  margin: 8px 0 14px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--theme-muted, var(--muted, #969da8));
+}
+
+#dialog.warp-dlg-upgraded .warp-dlg-body #optionsLine {
+  margin: 14px 0 6px;
+  gap: 10px;
+}
+
+#dialog.warp-dlg-upgraded .warp-dlg-body #optionsLine label {
+  margin: 0;
+}
+
+/* Cohesive form controls across all 6 dark & light themes */
+dialog.warp-dlg-upgraded .warp-dlg-body :is(
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+  textarea,
+  select
+) {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--theme-line, var(--line, #38414c)) 95%, transparent);
+  background-color: color-mix(in srgb, var(--theme-rail, var(--theme-base, #0c0e12)) 65%, var(--theme-panel, var(--panel, #181c22)));
+  color: var(--theme-ink, var(--ink, #f2f4f6));
+  font-size: 13.5px;
+  line-height: 1.45;
+  transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
+}
+
+:root[data-theme]:is([data-theme="paper"], [data-theme="sage"], [data-theme="clay"])
+  dialog.warp-dlg-upgraded .warp-dlg-body :is(
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+    textarea,
+    select
+  ) {
+  background-color: var(--raised, #ffffff);
+  border-color: color-mix(in srgb, var(--theme-line, var(--line, #c9d4e3)) 95%, transparent);
+}
+
+dialog.warp-dlg-upgraded .warp-dlg-body :is(
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+  textarea,
+  select
+):hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--theme-muted, var(--muted, #8e98a6)) 60%, var(--theme-line, var(--line, #38414c)));
+}
+
+dialog.warp-dlg-upgraded .warp-dlg-body :is(
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+  textarea,
+  select
+):focus,
+dialog.warp-dlg-upgraded .warp-dlg-body :is(
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+  textarea,
+  select
+):focus-visible {
+  outline: none;
+  border-color: var(--accent, var(--theme-accent, #78f5d0));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent, var(--theme-accent, #78f5d0)) 18%, transparent);
 }
 
 /* Fix inline checkboxes inside <label> (overrides legacy dialog input { display:block; width:100% }) */
 dialog.warp-dlg-upgraded label:has(> input[type="checkbox"]) {
-  display: inline-flex;
+  display: flex;
+  width: fit-content;
   align-items: center;
-  gap: 9px;
+  gap: 10px;
   cursor: pointer;
 }
 
@@ -421,21 +540,22 @@ dialog.warp-dlg-upgraded input[type="checkbox"] {
   flex: none;
   margin: 0;
   padding: 0;
+  accent-color: var(--accent, var(--theme-accent, #78f5d0));
 }
 
 /* Fix Chromium <select> wrapped-arrow bug caused by legacy dialog select { display:block } */
-dialog.warp-dlg-upgraded select {
+dialog.warp-dlg-upgraded select,
+dialog.warp-dlg-upgraded .warp-dlg-body select {
   display: inline-flex;
   align-items: center;
   overflow: hidden;
   appearance: none;
   -webkit-appearance: none;
-  padding-right: 30px;
-  background-color: var(--theme-panel, #11151b);
+  padding-right: 32px;
   background-image:
     linear-gradient(45deg, transparent 50%, var(--theme-muted, var(--muted, currentColor)) 50%),
     linear-gradient(135deg, var(--theme-muted, var(--muted, currentColor)) 50%, transparent 50%);
-  background-position: calc(100% - 14px) 50%, calc(100% - 9px) 50%;
+  background-position: calc(100% - 15px) 50%, calc(100% - 10px) 50%;
   background-size: 5px 5px, 5px 5px;
   background-repeat: no-repeat;
   cursor: pointer;
@@ -446,8 +566,20 @@ dialog.warp-dlg-upgraded select::picker-icon {
 }
 
 #dialog.warp-dlg-upgraded .warp-dlg-body #archive {
+  margin-top: 20px;
   margin-bottom: 0;
-  padding-bottom: 2px;
+  padding: 18px 0 2px;
+  border-top: 1px solid color-mix(in srgb, var(--theme-line, var(--line, #292e35)) 70%, transparent);
+}
+
+#dialog.warp-dlg-upgraded .warp-dlg-body #archive p {
+  margin: 6px 0 12px;
+  line-height: 1.5;
+}
+
+#dialog.warp-dlg-upgraded .warp-dlg-body #archive button {
+  margin: 0 8px 4px 0;
+  padding: 8px 14px;
 }
 
 #memory.warp-dlg-upgraded .warp-dlg-body #memoryStatus {
@@ -496,13 +628,15 @@ dialog.warp-dlg-upgraded select::picker-icon {
     padding: 10px 16px 8px;
   }
   dialog.warp-dlg-upgraded .warp-dlg-body {
-    padding: 14px 16px;
+    padding: 14px 16px 18px;
   }
-  dialog.warp-dlg-upgraded .warp-dlg-foot {
-    padding: 10px 16px 13px;
-    gap: 6px;
+  dialog.warp-dlg-upgraded .warp-dlg-foot,
+  #dialog.warp-dlg-upgraded .warp-dlg-foot {
+    padding: 12px 16px 16px !important;
+    gap: 8px !important;
   }
-  dialog.warp-dlg-upgraded .warp-dlg-foot > button {
+  dialog.warp-dlg-upgraded .warp-dlg-foot > button,
+  #dialog.warp-dlg-upgraded .warp-dlg-foot > button {
     padding: 8px 12px;
     font-size: 13px;
   }
@@ -518,7 +652,8 @@ dialog.warp-dlg-upgraded select::picker-icon {
   dialog.warp-dlg-upgraded .warp-dlg-body {
     padding: 12px 16px;
   }
-  dialog.warp-dlg-upgraded .warp-dlg-foot {
-    padding: 9px 16px 11px;
+  dialog.warp-dlg-upgraded .warp-dlg-foot,
+  #dialog.warp-dlg-upgraded .warp-dlg-foot {
+    padding: 10px 16px 14px !important;
   }
 }
