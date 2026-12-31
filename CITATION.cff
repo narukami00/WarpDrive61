@@ -7,8 +7,17 @@ authors:
     given-names: Rafsan
 repository-code: "https://github.com/narukami00/WarpDrive61"
 url: "https://github.com/narukami00/WarpDrive61"
+doi: "10.5281/zenodo.25839284"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.25839284"
+    description: "Zenodo Preprint & Reproducibility Artifact (v1.0-paper)"
+  - type: doi
+    value: "10.5281/zenodo.25839283"
+    description: "Zenodo Concept DOI (all versions)"
 license: MIT
 date-released: "2026-12-31"
+version: "v1.0-paper"
 keywords:
   - mixture-of-experts
   - local-llm-inference

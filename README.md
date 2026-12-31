@@ -8,12 +8,13 @@
 [![Context: 80K Default, 120K Exp.](moe/docs/badges/context.svg)](#50k--120k-context-parity-matrix)
 [![Hermes: 9/9 Stress, 100% Warm KV](moe/docs/badges/hermes.svg)](#hermes-agent--telegram-integration)
 [![Tests: 324 Offline Passed](moe/docs/badges/tests.svg)](#automated-test-suite)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25839284.svg)](https://doi.org/10.5281/zenodo.25839284)
 
 WarpDrive61 runs **Qwen4-35B-A3B** (plus **Cyber-Tiel-Coder 35B A3B** and dense **Gemma 4 E4B**) from scratch on a 2017 Windows laptop (**Quadro P4000 8 GiB**, **Core i7-7820HQ 4C/8T**, **32 GiB RAM**) with **zero `llama.cpp` dependency**. Rust memory-maps GGUF weights directly, lock-free AVX2 workers evaluate offloaded MoE experts, custom NVRTC Pascal CUDA kernels saturate GDDR5 bandwidth, a zero-VRAM CPU ViT runs native `mmproj` vision, and an integrated browser **Agent Studio + OpenAI `/v1` Server + WSL2 Hermes Bridge** turns the machine into a full-stack local coding, research, academic document, and remote Telegram workstation.
 
-[Paper PDF](paper/main.pdf) · [Reproducibility Artifact](paper/README.md) · [Highlights](#highlights) · [Qwen4 Performance](#qwen4-35b-a3b-performance) · [Engine Optimizations](#pascal--moe-engine-optimizations) · [Web Harness & Studio](#local-web-harness--agent-studio) · [Hermes & Telegram](#hermes-agent--telegram-integration) · [Quick Start](#quick-start--launchers) · [Repo Map](#repository-map) · [Cyber-Tiel & Gemma](#cyber-tiel-coder--gemma-4-e4b)
+[Paper PDF](paper/main.pdf) · [Zenodo DOI](https://doi.org/10.5281/zenodo.25839284) · [Reproducibility Artifact](paper/README.md) · [Highlights](#highlights) · [Qwen4 Performance](#qwen4-35b-a3b-performance) · [Engine Optimizations](#pascal--moe-engine-optimizations) · [Web Harness & Studio](#local-web-harness--agent-studio) · [Hermes & Telegram](#hermes-agent--telegram-integration) · [Quick Start](#quick-start--launchers) · [Repo Map](#repository-map) · [Cyber-Tiel & Gemma](#cyber-tiel-coder--gemma-4-e4b)
 
-> **Systems Preprint & Reproducibility Artifact:** *WarpDrive61: Sharing KV Memory with MoE Experts and Fast Recurrent Rollback on an 8 GiB Pascal Laptop* — read [`paper/main.pdf`](paper/main.pdf), browse [`paper/README.md`](paper/README.md), or cite via [`CITATION.cff`](CITATION.cff). Reproduce figures and PDF non-destructively with `.\paper\reproduce.ps1 -Stage paper`.
+> **Systems Preprint & Reproducibility Artifact:** *WarpDrive61: Sharing KV Memory with MoE Experts and Fast Recurrent Rollback on an 8 GiB Pascal Laptop* — **DOI:** [`10.5281/zenodo.25839284`](https://doi.org/10.5281/zenodo.25839284) · read [`paper/main.pdf`](paper/main.pdf), browse [`paper/README.md`](paper/README.md), or cite via [`CITATION.cff`](CITATION.cff). Reproduce figures and PDF non-destructively with `.\paper\reproduce.ps1 -Stage paper`.
 
 ![WarpDrive61 Supernova Mint Dark Hero with Qwen4 80K, Native Vision, 43-Ribbon Wave, and Quadro P4000 Telemetry](moe/docs/screenshots/chat.png)
 

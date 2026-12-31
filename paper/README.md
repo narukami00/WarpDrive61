@@ -2,6 +2,7 @@
 
 **Title:** *WarpDrive61: Sharing KV Memory with MoE Experts and Fast Recurrent Rollback on an 8 GiB Pascal Laptop*
 **Author:** Rafsan Riasat
+**DOI (Preprint & Artifact `v1.0-paper`):** [10.5281/zenodo.25839284](https://doi.org/10.5281/zenodo.25839284) (concept DOI: [10.5281/zenodo.25839283](https://doi.org/10.5281/zenodo.25839283))
 **License:** MIT for code and manuscript artifacts (see root `LICENSE`; third-party GGUF weights and external `llama.cpp` binaries are governed by their respective licenses).
 
 ## Directory Layout
