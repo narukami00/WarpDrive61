@@ -1,0 +1,34 @@
+Qwen4 greedy Ã‚Â· 3376 prompt tokens
+Qwen4 greedy Ã‚Â· 1689 prompt tokens
+Quadro P4000 sm_61 (14 SMs)
+Q6_K head layout: six-bit tiled
+Qwen4: 40 CPU and 0 GPU expert layers; 2324 MiB device weights, 7218 MiB available
+Device weights ready. 4892 MiB free
+Reading 19232 MiB of CPU weights into the Windows file cache
+Read 2176 MiB
+Read 4336 MiB
+Read 6496 MiB
+Read 8656 MiB
+Read 10816 MiB
+Read 12976 MiB
+Read 15088 MiB
+Read 17200 MiB
+Qwen4 blk.40 NextN/MTP loaded (48 MiB VRAM, kv=2048, swap_eh=false, rope_shift=0, thresh=0.78, warm=256)
+Qwen4 hot-expert cache: 1481 full-expert slots (2684 MiB VRAM, layers 0..40, max_up=32, evict_up=8, burst=128, admit=2)
+Loaded in 63.54s
+schedule=copy round=0
+decode fusion=true
+batch=512 CPU expert weight estimate=34.56 MiB/token
+prompt-copy rows=24 attempts=0 accepted=0/0 replay=0
+mtp-blk40 attempts=28 accepted=34/53 (64.2%) rewinds=16 skips=0 draft_ms=5.10/tok warm=306/256 (93.13ms)
+ids=[2, 2500, 279, 31989, 20366, 264, 46472, 5952, 271, 27775, 383, 279, 3766, 2450, 3425, 11, 1532, 579, 279, 809, 4534, 12692, 6195, 25, 271, 550, 220, 16, 13, 5952, 15229, 6880, 318, 2202, 11069, 8162, 8, 271, 760, 6713, 3563, 27718, 1896, 33902, 2764, 31789, 20653, 264, 12500, 310, 36066, 2772, 22295, 1265, 42181, 440, 264, 4566, 2407, 8222, 6343, 1040, 3728, 27718]
+prompt 3376 in 14.562s (231.84 tok/s); decode 63 in 2.156s (29.22 tok/s)
+hot_stats resident=2301/2301 fixed_cap=1481 hits=13061/26240 (49.78%) fixed_hits=9701 borrowed_hits=3360 pp_hits=654532/1080320 uploads=3107 evictions=806 retire_calls=3 retire_slots=30 retire_ms=27.790
+schedule=copy round=0
+decode fusion=true
+batch=512 CPU expert weight estimate=34.67 MiB/token
+prompt-copy rows=24 attempts=0 accepted=0/0 replay=0
+mtp-blk40 attempts=22 accepted=40/50 (80.0%) rewinds=9 skips=0 draft_ms=5.26/tok warm=458/409 (128.80ms)
+ids=[2, 4545, 5534, 68868, 271, 760, 1510, 3689, 63, 709, 318, 1719, 1510, 331, 1259, 591, 548, 606, 12880, 3689, 548, 38593, 2424, 8, 16545, 430, 279, 4202, 1406, 364, 264, 2972, 3445, 4587, 1228, 31338, 332, 421, 25419, 264, 2136, 436, 10673, 42903, 7620, 27718, 86, 7628, 49869, 16451, 19, 18811, 31789, 539, 4162, 264, 9966, 1452, 1167, 16451, 19, 1558, 321, 12910]
+prompt 1689 in 18.064s (93.50 tok/s); decode 63 in 2.119s (29.73 tok/s)
+hot_stats resident=2321/2321 fixed_cap=1481 hits=12869/23360 (55.09%) fixed_hits=8359 borrowed_hits=4510 pp_hits=339974/540480 uploads=2947 evictions=626 retire_calls=1 retire_slots=10 retire_ms=15.746

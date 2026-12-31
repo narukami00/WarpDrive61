@@ -4,3 +4,11 @@
 *.py text eol=lf
 *.cu text eol=lf
 *.sh text eol=lf
+
+# Preserve exact bytes for all archived benchmark evidence, frozen prompts,
+# JSON manifests/ledgers, and logs across Windows (core.autocrlf=true) and Linux checkouts.
+paper/data/** -text
+paper/figures/*.pdf binary
+paper/figures/*.png binary
+paper/main.pdf binary
+paper/warpdrive61_arxiv_src.zip binary

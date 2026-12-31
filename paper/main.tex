@@ -1,0 +1,553 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage{newtxtext,newtxmath}
+\usepackage[top=0.75in,bottom=0.78in,left=0.66in,right=0.66in,columnsep=0.24in]{geometry}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{titlesec}
+\usepackage{flushend}
+\usepackage{xurl}
+\usepackage[colorlinks=true,linkcolor=teal!70!black,citecolor=blue!65!black,urlcolor=teal!75!black]{hyperref}
+\pdfstringdefDisableCommands{\def\code#1{#1}\def\llamacpp{llama.cpp}\def\sys{WarpDrive61}\def\,{ }}
+
+\captionsetup{font=small,labelfont=bf,skip=4pt}
+\renewcommand{\dbltopfraction}{0.78}
+\renewcommand{\topfraction}{0.80}
+\renewcommand{\textfraction}{0.15}
+\interfootnotelinepenalty=10000
+\titlespacing*{\section}{0pt}{8pt plus 2pt minus 2pt}{3pt plus 1pt}
+\titlespacing*{\subsection}{0pt}{6pt plus 2pt minus 1pt}{2pt plus 1pt}
+\setlist[itemize]{leftmargin=1.2em,itemsep=1.2pt,topsep=2pt,parsep=0pt}
+\setlist[enumerate]{leftmargin=1.4em,itemsep=1.2pt,topsep=2pt,parsep=0pt}
+
+\newcommand{\sys}{\textsc{WarpDrive61}}
+\newcommand{\llamacpp}{\texttt{llama.cpp}}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\best}[1]{\textbf{#1}}
+
+\title{\Large\bfseries \texorpdfstring{\sys{}}{WarpDrive61}: Sharing KV Memory with MoE Experts and Fast Recurrent Rollback on an 8\,GiB Pascal Laptop}
+
+\author{
+  \normalsize\textbf{Rafsan Riasat}\\
+  \small Independent Systems Researcher \quad $\cdot$ \quad \texttt{https://github.com/narukami00/WarpDrive61}
+}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Serving a 35B-class hybrid Mixture-of-Experts (MoE) language model up to 120K tokens ($\text{K}=1{,}000$) on an 8\,GiB pre-Volta GPU confronts tight VRAM, 26.6\,GB/s host DDR4 bandwidth, 6.7--11.5\,GB/s PCIe~3.0 transfers, and the lack of Tensor Cores on Pascal (SM~6.1). Static per-layer placement leaves most routed experts on CPU, while speculative decoding regresses on hybrid recurrent models when draft rejections trigger 40-layer replay and Windows Display Driver Model (WDDM) submission latency accumulates.
+
+We present \sys{}, a standalone Rust and Pascal CUDA runtime for single-user ($B=1$) inference built around four mechanisms: (1) an elastic cross-layer expert cache borrowing unused tail stripes of the attention key-value (KV) arena with synchronized suffix retirement; (2) deficit-balanced GPU streaming pairing single-pass AVX2 CPU evaluation with Split-K Pascal \code{DP4A} kernels; (3) CUDA-graphed verification (\code{VerifyGraph}) with device-side \code{RewindTrace} replaying only the 30 Gated DeltaNet layers on rejection; and (4) chunk-aligned tail warmup (\code{WarmGraph}) of the native \code{blk.40} Multi-Token Prediction (MTP) drafter behind a fused top-1 head.
+
+On an 8\,GiB Quadro P4000 laptop (192.19\,GB/s rated GDDR5, 32\,GiB DDR4) running quantized \code{Qwen4-35B-A3B} (31.83\,GiB), observed prefill on a reported 72,386-token retrieval input took 239.06\,s for ordinary \sys{} versus 591.93\,s for calibrated \llamacpp{} CUDA (2.48$\times$ prefill rate; 243.39\,s vs.\ 601.65\,s internal $\text{PP}+\text{TG}$ time, 59.5\% reduction; single observations with separate request paths and 96 vs.\ 95 timed transitions). On a matched $F=1{,}481$ rollback cohort ($N=29$), \code{RewindTrace} medians span 2.38--3.19\,ms versus 40.18--80.05\,ms for 40-layer replay (17.1$\times$--27.6$\times$ paired median speedup); a standalone 256\,MiB-reserve cohort ($F=1{,}402$, $N=129$) records 2.29--3.02\,ms medians (max 3.96\,ms). Across five 80K workloads (3 empty-cache reps), ordinary \sys{} reaches 26.8--30.8\,tok/s decode (2.84--13.87\,s internal $\text{PP}+\text{TG}$), while speculative mode reaches 27.1--87.2\,tok/s decode---reducing internal $\text{PP}+\text{TG}$ time by 5--27\% on three short prompts while coinciding with 92--101\% slower internal $\text{PP}+\text{TG}$ on two kilotoken prompts due to slower observed prefill. In a separate cumulative probe up to 119,900 live tokens, decode reaches 22.93\,tok/s ordinary and 34.22\,tok/s speculative with zero differing bits in the final logit vector across four 50-token suffix checks.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Hybrid Mixture-of-Experts (MoE) language models combine linear-recurrent layers with periodic sparse attention and high-fan-out routed feed-forward blocks~\cite{deepseek_v3,gated_deltanet,qwen4_card}. Although the 35B-class backbone activates roughly 3B parameters per token, the quantized checkpoint still spans 31.83\,GiB across two GGUF shards. On a 2017 mobile workstation with an 8\,GiB NVIDIA Quadro P4000 (7,218\,MiB observed process-start free VRAM under Windows~10 WDDM) and 32\,GiB DDR4, dense resident weights take 2,324.3\,MiB, leaving roughly 4,892\,MiB before allocating an 80K--120K KV cache (1,562.5--2,343.8\,MiB), sparse-attention index, workspaces, and speculative buffers.
+
+Under static per-layer placement in \llamacpp{}~\cite{llamacpp}, an 80K context tested with \code{-ncmoe 37} pins 3 of 40 MoE layers on GPU (7.5\% of routed experts), assigning 37 layers (92.5\%) to 26.6\,GB/s host DDR4. Controlled measurements on this laptop show that calibrated \llamacpp{} CUDA reaches 12.6--12.8\,tok/s token generation (TG) and 169.9--176.7\,tok/s prompt processing (PP) on kilotoken inputs, falling to 122.3\,tok/s PP and 9.8\,tok/s TG on a 72,386-token prompt. Enabling \llamacpp{}'s native Multi-Token Prediction (\code{--spec-type draft-mtp}) with explicit CPU expert overrides raises decode to 14.7--23.2\,tok/s, without addressing static layer underutilization or long-context prefill cost.
+
+We investigate single-user ($B=1$) hybrid MoE execution on an 8\,GiB Pascal laptop by aligning memory sharing, PCIe transfer scheduling, and recurrent rollback with measured device limits. \sys{} is a standalone Rust and NVRTC Pascal CUDA runtime built directly on the NVIDIA Driver API around four mechanisms:
+\begin{enumerate}
+  \item \textbf{Elastic KV-borrowed cross-layer expert caching (\S\ref{sec:hotcache}):} Replaces static whole-layer pinning with a flat 40-layer full-expert pool (1.8125\,MiB/slot) that borrows unused 928-row tail stripes of the 10-layer sparse-attention KV arena and retires borrowed suffixes synchronously before KV growth. Single-toggle tests at 120K \emph{allocated} context (\S\ref{sec:eval_elastic}) observe +20.1--26.2\% PP and +7.5--19.0\% TG on \code{mixed}, \code{source}, and \code{edit} (+2.2\% PP / $-$1.7\% TG on 43-token \code{code}) with 14.5--38.4\,ms per-prompt retirement.
+  \item \textbf{Deficit-balanced GPU prefill streaming (\S\ref{sec:prefill}):} Subtracts resident cache route hits from a target GPU share ($p=73\%$ on this host) and streams only heavy uncached experts ($c \ge 2$ or $3$ routes) across a 16-slot double-buffered PCIe ring to Split-K Pascal \code{DP4A} kernels while an 8-thread AVX2 pool processes remaining tail misses in single-pass row groups.
+  \item \textbf{CUDA-graphed verification and DeltaNet-only rollback (\S\ref{sec:verify}):} Captures verification widths $n \in \{2,\dots,8\}$ into segmented CUDA graphs (\code{VerifyGraph}) while recording pre-convolution recurrent inputs into a device-side \code{RewindTrace} (5.19\,MiB at $n=5$). On rejection, \sys{} restores a 63.14\,MiB state snapshot and replays only the 30 Gated DeltaNet layers and 10 sparse tail updates (2.38--3.19\,ms matched medians vs.\ 40.18--80.05\,ms full replay).
+  \item \textbf{Chunk-aligned MTP tail warmup and fused top-1 head (\S\ref{sec:mtp}):} Executes Qwen4's native \code{blk.40} MTP drafter (48.37\,MiB VRAM, 528\,MiB host \code{Q5\_K} experts) behind a fused \code{Q6\_K} top-1 head without materializing full logits, warming the chunk-aligned prompt tail selected by $W=256$ via a captured \code{WarmGraph}.
+\end{enumerate}
+
+All code, frozen prompts, manifests, raw logs, and non-destructive reproduction scripts are organized under an MIT-licensed code release (\S\ref{sec:eval_setup}).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_hero_comparison.pdf}
+  \caption{Matched 80K-context comparison on the Quadro P4000 laptop running \code{Qwen4-35B-A3B} (\code{UD-Q4\_K\_S}). \textbf{(a)} Decode throughput across five frozen workloads plotting individual replicates, min--max spans, and medians for \llamacpp{} build~13171 (Vulkan, CUDA Std, \code{draft-mtp}, \code{ngram-simple}, and combined \code{ngram-simple,draft-mtp} at \code{-np 1}) versus \sys{} Ordinary (112\,MiB res) and Speculative (256\,MiB res, 3 empty-cache reps); ratios compare \sys{} Speculative against the strongest measured \llamacpp{} mode per row. \textbf{(b)} Engine-internal $\text{PP}+\text{TG}$ time on the frozen 72,386-token retrieval input (\code{needle50k.txt}; 96 Warp vs.\ 95 \llamacpp{} timed transitions) with named pair ratios and separate decode rates.}
+  \label{fig:hero}
+\end{figure*}
+
+\section{Background and Hardware Limits}
+\label{sec:background}
+
+\subsection{Target Model: Hybrid Recurrent MoE}
+We evaluate \code{Qwen4-35B-A3B}~\cite{qwen4_card} in the quantized GGUF derivative \code{huihui-ai/\allowbreak Huihui-Qwen4-35B-A3B-\allowbreak abliterated-GGUF} (\code{UD-Q4\_K\_S}). Direct binary inspection of both GGUF~v3 shards (\code{manifest.json}) confirms 34,175,766,816\,B (31.83\,GiB) across 912 tensors and 56.38B stored elements (the ``35B-A3B'' product name refers to the active/backbone parameter class, excluding the 10.73\,GiB per-layer embedding [PLE] table and auxiliary MTP block). The 40-layer backbone interleaves 30 linear-recurrent Gated DeltaNet (GDN)~\cite{gated_deltanet} layers with 10 sparse full-attention layers at zero-based indices $4i+3$ using causal 4-token pooled Qwen Sparse Attention (QSA, selecting up to 512 four-token blocks via an F16/F32 indexer, with $2\text{ KV heads}\times 256\text{ dim}\times 2\text{ (K/V)}\times 2\text{\,B} = 2{,}048$\,B per token per layer). Residual activations span four parallel streams of width $d=2048$ (8,192 elements), augmented by PLE rows stored in the 10.73\,GiB second shard on host RAM/SSD.
+
+Each of the 40 backbone layers holds 256 routed experts (top-8 selected per token) plus one shared expert. Layers 0--7 store \code{IQ4\_XS} gate/up matrices totaling 1,835,008\,B (1.75\,MiB) per expert, whereas layers 8--39 total 1,900,544\,B (1.8125\,MiB: gate 589,824\,B, up 589,824\,B, down 720,896\,B). All 120 routed backbone tensors total 19,327,352,832\,B (18.00\,GiB), and the separate \code{Q6\_K} vocabulary head \code{output.weight} (248,320 rows, untied from input embeddings) totals 417,177,600\,B (397.85\,MiB). The native 41st layer (\code{blk.40}) trained for NextN Multi-Token Prediction~\cite{gloeckle_mtp,deepseek_v3} consists of 27 dense GPU tensors (38.37\,MiB), 256 host-resident \code{Q5\_K} routed experts (528.0\,MiB), a 2,048-slot dense KV cache (4.0\,MiB), and a 6.0\,MiB working arena (48.37\,MiB incremental VRAM).
+
+\subsection{Measured Hardware Roofline}
+Experiments run on an HP~ZBook~17~G4 laptop running Windows~10 (build~19045), NVIDIA driver~582.99, Intel Core i7-7820HQ (4 physical cores / 8 threads, AVX2+FMA), 32\,GiB dual-channel DDR4-2400 (38.40\,GB/s rated), and a mobile Quadro P4000 (Pascal GP104, SM~6.1, 14 Streaming Multiprocessors, 1,792 cores, 8,192\,MiB GDDR5, PCIe Gen~3 x16 active link). Querying \code{cuDeviceGetAttribute} reports a 3,003\,MHz maximum memory clock across a 256-bit bus, giving a theoretical mobile GDDR5 peak of $3.003 \times 2 \times 256 / 8 = \mathbf{192.19\,\text{GB/s}}$. Under Windows~10 WDDM, observed process-start free VRAM is 7,218\,MiB. Table~\ref{tab:roofline} reports microbenchmarked bandwidth across all nine measured memory paths (plotted in Figure~\ref{fig:roofline}a).
+
+\begin{table}[t]
+  \centering
+  \caption{Measured sustained bandwidth versus link ratings on the Quadro P4000 laptop (\code{manifest.json}, \code{roofline.json}).}
+  \label{tab:roofline}
+  \footnotesize
+  \resizebox{\columnwidth}{!}{%
+  \setlength{\tabcolsep}{3.6pt}
+  \begin{tabular}{@{}lrrr@{}}
+    \toprule
+    \textbf{Memory / Interconnect Path} & \textbf{Rated (GB/s)} & \textbf{Meas.\ (GB/s)} & \textbf{Eff.} \\
+    \midrule
+    GDDR5 stream read (\code{bandwidth.cu}) & 192.19 & 173.12 & 90.1\% \\
+    GDDR5 DtoD copy (aggregate R+W) & 192.19 & 166.35 & 86.6\% \\
+    Host DDR4 AVX2 (1T) & 38.40 & 16.15 & 42.1\% \\
+    Host DDR4 AVX2 (4C physical) & 38.40 & 26.62 & 69.3\% \\
+    Host DDR4 AVX2 (8T logical) & 38.40 & 24.84 & 64.7\% \\
+    PCIe~3.0 x16 pinned H2D / D2H & 15.75 & 11.45 / 10.73 & 72.7 / 68.1\% \\
+    PCIe~3.0 pageable bulk / 1.8125\,MiB & 15.75 & 8.42 / 6.74 & 53.5 / 42.8\% \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+Three measured device properties shape \sys{}:
+\begin{enumerate}
+  \item \textbf{No Tensor Cores; \code{DP4A} integer dot products:} Pascal SM~6.1 lacks FP16/INT8 matrix cores~\cite{pascal_tuning}. Quantizing activations on the fly into \code{Q8\_0} blocks enables 4-way 8-bit integer dot products (\code{\_\_dp4a}) in place of FP32 FMAs.
+  \item \textbf{25.7$\times$ GPU-to-PCIe and 6.5$\times$ GPU-to-DDR4 gaps:} Reading 8 routed experts across 40 layers on CPU touches 576\,MiB of actual weights (580\,MiB in uniform 1.8125\,MiB slots), corresponding to a 22.69\,ms (22.85\,ms padded) compulsory read model at 26.62\,GB/s. Copying one 1,900,544\,B expert over pageable PCIe at 6.74\,GB/s takes 282.0\,$\mu$s, so streaming an expert during prefill benefits only when multiple tokens in the stage reuse it.
+  \item \textbf{DDR4 thread saturation:} Host read throughput peaks at 4 physical cores (26.62\,GB/s) and dips 6.7\% at 8 logical threads (24.84\,GB/s). We keep 8 worker threads for quantized dequantization compute while bounding background DMA fills during decode.
+\end{enumerate}
+
+\subsection{Observed Behavior in \llamacpp{}}
+\label{sec:llamacpp_limits}
+Inspecting \llamacpp{} build~13171 (commit \code{88405c1af}, compiled with \code{CUDA ARCHS=610}, \code{USE\_GRAPHS=1}, \code{AVX2}, \code{LLAMAFILE}, and \code{REPACK}) on the same laptop logs three runtime behaviors:
+\begin{itemize}
+  \item \textbf{Static whole-layer offload:} At 80K context (allocated as 80,128 slots), our tested CUDA configuration (\code{-ncmoe 37}, 7,023--7,209\,MiB global VRAM) places 3 of 40 MoE layers on GPU and 37 on host DDR4.
+  \item \textbf{Disabled Flash Attention on indexed QSA:} Both short and long CUDA logs emit \emph{``layer 3 is assigned to device CUDA0 but Flash Attention~\cite{flashattention} over K/V rows is assigned to device CPU\ldots set to disabled.''} Standard CUDA PP drops from 176.7\,tok/s (3,376 tokens) to 122.3\,tok/s on the 72,386-token input (591.93\,s), reflecting quadratic attention cost on that fallback path.
+  \item \textbf{Native MTP placement and combined mode:} Without \code{--spec-type draft-mtp}, \llamacpp{} logs 30 \code{blk.40} tensors as unused. Enabling \code{draft-mtp} without tensor overrides allocates 7,897--7,906\,MiB global VRAM and yields one visibly distressed trial on \code{code} (6.29\,tok/s TG, 1.31\,tok/s PP). Adding an explicit CPU expert override regex (\S\ref{sec:eval_setup}) keeps \code{blk.3..40} experts on CPU (7,350--7,463\,MiB global VRAM at 80K; 7,680\,MiB loaded / 7,805\,MiB post on 72K needle), restoring 14.7--23.2\,tok/s TG. Combined \code{--spec-type ngram-simple,draft-mtp} at \code{-np 1} (7,320\,MiB loaded, 7,431\,MiB post) runs cleanly and edges standalone \code{ngram-simple} on \code{code} (12.96 vs.\ 11.72\,tok/s), while trailing the stronger of the two standalone baselines on all five workloads (\S\ref{sec:eval_h2h}).
+\end{itemize}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig2_architecture.pdf}
+  \caption{Two-strip execution architecture of \sys{} across Host CPU/DDR4, PCIe~3.0, and the Quadro P4000 GPU. \textbf{Strip~A} traces per-layer MoE routing and execution ([1]$\to$[2]$\to$[3a]/[3b]/[3b']/[3c]$\to$[4]) alongside fixed-address Elastic KV-Tail Borrowing from high-water $H_1$ to $H_2$ with synchronized fence, retirement, and pointer republication. \textbf{Strip~B} traces Prompt-Copy and \code{blk.40} MTP drafting, \code{VerifyGraph}/batched evaluation with \code{RewindTrace}, explicit match-prefix decision ($m = a + 1$), and DeltaNet-only rollback.}
+  \label{fig:arch}
+\end{figure*}
+
+\section{System Design}
+\label{sec:design}
+
+Figure~\ref{fig:arch} outlines \sys{} across CPU, PCIe~3.0, and GPU. The runtime memory-maps both GGUF shards in Rust, keeps 256-byte-aligned dense backbone weights (2,324.3\,MiB, including the 397.85\,MiB head) and \code{blk.40} MTP state (48.37\,MiB) resident in GDDR5, reads the 10.73\,GiB PLE table from host RAM/SSD, and coordinates the remaining VRAM and 8 CPU threads via four mechanisms.
+
+\subsection{Elastic KV-Borrowed HotCache}
+\label{sec:hotcache}
+
+Table~\ref{tab:vram} separates principal allocation requests, observed \code{cuMemGetInfo} device-free snapshots, and theoretical $H=0$ capacity ceilings. Unlike static 3-layer pinning (768 experts, 7.5\% of 10,240), \sys{} allocates a flat cross-layer pool of uniform 1,900,544\,B (1.8125\,MiB) expert slots addressable by all 40 MoE layers. Separate minor allocations outside the main rows include an 18\,MiB temporary upload staging buffer, an 81,920\,B device pointer table, stream tables, lazy CUDA graph storage, and driver allocation rounding (observed \code{after\_dense} free VRAM is 4,892\,MiB vs.\ nominal $7{,}218 - 2{,}324.3 = 4{,}893.7$\,MiB).
+
+\begin{table*}[t]
+  \centering
+  \caption{Principal VRAM allocation requests (MiB), sampled global \code{cuMemGetInfo} device-free readings, and theoretical $H=0$ capacity ceilings out of 7,218\,MiB process-start free VRAM (Quadro P4000 under Windows~10 WDDM). Sampled device-free readings reflect global GPU headroom (integer right-shift by 20 means \code{0\,MiB} denotes $<1$\,MiB free) and are not additive with allocation rows.}
+  \label{tab:vram}
+  \footnotesize
+  \resizebox{\textwidth}{!}{%
+  \setlength{\tabcolsep}{4.5pt}
+  \begin{tabular}{@{}lrrrr@{}}
+    \toprule
+    \textbf{Component / Sampled Metric} & \textbf{80K Ord (112\,MiB res)} & \textbf{80K Spec (256\,MiB res)} & \textbf{120K Spec (112\,MiB res)} & \textbf{120K Spec (256\,MiB res)} \\
+    \midrule
+    \multicolumn{5}{@{}l@{}}{\emph{Principal Allocation Requests (MiB; excludes 18\,MiB staging, 80\,KiB ptr table, lazy graph storage, driver rounding)}} \\
+    Dense 40L Q8\_0 attn/GDN + Q6\_K head (397.85\,MiB incl.) & 2,324.3 & 2,324.3 & 2,324.3 & 2,324.3 \\
+    10L QSA KV arena ($C \times 20{,}480$\,B) & 1,562.5 & 1,562.5 & 2,343.8 & 2,343.8 \\
+    QSA pooled keys + tail + scores (\code{Sparse}, $b=256$) & 118.3 & 118.3 & 176.9 & 176.9 \\
+    Recurrent (62.8) + PLE state (0.3) + decode arena (8.0) & 71.1 & 71.1 & 71.1 & 71.1 \\
+    Prefill workspace (257.0) + 16-slot stream ring (29.0) & 286.0 & 286.0 & 286.0 & 286.0 \\
+    Native \code{blk.40} MTP (38.4 dense + 4.0 KV + 6.0 arena) & 0.0 & 48.4 & 48.4 & 48.4 \\
+    Fixed cross-layer \code{HotCache} (1.8125\,MiB/slot) & 2,735.1 (1,509) & 2,541.1 (1,402) & 1,845.1 (1,018) & 1,701.9 (939) \\
+    \midrule
+    \multicolumn{5}{@{}l@{}}{\emph{Observed Global Device-Free \code{cuMemGetInfo} Snapshots (MiB; selected milestones, not per-process peak)}} \\
+    After \code{HotCache} allocation & 105 & 194 & 61 & 165 \\
+    After initial decode / MTP graph setup & 97 & 233 & 95 & 166 \\
+    Min observed across lazy \code{VerifyGraph} captures ($n=2..5$) & --- & \best{128} & 0 ($<1$) & \best{129} \\
+    \midrule
+    \multicolumn{5}{@{}l@{}}{\emph{Theoretical Capacity Ceilings at $H=0$ (Zero Extra Allocation)}} \\
+    Max borrowable KV-tail stripes & +860 (1,558.8) & +860 (1,558.8) & +1,290 (2,338.1) & +1,290 (2,338.1) \\
+    Combined GPU expert capacity (\% of 10,240) & 2,369 (23.1\%) & 2,262 (22.1\%) & 2,308 (22.5\%) & 2,229 (21.8\%) \\
+    \bottomrule
+  \end{tabular}}
+  \par\vspace{2pt}\raggedright\footnotesize
+  \code{WARP\_Q4\_MEM\_LOG=1} logs: \code{warp\_ord\_64}, \code{warp\_spec\_64\_v2}, \code{warp\_mem\_120k}, \code{warp\_mem\_120k\_v2}.
+\end{table*}
+
+\paragraph{Graph Memory Samples.}
+When \code{blk.40} MTP is loaded (\code{decode.rs}), the fixed-slot allocator subtracts a reserve before flooring $F$ (a pre-allocation subtraction, not a guaranteed free balance). Under the original 112\,MiB reserve, sampled global free VRAM dropped across lazy \code{VerifyGraph} captures to 0\,MiB ($<1$\,MiB) in both 80K (\code{warp\_spec\_64}: 45, 31, 60, 0\,MiB) and 120K (\code{warp\_mem\_120k}: 77, 31, 9, 0\,MiB). One 36.79\,ms rewind spike in \code{warp\_spec\_64} occurred \emph{before} the fourth capture logged 0\,MiB, so snapshots alone cannot attribute that stall to WDDM eviction without per-process residency and fault counters. Raising the MTP reserve to 256\,MiB trades 79 fixed slots (143.19\,MiB: $1{,}481 \to 1{,}402$ at 80K; $1{,}018 \to 939$ at 120K) and kept all sampled free readings $\ge 128$\,MiB across all four captures at both 80K and 120K, with no observed spike above 3.96\,ms across 129 post-fix rollbacks (\S\ref{sec:eval_rewind}).
+
+\paragraph{Deterministic KV-Tail Stripe Geometry.}
+Let $C$ be the allocated context length in tokens, $L$ the committed length, $H$ the reserved high-water position covering live and in-flight speculative rows ($0 \le L \le H \le C$), $F$ the fixed slot count, $A=10$ sparse-attention layers, $b=2{,}048$\,B per token per KV layer, and $r = 1{,}900{,}544 / 2{,}048 = 928$ token rows per expert slot. Under a single append-only sequence without ring wrap or sliding-window eviction, the unused KV tail exposes
+\[
+  S(H) = A \left\lfloor \frac{C - H}{r} \right\rfloor
+\]
+disjoint full-expert slots. Borrowed index $j = \text{slot} - F \in [0, S(H))$ maps to layer $\ell = j \bmod A$ and stripe $k = \lfloor j / A \rfloor$ spanning the half-open byte range
+\begin{align*}
+  \mathrm{begin}(j) &= \mathrm{KV\_base} + b\big[(\ell + 1)C - (k + 1)r\big], \\
+  \mathrm{end}(j) &= \mathrm{begin}(j) + r b.
+\end{align*}
+Because $(k + 1)r \le C - H$, every borrowed stripe begins at or above row $H$ ($\mathrm{begin}(j) \ge \mathrm{KV\_base} + b(\ell C + H)$), preventing aliasing with $[0, H)$. As $H$ grows, capacity steps down by 10 slots strictly from the suffix, first at $H=193$ for $C=80{,}000$ ($80{,}000 \bmod 928 = 192$) and $H=289$ for $C=120{,}000$, then every 928 rows. At $H=50{,}000$ ($C=80\text{K}$), $S(H)=320$; at $H=100{,}000$ ($C=120\text{K}$), $S(H)=210$; at $79{,}900$ and $119{,}900$, $S(H)=0$ and execution relies solely on $F$ fixed slots.
+
+\paragraph{Synchronized Retirement and Admission.}
+Before any prefill chunk or speculative step reserves $H$, \code{reserve\_kv} computes $S' = S(H)$. Whenever $S' < S_{\text{cur}}$ (and \code{next\_free} exceeds $F+S'$), the runtime synchronizes the compute stream (draining prior expert readers), drains the asynchronous upload stream (synchronizing pending H2D writers that publish via Release/Acquire ordering), clears host ownership/presence arrays for retired slots $[F+S', F+S_{\text{cur}})$, repairs \code{next\_free} and the clock pointer, and republishes the updated device pointer table before any KV kernel writes into $[L, H)$ (physical KV bytes need not be zeroed). Capacity growth retains valid prefix entries, and restoring an earlier SSD checkpoint into a shorter sequence drains pending uploads before reuse.
+
+Admission combines prefill demand tracking with a 64-candidate clock-LFU decode scan. Decode tracks capped per-expert frequency (decayed every 128 steps) and last-use step, skipping in-flight and active-step slots while relaxing admission for entries unused for $\ge 96$ steps. Direct claims fill empty slots at startup; thereafter, per-step background fills are bounded to $\le 32$ free fills / $\le 8$ evictions in ordinary decode, $\le 128$ (configurable up to 512 via \code{WARP\_Q4\_VERIFY\_FILL}) in speculative verification, and up to 512 early fills between prefill chunks.
+
+\subsection{Deficit-Balanced GPU Prefill Streaming}
+\label{sec:prefill}
+
+For a prefill stage of $n$ tokens ($n \ge 64$, up to 256 per pipelined half-batch), each MoE layer evaluates $R = 8n$ route occurrences. Let $h$ be the count of route occurrences hitting resident \code{HotCache} experts. Rather than dynamically profiling per-layer latency as in adaptive schedulers~\cite{fiddler,hybrimoe,apex_moe}, \sys{} maintains a static target GPU share $p$ (default $p=0.73$, clamped to $[0.40, 0.95]$) and computes the integer route deficit after resident hits:
+\[
+  D = \max\!\left(0,\; \lfloor p R \rfloor - h\right).
+\]
+When $D \ge 24$, \sys{} gathers uncached experts with route count $c \ge c_{\min}$ ($c_{\min}=3$ for $n \ge 200$; $c_{\min}=2$ for $64 \le n < 200$), sorts them by descending $c$, and streams up to 96 experts (64 when $n < 200$) through a 16-slot (29\,MiB) two-wave ring synchronized by per-wave CUDA events until streamed routes reach $D$ (overshooting $D$ by at most $c-1$, or undershooting if candidates or the cap exhaust first). When $h \ge \lfloor pR \rfloor$, no stream is launched.
+
+Two compute paths pair with this split:
+\begin{itemize}
+  \item \textbf{Single-pass AVX2 row groups (\code{apply\_many}):} For each CPU-assigned expert, the 8-thread pool reads its quantized blocks once per row group while accumulating across all tokens routed to that expert in registers.
+  \item \textbf{Split-K Pascal \code{DP4A} GEMMs:} Custom SM~6.1 kernels quantize activations into \code{Q8\_0} inside fused norm/gate passes and split the $K$ reduction across warps via \code{\_\_dp4a} for both resident and streamed experts before a deterministic merge sums hot, streamed, and pinned H2D CPU outputs.
+\end{itemize}
+
+\subsection{VerifyGraph and DeltaNet-Only Rewind}
+\label{sec:verify}
+
+Attention KV caches roll back rejected drafts by decrementing a cursor, whereas Qwen4's 30 GDN layers mutate a 62.81\,MiB recurrent state and short-convolution ring in place; including 10 PLE rows and unfinished QSA tail keys, the state backup (\code{copy.rs}) occupies 66,206,720\,B (63.14\,MiB). Restoring that snapshot and replaying all 40 layers (including CPU MoE misses) takes 40.18--80.05\,ms median (up to 231.7\,ms) on this laptop (\S\ref{sec:eval_rewind}). Uncaptured verification also submits $\approx$1,200 kernels per step through WDDM.
+
+\begin{figure}[t]
+  \centering
+  \small
+  \fbox{\parbox{0.96\columnwidth}{%
+    \textbf{Algorithm 1:} Synchronized KV Retirement, Verification, and Rewind\\[-4pt]
+    \rule{\linewidth}{0.5pt}\\[-2pt]
+    \textbf{State:} Committed cursor $L$, first unreserved row $H \ge L$, capacity $C$; input $x[0]$ (emitted, unconsumed) and drafts $x[1..n{-}1]$ ($2 \le n \le 24$).\\[-6pt]
+    \begin{enumerate}[leftmargin=1.4em,itemsep=1pt,topsep=2pt]
+      \item \emph{Reserve:} Require $H \leftarrow L + n \le C$. Select \code{VerifyGraph}($n$) if $2 \le n \le 8$, unprofiled, aligned, and trace fits; else batched verification (using \code{RewindTrace} if workspace fits, else backup-only replay).
+      \item \emph{Retire KV suffix:} If $S(H) < S_{\text{cur}}$, fence compute readers and upload writers; clear retired slots $[F+S(H), F+S_{\text{cur}})$ and republish device pointers; set $S_{\text{cur}} \leftarrow S(H)$.
+      \item \emph{Checkpoint:} Async DtoD copy 63.14\,MiB state (30 GDN, 10 PLE rows, QSA tail) $\to$ \code{backup}; save host cursors.
+      \item \emph{Verify:} Evaluate $x[0..n{-}1]$, overlapping GPU hot/shared experts with 8-thread AVX2 misses while recording pre-conv $(qkv,\beta,\alpha)$, PLE, and raw QSA keys into \code{RewindTrace}. Let $y[i]$ be greedy argmax after $x[i]$.
+      \item \emph{Match:} Let $a \in [0, n{-}1]$ be the longest prefix with $y[i] = x[i+1]$; set committed inputs $m \leftarrow a + 1$.
+      \item \textbf{if} $m < n$ \textbf{then} retain row $m{-}1$ streams/logits; DtoD restore \code{backup} $\to$ state; replay PLE, QSA tail, and 30 GDN layers for $x[0..m{-}1]$ from \code{RewindTrace} (skipping 40 MoE layers); mask stale KV/pool suffix above $L+m$ (subsequent regrowth overwrites $[L+m, H)$).
+      \item \emph{Commit \& emit:} Set $L \leftarrow L + m$, $H \leftarrow L$; emit $y[0..m{-}1]$ honoring EOS, cancellation, and token budget; update draft KV cursor via \code{commit\_kv\_len}.
+    \end{enumerate}
+  }}
+  \label{alg:rewind}
+\end{figure}
+
+Algorithm~1 specifies the state machine. For $n \in \{2,\dots,8\}$ (when unprofiled, grouped, aligned, and within workspace), \sys{} captures the 40-layer pass into per-layer CUDA graph segments separated by pinned-memory events so CPU AVX2 miss evaluation overlaps GPU shared and resident hot experts. Each GDN layer records its pre-convolution $(qkv,\beta,\alpha)$ inputs alongside PLE and raw QSA keys into a 256-byte-aligned \code{RewindTrace} (5.19\,MiB at $n=5$, 8.13\,MiB at $n=8$, 23.82\,MiB at $n=24$). On rejection ($m < n$), \sys{} restores the 63.14\,MiB backup on-device (0.80\,ms analytical read+write at 166.35\,GB/s DtoD) and launches $\approx$100 lightweight kernels (\code{scan\_conv}, \code{l2}, \code{scan\_delta} per GDN layer plus 10 QSA tail updates) for $x[0..m{-}1]$, skipping all 40 MoE layers. Wider Prompt-Copy blocks ($9 \le n \le 24$, default cap 23 proposals plus current token) run non-graphed batched verification and still use \code{RewindTrace} when workspace permits, falling back to full replay otherwise.
+
+\subsection{Native \code{blk.40} MTP Drafting, Tail Warmup, and Cursor Safety}
+\label{sec:mtp}
+
+\sys{} layers two candidate generators ahead of verification:
+\begin{itemize}
+  \item \textbf{Prompt-Copy lookup~\cite{yang_pld,saxena_pld}:} A \code{HashMap} over 5-token ID tuples proposes up to 23 continuation tokens ($n \le 24$) when a match of $\ge 8$ tokens is found in unified mode ($\ge 5$ in standalone copy mode), extending backward up to 48 tokens with an 8-attempt lookup cooldown after rejected batches returning $\le 3$ predictions.
+  \item \textbf{Native \code{blk.40} MTP drafter:} Otherwise, \sys{} runs \code{blk.40} in two CUDA graphs overlapped with 8-thread AVX2 evaluation of its 528\,MiB host \code{Q5\_K} experts, proposing up to $k=4$ tokens.
+\end{itemize}
+
+\paragraph{Fused Top-1 Vocabulary Head and Confidence Gating.}
+Greedy drafting requires only the top token ID and its softmax probability, not all 248,320 FP32 logits (970\,KiB). Our fused kernel (\code{q4\_six\_head\_mtp}) streams the 397.85\,MiB tiled \code{Q6\_K} matrix once, writing per-block maximum $M_i$, local argmax, and $S_i = \sum \exp(z - M_i)$ into a 363.75\,KiB summary buffer across 14 SMs, followed by a single-block merge computing global $M = \max_i M_i$, $Z = \sum_i S_i \exp(M_i - M)$, and $p_{\text{top}} = 1/Z$ (scratch logits remain allocated for non-fused paths). By default, drafting skips if first-token confidence is $< 0.25$, stops on special token IDs ($\ge 248{,}044$), and halts after appending a proposal whose cumulative product falls below $\tau = 0.78$.
+
+\paragraph{Chunk-Aligned Tail Warmup and Draft KV Cursor.}
+Because \code{blk.40} maintains an internal 2,048-slot dense KV cache, starting decode with an empty draft cache lowers acceptance. Warmup is governed by a chunk-selection parameter $W$ (default $W=256$): during prompt ingest (\code{decode.rs}, \code{prefill.rs}, \code{mtp.rs}), chunks are skipped while remaining prompt rows are $\ge W$, the first included chunk is sliced from its suffix, and any shorter trailing chunk is bridged in full through an 11-kernel captured \code{WarmGraph}. Consequently, actual warmed rows are chunk-aligned rather than hard-capped at $W$: at $W=256$, \code{mixed} warms 256 rows (80.6--84.0\,ms post-fix), \code{source} warms $256+153=409$ rows (130.6--133.4\,ms), \code{code} warms 42 rows (12.8--14.0\,ms), \code{novel} warms 50 rows (15.4--16.3\,ms), \code{edit} warms 256 rows, and \code{needle50k} warms 450 rows; at $W=512$, \code{source} warms 664 rows (212.65\,ms in \code{round=1}) and \code{mixed} warms 815 rows.
+
+For draft KV cursor commitment, \code{commit\_kv\_len} bounds advancement to materialized draft rows via $\min(\text{cap}, \text{saved}+\text{written}, \text{saved}+a+1)$ and resets to 0 on 2,048-slot wrap, preventing out-of-bounds reads on full acceptance ($a = \text{written}$) without backfilling the omitted bonus-token conditioning row or tokens bypassed by Prompt-Copy (verified arithmetically by \code{mtp\_commit\_cursor\_bounds\_and\_wrap}; target outputs remain unaffected because the target model verifies every emitted token).
+
+\section{Verification Scope and Correctness Contract}
+\label{sec:verify_method}
+
+Table~\ref{tab:correctness} specifies the exact scope of every automated check in our artifact. Kernels compile via NVRTC with \code{--use\_fast\_math} (CUDA 12.6.85, SM~6.1) and use deterministic reduction-order argmax tie breaking across strided 1,024-thread scans (not tie-aware lowest-ID selection; equal maxima across lanes follow warp/block reduction order). Internal equivalence checks compare \sys{}'s optimized paths against \sys{}'s own internal baselines (\code{A0} 3-layer unfused control or 1-token suffix replay) rather than cross-engine FP32 equality against \llamacpp{}. On \code{code}, both engines emit identical Python text under greedy decoding, while longer prompts can diverge due to accumulation order across distinct quantization kernels.
+
+\begin{table}[t]
+  \centering
+  \caption{Exact verification scope across archived tests and benchmark suites (24 default tests pass; 25 tests and benchmarks are ignored by default, including CPU benchmarks and opt-in P4000 GPU kernel checks).}
+  \label{tab:correctness}
+  \footnotesize
+  \resizebox{\columnwidth}{!}{%
+  \setlength{\tabcolsep}{3.0pt}
+  \begin{tabular}{@{}lll@{}}
+    \toprule
+    \textbf{Check Suite} & \textbf{Reference \& Scope} & \textbf{Outcome} \\
+    \midrule
+    Rust CPU unit suite & 24 default tests (\code{mtp\_commit\_cursor}) & 24/24 (25 ign.) \\
+    GPU kernel parity [a] & Grouped hot vs.\ v4 ($n{=}2..5,8$) & Pass (opt-in) \\
+    9-step ablations & \code{A0} 3L ctrl vs.\ \code{A1..D5} IDs & 2,560/2,560 IDs \\
+    Clean v2 matched & Ord vs.\ Spec greedy IDs (6 tasks) & 6/6 exact IDs \\
+    Long-ctx replay & Final 248K logits (50-tok suffix) & 993,280, 0 diff \\
+    Fixed-phrase recall & Seed-709 (4 probes + 72.4K) & 5/5 substring \\
+    \bottomrule
+  \end{tabular}}
+  \par\vspace{2pt}\raggedright\footnotesize
+  [a] Opt-in P4000 GPU check \code{cuda\_tests::hot\_verify\_v4\_parity\_and\_bench}.
+\end{table}
+
+\section{Evaluation}
+\label{sec:eval}
+
+\subsection{Experimental Protocol and Provenance}
+\label{sec:eval_setup}
+Prompt SHA-256 digests, CUDA attributes, GGUF tensor totals, and binary hashes are recorded in \code{paper/data/clean\_v2/manifest.json} (anchored to base commit \code{09e4761}; local post-fix Rust/CUDA changes are packaged with the release archive prior to public tagging). All experiments run on the Quadro P4000 laptop (Windows~10 10.0.19045, driver 582.99, clocks 1,252/2,999\,MHz) under greedy decoding (\code{temperature=0}, \code{top\_k=1}, reasoning effort off, aligned Qwen4 chat framing). Six frozen prompt files (\code{paper/data/clean\_v2/prompts/*.txt}) are evaluated:
+\begin{itemize}
+  \item \code{mixed} (3,376 $\to$ 64\,tok): truncated multi-file codebase excerpts.
+  \item \code{source} (1,689 $\to$ 64\,tok): Python smoke-test script analysis.
+  \item \code{code} (43 $\to$ 64\,tok): short Python function prompt.
+  \item \code{novel} (51 $\to$ 128\,tok): 51-token BFS synthesis instruction.
+  \item \code{edit} (265 $\to$ 64\,tok): targeted code edit exercising copy matches.
+  \item \code{needle50k} (72,386 $\to$ 96/97\,tok): frozen 217,749\,B (212.65\,KiB) seed-709 operations archive (2,776 log records, 2,781 lines, phrase \emph{``amber falcon''} near start, Python task at end), reported as 72,386 input tokens by both engines.
+\end{itemize}
+
+\paragraph{Timing Boundaries and Empty-Cache Isolation.}
+Both engines report separate internal PP time and decode TG time; we compute per-request internal time as $\text{PP} + \text{TG}$ (excluding one-time $\approx$60\,s model load, request tokenization/transport, and for \llamacpp{} separately noting HTTP client wall time). In \sys{}, \code{WARP\_Q4\_COLD\_RESET=1} clears \code{HotCache} entries, frequencies, and counters before each prompt and replicate while retaining process state and previously captured CUDA graphs (so \code{round=0} includes initial graph capture while \code{round=1,2} run with empty expert cache and captured graphs). All three replicates are included in Table~\ref{tab:head2head} medians and ranges. For \llamacpp{} build~13171, we evaluate five single-load \code{llama-server} settings (\code{--load-mode none -b 2048 -ub 512 -t 8 -fa on}, \code{cache\_prompt=false}): Vulkan (\code{-ncmoe 38}, 6,398\,MiB loaded / 6,561\,MiB peak), CUDA Std (\code{-ncmoe 37}, 7,023--7,209\,MiB), CUDA \code{ngram-simple} (\code{-ncmoe 37}, 6,784 / 7,038\,MiB), CUDA \code{draft-mtp} (\code{-ngl 99} with CPU expert override regex\footnote{Exact override regex and non-destructive reproduction commands (\code{-DryRun} supported) are pinned in \code{paper/reproduce.ps1} and \code{paper/bench/run\_clean\_v2.py}.}, 7,350--7,463\,MiB), and combined \code{--spec-type ngram-simple,draft-mtp} at \code{-np 1} (7,320 / 7,431\,MiB). The matched 72K \llamacpp{} server runs used default \code{n\_slots=4} (\code{n\_ctx\_slot=80,128}, unified KV, one active request).
+
+\subsection{Head-to-Head Comparison (80K Suite and 72,386-Token Input)}
+\label{sec:eval_h2h}
+
+\begin{table*}[t]
+  \centering
+  \caption{Matched 80K-context throughput and per-request internal time (medians [min--max], derived from full-precision \code{computed\_exhibits.json}). \sys{} Ordinary (112\,MiB res) and Speculative v2 (256\,MiB res) run 3 empty-cache reps (6/6 exact greedy ID match). Per-request $\text{PP}{+}\text{TG}$ medians (s) are medians of individual request sums, showing speculative prefill slowdown on \code{mixed} and \code{source} alongside internal $\text{PP}{+}\text{TG}$ reductions on \code{code}, \code{novel}, and \code{edit}.}
+  \label{tab:head2head}
+  \footnotesize
+  \resizebox{\textwidth}{!}{%
+  \setlength{\tabcolsep}{3.0pt}
+  \begin{tabular}{@{}lrrrrrrr@{}}
+    \toprule
+    & \multicolumn{5}{c}{\textbf{\llamacpp{} (build 13171, 80K ctx)}} & \multicolumn{2}{c}{\textbf{\sys{} (3 empty-cache reps)}} \\
+    \cmidrule(lr){2-6} \cmidrule(lr){7-8}
+    \textbf{Workload} & \textbf{Vk} & \textbf{Std ($n{=}3$)} & \textbf{MTP ($n{=}2$)} & \textbf{ngram} & \textbf{combo (\code{-np 1})} & \textbf{Ord (112\,MiB)} & \textbf{Spec v2 (256\,MiB)} \\
+    (in$\to$out) & TG ($n{=}2$) & PP / TG / s & TG [range] & TG & TG [range] & PP / TG / s & PP / TG [range] / s \\
+    \midrule
+    \code{mixed} (3.4K$\to$64) & 11.60 & 176.7 / 12.58 / 24.44 & 14.65 [14.61--14.68] & 11.64 & 11.04 [8.32--13.76] & \best{293.1} / 26.78 / \best{13.87} & 138.8 / \best{27.13} [15.19--28.51] / 26.65 \\
+    \code{source} (1.7K$\to$64) & 11.56 & 169.9 / 12.80 / 14.86 & 15.46 [15.38--15.54] & 11.55 & 11.32 [8.50--14.14] & \best{290.7} / 27.83 / \best{8.06} & 120.9 / \best{30.12} [28.14--34.46] / 16.21 \\
+    \code{code} (43$\to$64) & 11.83 & 41.0 / 12.63 / 6.04 & 23.23 [22.60--23.86] & 11.72 & 12.96 [12.88--13.04] & \best{81.1} / 27.29 / 2.84 & 65.1 / \best{31.96} [30.93--37.18] / \best{2.70} \\
+    \code{novel} (51$\to$128) & 11.89 & 43.0 / 12.81 / 11.10 & 20.29 [20.13--20.45] & 12.32 & 12.07 [11.63--12.51] & \best{82.5} / 28.81 / 5.03 & 74.4 / \best{37.61} [36.66--38.46] / \best{4.06} \\
+    \code{edit} (265$\to$64) & 11.91 & 123.5 / 12.83 / 7.05 & 22.45 [21.74--23.17] & 30.85 & 16.67 [7.38--25.95] & \best{189.3} / 30.82 / 3.45 & 146.3 / \best{87.23} [86.81--89.36] / \best{2.53} \\
+    \bottomrule
+  \end{tabular}}
+  \par\vspace{2pt}\raggedright\footnotesize
+  All replicate ranges (incl.\ Vk, Std, ngram, Ord) are archived in \code{computed\_exhibits.json}; $n{=}2$ medians equal two-rep midpoints.
+\end{table*}
+
+\begin{table}[t]
+  \centering
+  \caption{Single-observation 72,386-token retrieval runs (\code{needle50k.txt}, 80K ctx) reporting uniform engine-internal PP, TG, and total ($\text{PP}{+}\text{TG}$) times (Warp: 97 IDs / 96 timed transitions; \llamacpp{}: 96 IDs / 95 timed transitions, \code{n\_slots=4}; Spec uses legacy 112\,MiB reserve). All four recalled \emph{``amber falcon''}.}
+  \label{tab:needle_matched}
+  \footnotesize
+  \resizebox{\columnwidth}{!}{%
+  \setlength{\tabcolsep}{2.8pt}
+  \begin{tabular}{@{}lrrrrr@{}}
+    \toprule
+    \textbf{Engine} & \textbf{PP (s)} & \textbf{PP} & \textbf{TG (s)} & \textbf{TG} & \textbf{Tot (s)} \\
+    \midrule
+    \llamacpp{} Std [a] & 591.93 & 122.3 & 9.72 & 9.77 & 601.65 \\
+    \llamacpp{} MTP [a] & 627.70 & 115.3 & 6.45 & 14.73 & 634.15 \\
+    \sys{} Ord (1509) & \best{239.06} & \best{302.8} & 4.34 & 22.14 & \best{243.39} \\
+    \sys{} Spec (1481) & 245.28 & 295.1 & \best{3.46} & \best{27.79} & 248.74 \\
+    \bottomrule
+  \end{tabular}}
+  \par\vspace{2pt}\raggedright\footnotesize
+  [a] HTTP client wall: 601.72\,s (Std), 634.22\,s (MTP). Rates in tok/s.
+\end{table}
+
+Table~\ref{tab:head2head} and Figure~\ref{fig:hero}a summarize the five-workload 80K comparison. With speculation off, \sys{} Ordinary decode (26.78--30.82\,tok/s) reaches 2.13--2.40$\times$ \llamacpp{} CUDA Std (12.58--12.83\,tok/s), exceeds \llamacpp{} \code{draft-mtp} on all five tasks (14.65--23.23\,tok/s), and trails \llamacpp{} \code{ngram-simple} on \code{edit} by 0.03\,tok/s (30.82 vs.\ 30.85). Ordinary PP reaches 293.1\,tok/s on \code{mixed} (1.66$\times$ CUDA Std, 7.15$\times$ Vulkan) and 290.7\,tok/s on \code{source} (1.71$\times$ CUDA Std, 7.74$\times$ Vulkan), cutting internal $\text{PP}+\text{TG}$ time below CUDA Std across all five workloads (13.87 vs.\ 24.44\,s on \code{mixed}; 8.06 vs.\ 14.86\,s on \code{source}; 2.84 vs.\ 6.04\,s on \code{code}; 5.03 vs.\ 11.10\,s on \code{novel}; 3.45 vs.\ 7.05\,s on \code{edit}).
+
+Enabling unified speculation under the 256\,MiB reserve raises empty-cache decode medians to 27.13--87.23\,tok/s (1.38--2.83$\times$ the strongest measured \llamacpp{} baseline per row). However, inspecting per-request internal $\text{PP}+\text{TG}$ medians exposes a critical practical trade-off: on \code{code}, \code{novel}, and \code{edit}, speculative mode reduces internal $\text{PP}+\text{TG}$ time vs.\ Ordinary by 5\%, 19\%, and 27\% (2.70, 4.06, and 2.53\,s), whereas on kilotoken \code{mixed} and \code{source} prompts it coincided with slower, higher-variance prefill (median PP 138.8 and 120.9\,tok/s vs.\ 293.1 and 290.7\,tok/s Ordinary; rep-to-rep \code{mixed} PP 112.4--255.2\,tok/s; absent OS residency or fault-counter attribution), increasing internal $\text{PP}+\text{TG}$ duration by +92\% (26.65 vs.\ 13.87\,s) and +101\% (16.21 vs.\ 8.06\,s). On this host, speculative mode therefore improves internal $\text{PP}+\text{TG}$ time on the three observed short-to-medium workloads (\code{code}, \code{novel}, \code{edit}), while Ordinary mode remains faster on the two kilotoken prompts (\code{mixed}, \code{source}).
+
+\paragraph{Speculation Decomposition (Unmixed Cohorts).}
+Single-shot Copy-only (\code{F=1,509}, MTP disabled, min-match 5 vs.\ unified 8) achieves 90.72\,tok/s on \code{edit} (56/56 copy accepts) while dropping to 22.99\,tok/s on \code{source} (3/34 accepts). Post-fix MTP-only (\code{F=1,402}, 256\,MiB res, 2 reps) records 6.52 and 19.11\,tok/s on \code{mixed}, 26.85 and 30.41 on \code{source}, 31.67 and 35.60 on \code{code}, and 50.56 and 53.90 on \code{edit} (legacy single-shot $F=1{,}481$ MTP-only reached 17.83 / 35.91 / 37.41 / 53.58). Unified post-fix speculation (\code{F=1,402}, 3 reps) retains 86.81--89.36\,tok/s on \code{edit} (50/50 copy + 8/8 MTP across 63 transitions) and 28.14--38.46\,tok/s across all reps of \code{source}, \code{code}, and \code{novel} (medians 30.12--37.61\,tok/s). On \llamacpp{}, combined \code{ngram-simple,draft-mtp} (\code{-np 1}, 2 reps) matched standalone \code{draft-mtp} draft counts on four workloads (37/72 \code{mixed}, 38/72 \code{source}, 47/47 \code{code}, 89/112 \code{novel}) while differing on \code{edit} (58/58 combined vs.\ 47/47 standalone) and exhibiting wide variance on \code{edit} (7.38--25.95\,tok/s).
+
+\paragraph{72,386-Token Retrieval Comparison.}
+Table~\ref{tab:needle_matched} and Figure~\ref{fig:hero}b compare single observations on the frozen 212.65\,KiB \code{needle50k.txt} body (reported as 72,386 tokens by all four runs; Warp requested 97 IDs / 96 timed transitions, \llamacpp{} requested 96 IDs / 95 timed transitions). Comparing uniform engine-internal $\text{PP}+\text{TG}$ times, \sys{} Ordinary finishes in 243.39\,s versus 601.65\,s for \llamacpp{} CUDA Std (2.47$\times$ ratio, 59.5\% reduction; 2.48$\times$ PP rate, 302.80 vs.\ 122.29\,tok/s) and spends 470.9\,ms (0.20\% of prefill) across 77 retirement calls (770 occupied tail slots retired). Legacy-$F=1{,}481$ \sys{} Speculative (112\,MiB reserve, min observed free 11\,MiB, including cold capture of all four verification widths) finishes in 248.74\,s versus 634.15\,s for \llamacpp{} CUDA MTP (2.55$\times$ ratio, 60.8\% reduction; 1.89$\times$ decode rate, 27.79 vs.\ 14.73\,tok/s, 63/87 = 72.4\% MTP acceptance, 512.5\,ms retirement). Because the two engines differ in output count by one transition and use separate server/CLI request paths, we report these strictly as descriptive single-observation internal times rather than paired end-to-end client benchmarks.
+
+\subsection{Single-Toggle Elastic KV-Borrowing Check}
+\label{sec:eval_elastic}
+
+Table~\ref{tab:elastic} toggles \code{WARP\_Q4\_ELASTIC} between \code{0} and \code{1} in single processes ($n=1$) under the legacy 112\,MiB speculative reserve ($F=1{,}481$ at 80K; $F=1{,}018$ at 120K allocated, max prompt 3,376 tokens). Because the OFF processes sampled 0\,MiB global free VRAM while ON stayed at 11--12\,MiB, memory pressure aligns with treatment and we interpret Table~\ref{tab:elastic} as descriptive single-toggle evidence of borrowed-slot utilization rather than isolated causal identification.
+
+\begin{table*}[t]
+  \centering
+  \caption{Single-toggle Elastic KV-Borrowing check (\code{WARP\_Q4\_ELASTIC=0} vs.\ \code{1}, $n=1$, legacy 112\,MiB reserve, \code{elastic\_summary.json}). Hit\% denominators count all evaluated candidate routes (not emitted tokens); the last two columns apply to Elastic \textbf{ON only}, with retirement totals reported per prompt.}
+  \label{tab:elastic}
+  \scriptsize
+  \resizebox{\textwidth}{!}{%
+  \setlength{\tabcolsep}{3.6pt}
+  \begin{tabular}{@{}llrrrrrrr@{}}
+    \toprule
+    \textbf{Alloc ($F$)} & \textbf{Workload} & \textbf{PP Off / On (tok/s)} & \textbf{$\Delta$PP} & \textbf{TG Off / On (tok/s)} & \textbf{$\Delta$TG} & \textbf{Hit\% Off / On} & \textbf{Fixed / Borr.\ (ON)} & \textbf{Retire calls / slots / ms (ON)} \\
+    \midrule
+    80K (1,481) & \code{mixed} & 196.8 / 255.2 & +29.7\% & 22.21 / 28.60 & +28.8\% & 40.56 / 49.78\% & 9,701 / 3,360 & 3 / 30 / 34.5\,ms \\
+    80K (1,481) & \code{source} & 139.7 / 250.5 & +79.2\% & 34.22 / 36.32 & +6.1\% & 43.27 / 55.09\% & 8,359 / 4,510 & 1 / 10 / 17.3\,ms \\
+    80K (1,481) & \code{code} & 74.9 / 75.9 & +1.4\% & 37.61 / 37.69 & +0.2\% & 41.44 / 37.94\% & 8,135 / 0 & 0 / 0 / 0.0\,ms \\
+    80K (1,481) & \code{edit} & 135.6 / 158.8 & +17.1\% & 82.18 / 91.80 & +11.7\% & 58.67 / 70.88\% & 2,428 / 974 & 0 / 0 / 0.0\,ms \\
+    \midrule
+    120K (1,018) & \code{mixed} & 203.0 / 255.7 & +26.0\% & 26.49 / 28.48 & +7.5\% & 34.47 / 49.47\% & 7,062 / 5,919 & 3 / 30 / 38.4\,ms \\
+    120K (1,018) & \code{source} & 198.0 / 249.8 & +26.2\% & 31.50 / 36.02 & +14.3\% & 35.19 / 54.79\% & 5,853 / 6,945 & 1 / 10 / 14.5\,ms \\
+    120K (1,018) & \code{code} & 72.8 / 74.4 & +2.2\% & 38.63 / 37.99 & $-$1.7\% & 40.61 / 41.10\% & 8,658 / 154 & 0 / 0 / 0.0\,ms \\
+    120K (1,018) & \code{edit} & 131.4 / 157.9 & +20.1\% & 75.74 / 90.10 & +19.0\% & 46.69 / 70.67\% & 1,685 / 1,707 & 1 / 10 / 22.9\,ms \\
+    \bottomrule
+  \end{tabular}}
+\end{table*}
+
+Two workload regimes appear across all 16 exact-ID-matched runs. On multi-hundred-token prompts (\code{mixed}, \code{source}, \code{edit}), borrowed KV stripes supply 45.6--54.3\% of all decode route hits at 120K allocation (5,919/12,981, 6,945/12,798, and 1,707/3,392), lifting route hit rate by +9.2--12.2 points (80K) and +15.0--24.0 points (120K), with +20.1--26.2\% PP and +7.5--19.0\% TG at 120K allocation and 14.5--38.4\,ms per-prompt retirement. On 43-token \code{code} (1,114--1,408 total uploads including re-admissions), fixed slots absorb nearly all routes (0 borrowed hits at 80K where hit rate dips from 41.44\% to 37.94\%; 154 at 120K), leaving throughput essentially flat (+0.2\% / $-$1.7\% TG).
+
+\subsection{Cumulative Ablation and Rollback Latency Distributions}
+\label{sec:eval_ablation}
+\label{sec:eval_rewind}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig3_ablation_waterfall.pdf}
+  \caption{Incremental throughput deltas (\%) across all nine cumulative ablation steps at 80K context (\code{ablation\_summary.json}; 63 transitions/prompt, persistent process cache, 2,560/2,560 non-reference greedy IDs matching \code{A0}). \textbf{(a)} Prefill transitions \code{A0}$\to$\code{A4}. \textbf{(b)} All eight decode transitions including \code{A3}. Steps \code{A1} and \code{D4} bundle multiple toggles.}
+  \label{fig:ablation}
+\end{figure*}
+
+Table~\ref{tab:ablation} and Figure~\ref{fig:ablation} trace nine separate processes executing all five prompts sequentially inside each process (63 decode transitions per prompt, including \code{novel} at 64 output tokens vs.\ 128 in Table~\ref{tab:head2head}; persistent process \code{HotCache}; legacy $F=1{,}481$ in \code{D2..D5}; 2,560/2,560 non-reference greedy IDs identical to \code{A0}). Because \code{A1} bundles fusion, pipelining, single-pass AVX2, and fixed caching, \code{D4} removes \code{WARP\_Q4\_MTP\_OLD\_HEAD=1} alongside enabling \code{VerifyGraph} and \code{HOT\_V4}, and cache state persists across prompts, later prompts in \code{D5} run warmer than the empty-cache trials of Table~\ref{tab:head2head} (46.69 vs.\ 31.96\,tok/s on \code{code}).
+
+\begin{table*}[t]
+  \centering
+  \caption{Nine-step cumulative ablation at 80K context (PP / TG in tok/s, \code{ablation\_summary.json}; 63 transitions/prompt including \code{novel} at $n_{\text{out}}=64$, persistent process \code{HotCache}, legacy $F=1{,}481$ in \code{D2..D5}, 100\% greedy ID match to \code{A0}).}
+  \label{tab:ablation}
+  \scriptsize
+  \resizebox{\textwidth}{!}{%
+  \setlength{\tabcolsep}{4.2pt}
+  \begin{tabular}{@{}llrrrrr@{}}
+    \toprule
+    \textbf{ID} & \textbf{Cumulative Configuration Change} & \code{mixed} (3.4K) & \code{source} (1.7K) & \code{code} (43) & \code{novel} (51, 64 out) & \code{edit} (265) \\
+    \midrule
+    \code{A0} & Static 3L GPU offload (unfused, no cache/pipe/stream) & 91.2 / 20.52 & 92.5 / 20.47 & 80.0 / 20.95 & 82.5 / 20.75 & 90.1 / 21.19 \\
+    \code{A1} & + Fused decode, pipelined PP, single-pass AVX2, Fixed Hot [a] & 156.7 / 25.25 & 164.6 / 26.77 & 99.2 / 26.61 & 116.1 / 27.97 & 162.0 / 26.99 \\
+    \code{A2} & + Elastic KV-borrowed slots ($F=1{,}509$, up to $+860$) & 159.7 / 26.02 & 193.7 / 28.19 & 110.6 / 28.08 & 129.3 / 29.69 & 208.3 / 28.41 \\
+    \code{A3} & + Split-K Pascal \code{DP4A} GEMMs (without PCIe stream) & 159.6 / 24.48 & 135.7 / 25.72 & 103.7 / 26.72 & 131.7 / 26.88 & 194.8 / 26.32 \\
+    \code{A4} & + Deficit-balanced 73\% GPU streaming (Full Ordinary) & 253.9 / 25.65 & 216.7 / 27.38 & 120.4 / 26.37 & 123.5 / 28.49 & 229.6 / 26.92 \\
+    \midrule
+    \code{D2} & + Raw Spec MTP+Copy (no \code{VerifyGraph}, 40L replay, $W{=}0$) & 250.8 / 15.79 & 268.7 / 20.80 & 108.9 / 29.83 & 129.5 / 24.05 & 208.9 / 46.57 \\
+    \code{D3} & + DeltaNet-only \code{RewindTrace} replay (no \code{VerifyGraph}) & 267.8 / 23.34 & 292.2 / 28.14 & 117.1 / 39.75 & 130.0 / 32.89 & 256.6 / 63.30 \\
+    \code{D4} & + \code{VerifyGraph} + \code{HOT\_V4} + fused MTP head [a] ($W{=}0$) & 266.5 / 27.06 & 277.1 / 32.72 & 116.2 / 41.22 & 130.2 / 36.28 & 247.6 / 70.05 \\
+    \code{D5} & + Tail-only \code{WarmGraph} ($W{=}256$, legacy $F=1{,}481$) & 262.8 / 28.12 & 281.4 / 37.73 & 114.6 / 46.69 & 128.3 / 41.11 & 206.4 / 81.41 \\
+    \bottomrule
+  \end{tabular}}
+  \par\vspace{2pt}\raggedright\footnotesize
+  [a] Bundled transitions (\code{A1}, \code{D4}); persistent process cache across prompts differs from empty-cache resets in Table~\ref{tab:head2head}.
+\end{table*}
+
+Four observed transitions stand out along this ladder:
+\begin{itemize}
+  \item \textbf{I/O balance and compute (\code{A2}$\to$\code{A4}):} Enabling Split-K \code{DP4A} without streaming (\code{A3}) reduces \code{source} PP by $-$29.9\% and decode by $-$4.8\% to $-$9.5\%; adding 73\% GPU streaming (\code{A4}) lifts \code{mixed} PP +59.1\% and \code{source} PP +59.7\% (while \code{novel} PP dips $-$6.2\% and \code{code} TG dips $-$1.3\%).
+  \item \textbf{Raw speculation splits by workload (\code{A4}$\to$\code{D2}):} Without fast rollback or \code{VerifyGraph}, speculation slows \code{mixed} ($-$38.4\%), \code{source} ($-$24.0\%), and \code{novel} ($-$15.6\%) while accelerating \code{code} (+13.1\%) and \code{edit} (+73.0\%).
+  \item \textbf{Unmixed rollback latency (\code{D2}$\to$\code{D3}):} Table~\ref{tab:rewind_dist} and Figure~\ref{fig:roofline}b report direct synchronized rollback wall timings (\code{WARP\_Q4\_REWIND\_TIMES=1}) across committed input rows $m = a + 1 \in \{1,2,3,4\}$ ($m=1$ means zero accepted drafts) without pooling different reserves. On the matched $F=1{,}481$ cohort (first 29 rejections of \code{spec\_64} matching all 29 rejections of \code{slow\_rewind} in workload order, width, and offset across \code{mixed}/\code{source}/\code{code}), \code{RewindTrace} medians span 2.38--3.19\,ms (one 36.79\,ms spike at $m=2$) versus 40.18--80.05\,ms for 40-layer replay (max 231.7\,ms at $m=1$), yielding median event-wise ratios of 17.1$\times$--27.6$\times$ (note that the slow \code{ingest\_prompt}/\code{advance} replay path also triggered incidental drafter warming: 352/500/120 rows vs.\ 256/409/42). Independently, the post-fix 256\,MiB reserve cohort ($F=1{,}402$, $N=129$ calls from \code{spec\_64\_v2} and \code{spec\_novel\_v2} only) sustains 2.29--3.02\,ms medians with a 3.96\,ms maximum across all 129 calls.
+  \item \textbf{Graph capture + fused head (\code{D4}) and tail warmup (\code{D5}):} \code{D4} adds +3.7\% to +16.3\% TG, and $W=256$ warmup raises MTP acceptance across all five tasks (30/52 $\to$ 34/53 \code{mixed}; 35/51 $\to$ 40/50 \code{source}; 46/57 $\to$ 48/52 \code{code}; 39/59 $\to$ 41/51 \code{novel}; 5/9 $\to$ 8/8 \code{edit}), adding +3.9\% to +16.2\% TG while lowering \code{edit} PP by $-$16.7\%.
+\end{itemize}
+
+\begin{table*}[t]
+  \centering
+  \caption{Unmixed synchronized rollback wall times (ms, \code{WARP\_Q4\_REWIND\_TIMES=1}) by committed input rows $m = a + 1$ ($m=1$: 0 accepted drafts). Nearest-rank p95 uses $\text{sorted}[\lceil 0.95\,k \rceil - 1]$ where $k$ is the bin event count (distinct from verification width $n$). Left/center compare matched $F=1{,}481$ cohorts ($N=29$ identical $(n,m)$ pairs); right reports the standalone post-fix $F=1{,}402$ (256\,MiB reserve) cohort ($N=129$).}
+  \label{tab:rewind_dist}
+  \scriptsize
+  \resizebox{\textwidth}{!}{%
+  \setlength{\tabcolsep}{3.6pt}
+  \begin{tabular}{@{}crrrrrrrrrr@{}}
+    \toprule
+    \textbf{Committed} & \multicolumn{3}{c}{\textbf{Matched \code{RewindTrace} ($F=1{,}481$, $N=29$)}} & \multicolumn{3}{c}{\textbf{40L Replay ($F=1{,}481$, $N=29$)}} & \textbf{Paired p50} & \multicolumn{3}{c}{\textbf{Post-Fix \code{RewindTrace} ($F=1{,}402$, $N=129$)}} \\
+    \cmidrule(lr){2-4} \cmidrule(lr){5-7} \cmidrule(lr){9-11}
+    rows $m$ & $k$ & p50 (ms) & p95 / max & $k$ & p50 (ms) & p95 / max & \textbf{Ratio} & $k$ & p50 (ms) & p95 / max \\
+    \midrule
+    1 & 13 & 2.38 & 2.57 / 2.57 & 13 & 40.18 & 231.7 / 231.7 & \best{17.1$\times$} & 57 & \best{2.29} & 2.90 / 3.96 \\
+    2 & 8 & 2.67 & 36.79 / 36.79 & 8 & 63.58 & 70.6 / 70.6 & \best{23.0$\times$} & 42 & \best{2.50} & 2.88 / 3.20 \\
+    3 & 3 & 2.90 & 2.95 / 2.95 & 3 & 80.05 & 81.3 / 81.3 & \best{27.6$\times$} & 12 & \best{2.72} & 3.09 / 3.09 \\
+    4 & 5 & 3.19 & 3.54 / 3.54 & 5 & 79.25 & 90.7 / 90.7 & \best{26.2$\times$} & 18 & \best{3.02} & 3.41 / 3.41 \\
+    \bottomrule
+  \end{tabular}}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig5_roofline_breakdown.pdf}
+  \caption{\textbf{(a)} Log dot plot of all nine measured Quadro P4000 memory paths against CUDA-driver-queried 192.19\,GB/s GDDR5, 38.40\,GB/s DDR4-2400, and 15.75\,GB/s PCIe~3.0 x16 ratings. \textbf{(b)} Strictly unmixed rollback wall-time cohorts (\code{WARP\_Q4\_REWIND\_TIMES=1}) across committed input rows $m = 1..4$ with per-bin event counts ($k_{\text{256M}} / k_{\text{matched}}$), paired event-wise median ratios ($17\times$--$28\times$), and outlier callouts (231.7\,ms slow replay max; 36.8\,ms legacy 112\,MiB spike).}
+  \label{fig:roofline}
+\end{figure*}
+
+\subsection{Long-Context Scaling (50K--119.9K) and OFAT Sweeps}
+\label{sec:eval_longctx}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig4_longctx_and_sensitivity.pdf}
+  \caption{Cumulative long-context scaling and single-variable OFAT v2 sweeps. \textbf{(a)--(b)} Cumulative seed-709 prefix probes at 50.0K/79.9K ($C=80\text{K}, F=1{,}481$) and 100.0K/119.9K ($C=120\text{K}, F=1{,}018$) with borrowable capacity $S(H)$ below the axis; matched 72.4K decode rates are overlaid in (a) and all four matched 72.4K PP rates are separated cleanly inside the inline inset of (b) (\llamacpp{} $>72.4\text{K}$ unmeasured). \textbf{(c1)--(c4)} OFAT v2 sweeps (\code{round=1}, $n=1$ per plotted point; distinct \code{mixed} vs.\ \code{novel} series; dotted rules mark reference knobs $W=256, k=4, p=73\%, \text{fill}=128$; $k$ uses 304\,MiB reserve and $p$ runs Ordinary mode).}
+  \label{fig:longctx}
+\end{figure*}
+
+Table~\ref{tab:longctx} and Figure~\ref{fig:longctx}a--b report two cumulative seed-709 prefix probes up to 79,900 live tokens ($C=80\text{K}, F=1{,}481$) and 119,900 live tokens ($C=120\text{K}, F=1{,}018$, leaving 100 positions for generation; cumulative prefix reuse with 49-row suffix warming rather than four independent cold prompts). Across 50K $\to$ 119.9K, cumulative prefill declines 9.6\% (305.21 $\to$ 275.93\,tok/s; cumulative rate at 6,144 tokens reached 313.31\,tok/s), while speculative decode sustains 34.07--38.92\,tok/s (+49.2--64.7\% above ordinary decode at the same checkpoint) with 77.6--80.0\% MTP acceptance and 14.71--15.85\,ms for 49-row suffix warmup. All four endpoints pass 50-token suffix replay with 0 differing bits in the final 248,320-element FP32 logit vector (993,280 scalar comparisons) and 4/4 substring recalls. As a startup feasibility check on \llamacpp{}, \code{-c 120000 -ngl 40} with CPU experts loads in 6,703\,MiB global VRAM and runs 1,689-token \code{source} at 168.9\,tok/s PP [164.8--173.1] and 11.60\,tok/s TG [11.39--11.82] (a filled 120K \llamacpp{} prompt was not measured).
+
+\begin{table}[t]
+  \centering
+  \caption{Cumulative long-context probe scaling (\code{warp\_probe80k.log}, \code{warp\_probe120k.log}). All four endpoints passed 50-token suffix final-logit replay (0 diff, \code{finite=true}), greedy ID parity, and fixed-phrase recall.}
+  \label{tab:longctx}
+  \footnotesize
+  \resizebox{\columnwidth}{!}{%
+  \setlength{\tabcolsep}{2.5pt}
+  \begin{tabular}{@{}lrrrrrrr@{}}
+    \toprule
+    \textbf{Alloc ($F$)} & \textbf{Live $L$} & \textbf{$S(L)$} & \textbf{PP} & \textbf{Ord} & \textbf{Spec} & \textbf{MTP Acc} & \textbf{Warm} \\
+    \midrule
+    80K (1481) & 50.0K & +320 & 305.2 & 22.87 & 37.14 & 78.3\% & 14.8\,ms \\
+    80K (1481) & 79.9K & 0 & 292.3 & 23.63 & 38.92 & 80.0\% & 15.3\,ms \\
+    120K (1018) & 100.0K & +210 & 285.3 & 21.81 & 34.07 & 77.6\% & 14.7\,ms \\
+    120K (1018) & 119.9K & 0 & 275.9 & 22.93 & 34.22 & 78.3\% & 15.9\,ms \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\paragraph{One-Factor-At-a-Time (OFAT v2) Sensitivity Sweeps.}
+Figure~\ref{fig:longctx}c1--c4 plots four single-variable sweeps (\code{ofat\_v2\_summary.json}, \code{round=1} captured-graph empty-cache observation per setting). The three speculative families (\code{warm} at $F=1{,}402$, \code{k} at $F=1{,}376$ with 304\,MiB reserve, and \code{verify\_fill} at $F=1{,}402$) maintained $\ge 104$\,MiB sampled free VRAM throughout, whereas the ordinary \code{gpu\_pct} sweep ($F=1{,}509$, 112\,MiB reserve) sampled 0\,MiB free at $p=60\%$ and 51--97\,MiB across $65..80\%$. Because each plotted level is one observation without randomized order, we report observed trade-offs rather than causal cliffs:
+\begin{itemize}
+  \item \textbf{Warmup $W \in \{0,64,128,256,512\}$ (c1):} On \code{source}, raising $W$ from 0 to 256 lifts MTP acceptance from 35/53 (15 rewinds) to 40/50 (9 rewinds) and TG from 27.80 to 33.71\,tok/s (+21.3\%), dipping at $W=128$ (35/57, 29.43\,tok/s); $W=512$ reaches 36.36\,tok/s at 212.65\,ms warmup (664 rows); \code{mixed} rises from 27.83 to 28.47 ($W=256$) and 29.67 ($W=512$).
+  \item \textbf{Draft depth $k \in \{1..6\}$ (c2, 304\,MiB reserve):} \code{novel} peaks at $k=4$ (33.30\,tok/s) before falling $-$9.4\% at $k=5$ (30.16) and $-$11.7\% at $k=6$ (29.41), whereas \code{source} (36.83 $\to$ 37.36 $\to$ 35.68) and \code{code} (36.29 $\to$ 37.18 $\to$ 36.24) peak at $k=5$. Widths $k \ge 5$ capture additional verification graphs and dispatch distinct width kernels, making $k=4$ a measured memory/latency trade-off rather than a universal optimum.
+  \item \textbf{GPU share $p \in \{60..80\%\}$ (c3, Ordinary PP):} Both \code{mixed} (238.2 $\to$ 290.6\,tok/s) and \code{source} (229.6 $\to$ 284.7\,tok/s) peak at $p=73\%$ and drop $-$10.5\% / $-$20.8\% at $p=76\%$ ($-$19.4\% / $-$16.9\% at $p=80\%$).
+  \item \textbf{Verify fill cap $\{32,64,128,256\}$ (c4, \code{code} TG):} \code{code} rises 37.29 $\to$ 37.63 $\to$ 38.28\,tok/s at 128 before dropping $-$6.4\% to 35.84\,tok/s at 256.
+\end{itemize}
+
+\subsection{Profiled Latency Budget}
+\label{sec:eval_profile}
+We archive two detailed timing traces under \code{paper/data/phase2/profiles/}. In profiled 80K ordinary decode on \code{source} (1,689 live tokens, 37.35\,ms/step = 26.78\,tok/s, \code{runP\_profile80k.log}), host-side GPU-call time is 19.40\,ms (17.88\,ms nested GPU events), CPU MoE misses take 12.60\,ms (2.20\,ms max-minus-mean thread imbalance, 0.87\,ms dispatch), the 397.85\,MiB \code{Q6\_K} vocabulary head takes 3.12\,ms, and 2.23\,ms is unattributed residual overhead.
+
+In profiled speculative runs (\code{runW1\_k4\_w256.log}), \code{blk.40} MTP single-draft latency averages 4.96\,ms on \code{code} (0.75\,ms GPU dense, 0.96\,ms CPU \code{Q5\_K} experts, 3.24\,ms post+head stage; 397.85\,MiB / 3.24\,ms = 128.8\,GB/s effective over the entire post stage; 4.89\,ms on the next \code{code} run) and 5.01\,ms on \code{novel} (across the full Table~\ref{tab:head2head} and decomposition cohorts, draft averages reach up to 6.47\,ms on MTP-only \code{mixed}). Across 16 logged width-5 \code{VerifyGraph(n=5)} calls on \code{novel} (timed after \code{reserve\_kv}, excluding capture, drafting, and rollback), verification wall time spans 63.88\,ms min, 70.40\,ms median, and 103.99\,ms max. Combining the \code{novel} median (70.40\,ms) with four \code{novel} drafts ($4 \times 5.01$\,ms) gives an idealized full-acceptance estimate of $(70.40 + 20.04)/5 = 18.09$\,ms/token (55.3\,tok/s; 59.7\,tok/s using the 63.88\,ms minimum plus 4.96\,ms \code{code} drafts), whereas the full observed \code{novel} run (89/106 drafts accepted, 14 rewinds) achieves 40.08\,tok/s (37.61\,tok/s empty-cache median in Table~\ref{tab:head2head}).
+
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Elastic Expert--KV Sharing and Memory Management.}
+PagedAttention~\cite{vllm_paged} virtualizes KV blocks for multi-tenant serving. Directly addressing expert--KV memory sharing, concurrent preprints VAMP~\cite{vamp} (expert staging, prefix eviction, and preemption across multi-turn serving) and ReFrame~\cite{reframe} (typed frame rebinding between experts and KV caches) dynamically repartition GPU memory. \sys{} narrows the scope to a single append-only sequence on an 8\,GiB Pascal GPU: it gives up arbitrary KV block placement and multi-tenancy in exchange for addressing fixed 928-row tail stripes directly inside the existing strided KV arena and retiring suffixes deterministically without live KV migration.
+
+\paragraph{Heterogeneous CPU--GPU MoE Offloading.}
+PowerInfer~\cite{powerinfer} exploits neuron-level hotness in dense models, and PowerInfer-2~\cite{powerinfer2} targets smartphone flash/NPU execution. For MoE models, Eliseev and Mazur~\cite{mixtral_offloading} introduced quantized expert buffering and offloading, MoE-Infinity~\cite{moe_infinity} applies activation-traced expert caching and prefetching on personal machines, and Pre-gated MoE~\cite{pregated_moe} modifies model routing for next-layer prefetching. On server and desktop systems, KTransformers~\cite{ktransformers} accelerates hybrid MoE execution via AMX/AVX-512 and CUDA graphs, while Fiddler~\cite{fiddler}, HybriMoE~\cite{hybrimoe}, and Apex~\cite{apex_moe} employ dynamic or adaptive CPU--GPU expert scheduling based on load and latency models. Operating on unmodified quantized weights under 8\,GiB VRAM and 32\,GiB RAM, \sys{} uses a simpler static target-share deficit minus resident cache hits paired with a bounded 16-slot PCIe streaming ring and Pascal \code{DP4A} kernels.
+
+\paragraph{Speculative Decoding and Recurrent Rollback.}
+Lossless speculative decoding~\cite{leviathan_spec}, tree verification (SpecInfer~\cite{specinfer}, EAGLE-2~\cite{eagle2}), multi-head Medusa~\cite{medusa}, prompt-lookup decoding~\cite{yang_pld,saxena_pld}, and native MTP~\cite{gloeckle_mtp,deepseek_v3} amortize memory-bound decode, while FlashSampling~\cite{flashsampling} fuses exact sampling with the LM head (our fused head narrows specifically to a quantized SM~6.1 top-1 and confidence reduction without general stochastic sampling). Concurrent preprints ReplaySSM~\cite{replayssm} and TurboDecode~\cite{turbodecode} specifically target recurrent rollback in hybrid models (with TurboDecode also evaluating Qwen4): ReplaySSM separates recurrent output from state updates so rollback moves a buffer pointer, and TurboDecode introduces CompactGDN post-projection factors and chunk checkpointing for ultra-wide verification. By contrast, \sys{} focuses on small linear widths ($n \le 8$ CUDA-graphed, $n \le 24$ batched) overlapped with CPU/GPU MoE offload, eagerly restoring a 63.14\,MiB state snapshot and replaying accepted rows from a pre-convolution trace jointly across GDN, short convolution, PLE, and unfinished QSA groups.
+
+\section{Limitations and Threats to Validity}
+\label{sec:limitations}
+
+\begin{enumerate}
+  \item \textbf{Single-user ($B=1$) append-only scope:} Tail-stripe KV borrowing requires a contiguous single-sequence KV arena without sliding-window wrap, ring eviction, or multi-tenant batching.
+  \item \textbf{Single machine and quantized derivative:} All measurements evaluate one mobile Quadro P4000 laptop (Windows~10 WDDM, 32\,GiB RAM) and one quantized Qwen4 checkpoint; parameters ($p=73\%$, $W=256$, 256\,MiB reserve) reflect this host and require recalibration on other GPUs, PCIe generations, or Linux drivers.
+  \item \textbf{Kilotoken-prompt speculative prefill slowdown:} Speculative mode coincided with slower prefill on \code{mixed} and \code{source} (nearly doubling internal $\text{PP}+\text{TG}$ time vs.\ Ordinary); per-process residency and OS page-fault telemetry are not yet logged to isolate host memory causality.
+  \item \textbf{Greedy-only verification and experimental controls:} Verification checks greedy argmax IDs rather than stochastic rejection sampling. Several archived comparisons (\code{needle50k} $n=1$ with 96 vs.\ 95 transitions and \code{n\_slots=4} in \llamacpp{}, single-process legacy-reserve Table~\ref{tab:elastic}, and $n=1$ OFAT points) are descriptive controls rather than randomized multi-process causal experiments.
+  \item \textbf{Unmeasured \llamacpp{} regimes:} We did not benchmark \llamacpp{} above 72,386 live tokens or with quantized K/V caches (\code{-ctk q8\_0}), nor other runtimes such as \code{ik\_llama.cpp} or ExLlama.
+\end{enumerate}
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+We presented \sys{}, a standalone Rust and Pascal CUDA runtime enabling single-user \code{Qwen4-35B-A3B} inference up to 119,900 live tokens on an 8\,GiB Quadro P4000 laptop by borrowing unused KV-arena tail stripes for a cross-layer expert cache, balancing PCIe~3.0 streaming against single-pass AVX2 evaluation, and replacing 40-layer speculative replay (40.2--80.1\,ms) with DeltaNet-only \code{RewindTrace} rollback (2.29--3.19\,ms medians) inside CUDA-graphed verification. Across five 80K workloads, ordinary \sys{} cuts internal $\text{PP}+\text{TG}$ time by 43--55\% below calibrated \llamacpp{} CUDA, while speculative mode delivers 27.1--87.2\,tok/s decode and reduces short-prompt internal $\text{PP}+\text{TG}$ time while coinciding with slower prefill on two kilotoken prompts.
+
+\paragraph{Artifact Availability.}
+Code, frozen prompts, SHA-256 manifests, archived logs, data-driven figure scripts, and the non-destructive \code{paper/reproduce.ps1} harness are prepared for public release under the MIT license (with third-party GGUF weights and \llamacpp{} binaries governed by their respective licenses) at \mbox{\url{https://github.com/narukami00/WarpDrive61}}.
+
+{\footnotesize\raggedright\interlinepenalty=10000
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+}
+
+\end{document}

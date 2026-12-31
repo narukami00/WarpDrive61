@@ -1,0 +1,20 @@
+```python
+from collections import deque
+
+
+def bfs_distances(graph, source):
+    """Return shortest-path distances (in edges) from source in a directed graph.
+
+    Args:
+        graph: dict mapping node -> list of neighbor nodes.
+        source: the starting node.
+
+    Returns:
+        dict mapping reachable nodes to their distance from source.
+        Unreachable nodes are omitted.
+    """
+    dist = {source: 0}
+    queue = deque([source])
+    while queue:
+        node = queue.popleft()
+        for neighbor in graph.get(node, []):

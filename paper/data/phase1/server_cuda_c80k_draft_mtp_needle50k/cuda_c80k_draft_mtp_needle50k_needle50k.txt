@@ -1,0 +1,13 @@
+amber falcon
+
+```python
+def first_non_repeating(s):
+    from collections import Counter
+    counts = Counter(s)
+    for char in s:
+        if counts[char] == 1:
+            return char
+    return None
+```
+
+**Time complexity:** O(n), where n is the length of the string. The `Counter` pass is O(n) and the iteration to find the first character with count 1 is also O(n

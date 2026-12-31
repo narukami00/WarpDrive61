@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use WarpDrive61 or reproduce our benchmarks, please cite this work."
+title: "WarpDrive61: Sharing KV Memory with MoE Experts and Fast Recurrent Rollback on an 8 GiB Pascal Laptop"
+type: software
+authors:
+  - family-names: Riasat
+    given-names: Rafsan
+repository-code: "https://github.com/narukami00/WarpDrive61"
+url: "https://github.com/narukami00/WarpDrive61"
+license: MIT
+date-released: "2026-12-31"
+keywords:
+  - mixture-of-experts
+  - local-llm-inference
+  - speculative-decoding
+  - multi-token-prediction
+  - pascal-cuda
+  - deltanet
+  - kv-cache
+  - rust

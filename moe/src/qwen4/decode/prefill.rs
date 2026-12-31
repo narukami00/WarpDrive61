@@ -233,7 +233,11 @@ impl Runner {
         }
         let chunks = ids.chunks(batch).zip(rows.chunks(batch * 2048));
         let total_chunks = ids.len().div_ceil(batch);
+        let warm_n = self.mtp.as_ref().map_or(0, |m| m.warm_n);
+        let prev_skip = self.skip_mtp_warm;
         for (idx, (tokens, ple)) in chunks.enumerate() {
+            let rem_after = ids.len().saturating_sub((idx + 1) * batch);
+            self.skip_mtp_warm = prev_skip || (warm_n > 0 && rem_after >= warm_n);
             if self.mpos != self.at {
                 let p3: Vec<[i32; 3]> = (0..tokens.len())
                     .map(|r| [(self.mpos + r) as i32; 3])
@@ -250,6 +254,7 @@ impl Runner {
                 }
             }
         }
+        self.skip_mtp_warm = prev_skip;
         bytes
     }
 
@@ -1519,7 +1524,7 @@ impl Runner {
                 p.pp_gpu_layers_pending = true;
             }
         }
-        if pos3.is_none() && rewind.is_none() && !prof {
+        if pos3.is_none() && rewind.is_none() && !prof && !self.skip_mtp_warm && self.mtp_k > 0 {
             if let Some(mut mtp) = self.mtp.take() {
                 if mtp.warm_n > 0 {
                     let emb_off = self.weights.tensors["token_embd.weight"].offset as usize;

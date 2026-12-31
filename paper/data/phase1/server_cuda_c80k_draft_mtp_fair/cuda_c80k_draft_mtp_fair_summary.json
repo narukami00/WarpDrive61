@@ -1,0 +1,349 @@
+{
+  "tag": "cuda_c80k_draft_mtp_fair",
+  "engine": "llama.cpp-cuda",
+  "backend": "cuda",
+  "ctx": 80000,
+  "ngl": 99,
+  "ncmoe": 37,
+  "override_tensor": "blk\\.([3-9]|[1-4][0-9])\\.ffn_(up|down|gate_up|gate)_(ch|)exps=CPU",
+  "batch": 2048,
+  "ubatch": 512,
+  "threads": 8,
+  "load_mode": "none",
+  "spec_type": "draft-mtp",
+  "ready": true,
+  "load_s": 61.41,
+  "pre_gpu": {
+    "gpu": "Quadro P4000",
+    "vram_used_mib": 714,
+    "vram_total_mib": 8192,
+    "temp_c": 50,
+    "clock_gr_mhz": 139,
+    "clock_mem_mhz": 405
+  },
+  "loaded_gpu": {
+    "gpu": "Quadro P4000",
+    "vram_used_mib": 7350,
+    "vram_total_mib": 8192,
+    "temp_c": 47,
+    "clock_gr_mhz": 1252,
+    "clock_mem_mhz": 2999
+  },
+  "pre_free_ram_gib": 21.23,
+  "loaded_free_ram_gib": 3.14,
+  "fa_disabled_warning": true,
+  "blk40_ignored": false,
+  "rows": [
+    {
+      "rep": 0,
+      "workload": "mixed",
+      "n_gen_req": 64,
+      "wall_s": 25.182,
+      "pre_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 7350,
+        "vram_total_mib": 8192,
+        "temp_c": 47,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "post_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 7456,
+        "vram_total_mib": 8192,
+        "temp_c": 51,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "prompt_n": 3376,
+      "prompt_ms": 20837.161,
+      "pp_tps": 162.0182327141399,
+      "predicted_n": 64,
+      "predicted_ms": 4310.649,
+      "tg_tps": 14.614968650892243,
+      "draft_n": 72,
+      "draft_n_accepted": 37,
+      "content_preview": "# How the Worker Handles a Coding Request\n\nBased on the provided source files, here's the end-to-end flow:\n\n## 1. Request Initiation (UI \u2192 Server)\n\nThe browser UI (`ui/work.js`) sends a POST to `/cont"
+    },
+    {
+      "rep": 0,
+      "workload": "source",
+      "n_gen_req": 64,
+      "wall_s": 14.43,
+      "pre_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 7456,
+        "vram_total_mib": 8192,
+        "temp_c": 51,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "post_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 7456,
+        "vram_total_mib": 8192,
+        "temp_c": 52,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "prompt_n": 1689,
+      "prompt_ms": 10268.519,
+      "pp_tps": 164.48331059230645,
+      "predicted_n": 64,
+      "predicted_ms": 4096.142,
+      "tg_tps": 15.380326170332962,
+      "draft_n": 72,
+      "draft_n_accepted": 38,
+      "content_preview": "# Main Function Explanation\n\nThe `__main__` block serves as the entry point for a **smoke-testing harness** that validates a local LLM inference binary (`warp-qwen4.exe`) by running a set of prompts t"
+    },
+    {
+      "rep": 0,
+      "workload": "code",
+      "n_gen_req": 64,
+      "wall_s": 3.765,
+      "pre_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 7463,
+        "vram_total_mib": 8192,
+        "temp_c": 52,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "post_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 7458,
+        "vram_total_mib": 8192,
+        "temp_c": 53,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "prompt_n": 43,
+      "prompt_ms": 1068.2,
+      "pp_tps": 40.254633963677215,
+      "predicted_n": 64,
+      "predicted_ms": 2640.059,
+      "tg_tps": 23.863103059439197,
+      "draft_n": 47,
+      "draft_n_accepted": 47,
+      "content_preview": "```python\ndef first_non_repeating(s):\n    counts = {}\n    for ch in s:\n        counts[ch] = counts.get(ch, 0) + 1\n    for ch in s:\n        if counts[ch] == 1:\n            return ch\n    return None\n"
+    },
+    {
+      "rep": 0,
+      "workload": "novel",
+      "n_gen_req": 128,
+      "wall_s": 7.526,
+      "pre_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 7458,
+        "vram_total_mib": 8192,
+        "temp_c": 53,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "post_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 7456,
+        "vram_total_mib": 8192,
+        "temp_c": 53,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "prompt_n": 51,
+      "prompt_ms": 1180.474,
+      "pp_tps": 43.202984563827755,
+      "predicted_n": 128,
+      "predicted_ms": 6307.922,
+      "tg_tps": 20.133413190587962,
+      "draft_n": 112,
+      "draft_n_accepted": 89,
+      "content_preview": "```python\nfrom collections import deque\n\n\ndef bfs_distances(graph, source):\n    \"\"\"Return shortest-path distances (in edges) from source in a directed graph.\n\n    Args:\n        graph: dict mapping nod"
+    },
+    {
+      "rep": 0,
+      "workload": "edit",
+      "n_gen_req": 64,
+      "wall_s": 5.046,
+      "pre_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 7456,
+        "vram_total_mib": 8192,
+        "temp_c": 53,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "post_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 7456,
+        "vram_total_mib": 8192,
+        "temp_c": 54,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "prompt_n": 265,
+      "prompt_ms": 2288.221,
+      "pp_tps": 115.81049208096596,
+      "predicted_n": 64,
+      "predicted_ms": 2718.683,
+      "tg_tps": 23.17298486068438,
+      "draft_n": 47,
+      "draft_n_accepted": 47,
+      "content_preview": "from collections import Counter\nfrom pathlib import Path\n\n\ndef read_words(path: Path) -> list[str]:\n    text = path.read_text(encoding=\"utf-8\")\n    return [word.casefold() for word in text.split() if "
+    },
+    {
+      "rep": 1,
+      "workload": "mixed",
+      "n_gen_req": 64,
+      "wall_s": 23.572,
+      "pre_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 7456,
+        "vram_total_mib": 8192,
+        "temp_c": 54,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "post_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 7456,
+        "vram_total_mib": 8192,
+        "temp_c": 55,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "prompt_n": 3376,
+      "prompt_ms": 19181.657,
+      "pp_tps": 176.001478912901,
+      "predicted_n": 64,
+      "predicted_ms": 4291.081,
+      "tg_tps": 14.681615192069318,
+      "draft_n": 72,
+      "draft_n_accepted": 37,
+      "content_preview": "# How the Worker Handles a Coding Request\n\nBased on the provided source files, here's the end-to-end flow:\n\n## 1. Request Initiation (UI \u2192 Server)\n\nThe browser UI (`ui/work.js`) sends a POST to `/cont"
+    },
+    {
+      "rep": 1,
+      "workload": "source",
+      "n_gen_req": 64,
+      "wall_s": 14.07,
+      "pre_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 7463,
+        "vram_total_mib": 8192,
+        "temp_c": 55,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "post_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 7456,
+        "vram_total_mib": 8192,
+        "temp_c": 56,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "prompt_n": 1689,
+      "prompt_ms": 9904.206,
+      "pp_tps": 170.53360966038065,
+      "predicted_n": 64,
+      "predicted_ms": 4055.165,
+      "tg_tps": 15.535742688645222,
+      "draft_n": 72,
+      "draft_n_accepted": 38,
+      "content_preview": "# Main Function Explanation\n\nThe `__main__` block serves as the entry point for a **smoke-testing harness** that validates a local LLM inference binary (`warp-qwen4.exe`) by running a set of prompts t"
+    },
+    {
+      "rep": 1,
+      "workload": "code",
+      "n_gen_req": 64,
+      "wall_s": 3.96,
+      "pre_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 7456,
+        "vram_total_mib": 8192,
+        "temp_c": 56,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "post_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 7456,
+        "vram_total_mib": 8192,
+        "temp_c": 56,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "prompt_n": 43,
+      "prompt_ms": 1094.776,
+      "pp_tps": 39.27744122998677,
+      "predicted_n": 64,
+      "predicted_ms": 2787.194,
+      "tg_tps": 22.603378164562642,
+      "draft_n": 47,
+      "draft_n_accepted": 47,
+      "content_preview": "```python\ndef first_non_repeating(s):\n    counts = {}\n    for ch in s:\n        counts[ch] = counts.get(ch, 0) + 1\n    for ch in s:\n        if counts[ch] == 1:\n            return ch\n    return None\n"
+    },
+    {
+      "rep": 1,
+      "workload": "novel",
+      "n_gen_req": 128,
+      "wall_s": 7.469,
+      "pre_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 7456,
+        "vram_total_mib": 8192,
+        "temp_c": 56,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "post_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 7456,
+        "vram_total_mib": 8192,
+        "temp_c": 57,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "prompt_n": 51,
+      "prompt_ms": 1196.319,
+      "pp_tps": 42.630769886627235,
+      "predicted_n": 128,
+      "predicted_ms": 6209.289,
+      "tg_tps": 20.453227414604154,
+      "draft_n": 112,
+      "draft_n_accepted": 89,
+      "content_preview": "```python\nfrom collections import deque\n\n\ndef bfs_distances(graph, source):\n    \"\"\"Return shortest-path distances (in edges) from source in a directed graph.\n\n    Args:\n        graph: dict mapping nod"
+    },
+    {
+      "rep": 1,
+      "workload": "edit",
+      "n_gen_req": 64,
+      "wall_s": 5.149,
+      "pre_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 7456,
+        "vram_total_mib": 8192,
+        "temp_c": 57,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "post_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 7456,
+        "vram_total_mib": 8192,
+        "temp_c": 57,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "prompt_n": 265,
+      "prompt_ms": 2198.533,
+      "pp_tps": 120.53492033096616,
+      "predicted_n": 64,
+      "predicted_ms": 2898.384,
+      "tg_tps": 21.73625026911548,
+      "draft_n": 47,
+      "draft_n_accepted": 47,
+      "content_preview": "from collections import Counter\nfrom pathlib import Path\n\n\ndef read_words(path: Path) -> list[str]:\n    text = path.read_text(encoding=\"utf-8\")\n    return [word.casefold() for word in text.split() if "
+    }
+  ],
+  "needle50k": null
+}

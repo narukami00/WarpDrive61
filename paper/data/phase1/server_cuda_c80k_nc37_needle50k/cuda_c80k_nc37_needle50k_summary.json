@@ -1,0 +1,67 @@
+{
+  "tag": "cuda_c80k_nc37_needle50k",
+  "engine": "llama.cpp-cuda",
+  "backend": "cuda",
+  "ctx": 80000,
+  "ngl": 99,
+  "ncmoe": 37,
+  "override_tensor": null,
+  "batch": 2048,
+  "ubatch": 512,
+  "threads": 8,
+  "load_mode": "none",
+  "spec_type": "none",
+  "ready": true,
+  "load_s": 56.49,
+  "pre_gpu": {
+    "gpu": "Quadro P4000",
+    "vram_used_mib": 703,
+    "vram_total_mib": 8192,
+    "temp_c": 56,
+    "clock_gr_mhz": 1088,
+    "clock_mem_mhz": 2999
+  },
+  "loaded_gpu": {
+    "gpu": "Quadro P4000",
+    "vram_used_mib": 6950,
+    "vram_total_mib": 8192,
+    "temp_c": 52,
+    "clock_gr_mhz": 1202,
+    "clock_mem_mhz": 2999
+  },
+  "pre_free_ram_gib": 21.38,
+  "loaded_free_ram_gib": 3.82,
+  "fa_disabled_warning": true,
+  "blk40_ignored": true,
+  "rows": [],
+  "needle50k": {
+    "workload": "needle50k",
+    "wall_s": 315.28,
+    "pre_gpu": {
+      "gpu": "Quadro P4000",
+      "vram_used_mib": 6950,
+      "vram_total_mib": 8192,
+      "temp_c": 52,
+      "clock_gr_mhz": 1202,
+      "clock_mem_mhz": 2999
+    },
+    "post_gpu": {
+      "gpu": "Quadro P4000",
+      "vram_used_mib": 7026,
+      "vram_total_mib": 8192,
+      "temp_c": 61,
+      "clock_gr_mhz": 1252,
+      "clock_mem_mhz": 2999
+    },
+    "prompt_n": 49956,
+    "prompt_ms": 306483.495,
+    "pp_tps": 162.9973581448489,
+    "predicted_n": 96,
+    "predicted_ms": 8734.779,
+    "tg_tps": 10.87606223351501,
+    "draft_n": null,
+    "draft_n_accepted": null,
+    "recall_amber_falcon": true,
+    "content": "amber falcon\n\n```python\ndef first_non_repeating(s):\n    from collections import Counter\n    counts = Counter(s)\n    for char in s:\n        if counts[char] == 1:\n            return char\n    return None\n```\n\n**Time complexity:** O(n), where n is the length of the string. The function makes two linear passes \u2014 one to count character frequencies and one to find the first character with a count of 1"
+  }
+}

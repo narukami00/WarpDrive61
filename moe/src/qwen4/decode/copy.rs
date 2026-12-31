@@ -231,6 +231,10 @@ fn heads(r: &mut Runner, streams: u64, backup: u64, n: usize) -> (Vec<u32>, u64)
     let (head_k, head_y) = match b {
         2 => ("q4_copy_head2", 1u32),
         3 => ("q4_copy_head3", 1u32),
+        4 => ("q4_copy_head4", 1u32),
+        5 => ("q4_copy_head5", 1u32),
+        6 => ("q4_copy_head6", 1u32),
+        7 => ("q4_copy_head7", 1u32),
         _ => ("q4_copy_head4", b.div_ceil(4)),
     };
     g.launch(
@@ -312,9 +316,13 @@ pub(super) fn verify(r: &mut Runner, inputs: &[u32]) -> Vec<u32> {
         let key = (n, hot_min, sp_grp);
         if !r.vgraphs.contains_key(&key) {
             if let Some(vg) = vgraph::VerifyGraph::capture(r, n) {
+                if std::env::var_os("WARP_Q4_MEM_LOG").is_some() {
+                    eprintln!("mem_log event=after_vgraph_capture n={n} free_mib={}", r.g.free() >> 20);
+                }
                 r.vgraphs.insert(key, vg);
             }
         }
+        let log_rewind = std::env::var_os("WARP_Q4_REWIND_TIMES").is_some();
         if let Some(vg) = r.vgraphs.remove(&key) {
             let ids = vg.run(r, inputs);
             let mut output = Vec::with_capacity(n);
@@ -323,6 +331,10 @@ pub(super) fn verify(r: &mut Runner, inputs: &[u32]) -> Vec<u32> {
                 output.push(id);
                 if row + 1 < n && inputs[row + 1] != id {
                     let used = row + 1;
+                    let rw_t0 = log_rewind.then(|| {
+                        r.g.sync();
+                        Instant::now()
+                    });
                     r.g.copy(r.streams, vg.streams + (row * 8192 * 4) as u64, 8192 * 4);
                     r.g.copy(r.logits, vg.logits + (row * 248320 * 4) as u64, 248320 * 4);
                     checkpoint(r, vg.backup, true);
@@ -341,6 +353,13 @@ pub(super) fn verify(r: &mut Runner, inputs: &[u32]) -> Vec<u32> {
                         };
                     }
                     r.apply_rewind(&vg.rewind, start, start_mpos, used);
+                    if let Some(t0) = rw_t0 {
+                        r.g.sync();
+                        eprintln!(
+                            "rewind_ms path=vgraph n={n} used={used} ms={:.3}",
+                            t0.elapsed().as_secs_f64() * 1e3
+                        );
+                    }
                     r.at = start + used;
                     r.mpos = start_mpos + used;
                     if let Some(hot) = r.hot.as_mut() {
@@ -386,10 +405,15 @@ pub(super) fn verify(r: &mut Runner, inputs: &[u32]) -> Vec<u32> {
         output.push(id);
         if row + 1 < n && inputs[row + 1] != id {
             let used = row + 1;
+            let log_rewind = std::env::var_os("WARP_Q4_REWIND_TIMES").is_some();
             if let Some(tr) = rewind {
-                // Fast <2ms bit-exact rewind: copy accepted row's streams & logits BEFORE
+                // Fast bit-exact rewind: copy accepted row's streams & logits BEFORE
                 // apply_rewind reuses workspace.base as scratch, restore backup, and roll
-                // only DeltaNet + PLE + sparse tail forward by `used` tokens!
+                // only DeltaNet + PLE + sparse tail forward by `used` tokens.
+                let rw_t0 = log_rewind.then(|| {
+                    r.g.sync();
+                    Instant::now()
+                });
                 r.g.copy(r.streams, streams + (row * 8192 * 4) as u64, 8192 * 4);
                 if let Some((_, logits_ptr)) = &predictions {
                     r.g.copy(r.logits, logits_ptr + (row * 248320 * 4) as u64, 248320 * 4);
@@ -410,9 +434,20 @@ pub(super) fn verify(r: &mut Runner, inputs: &[u32]) -> Vec<u32> {
                     };
                 }
                 r.apply_rewind(&tr, start, start_mpos, used);
+                if let Some(t0) = rw_t0 {
+                    r.g.sync();
+                    eprintln!(
+                        "rewind_ms path=fast n={n} used={used} ms={:.3}",
+                        t0.elapsed().as_secs_f64() * 1e3
+                    );
+                }
                 r.at = start + used;
                 r.mpos = start_mpos + used;
             } else {
+                let rw_t0 = log_rewind.then(|| {
+                    r.g.sync();
+                    Instant::now()
+                });
                 checkpoint(r, backup, true);
                 r.at = start;
                 r.mpos = start_mpos;
@@ -423,6 +458,13 @@ pub(super) fn verify(r: &mut Runner, inputs: &[u32]) -> Vec<u32> {
                 } else {
                     r.extend(&inputs[..used], used).0
                 };
+                if let Some(t0) = rw_t0 {
+                    r.g.sync();
+                    eprintln!(
+                        "rewind_ms path=slow n={n} used={used} ms={:.3}",
+                        t0.elapsed().as_secs_f64() * 1e3
+                    );
+                }
                 assert_eq!(id, replay, "rejected prefix changed greedy prediction");
             }
             if let Some(hot) = r.hot.as_mut() {

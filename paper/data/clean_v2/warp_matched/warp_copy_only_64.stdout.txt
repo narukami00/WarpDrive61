@@ -1,0 +1,30 @@
+# How the Worker Handles a Coding Request
+
+Based on the provided source files, here's the end-to-end flow:
+
+## 1. Request Initiation (UI → Server)
+
+The browser UI (`ui/work.js`) sends a POST to `/control/<action>` with a JSON body containing configuration like mode (`
+# Main Function Explanation
+
+The `main` function (the `if __name__ == "__main__"` block) serves as the entry point for a **smoke test harness** that validates a local LLM inference binary (`warp-qwen4.exe`) by running a quantized Qwen4 model and checking
+```python
+def first_non_repeating(s):
+    counts = {}
+    for ch in s:
+        counts[ch] = counts.get(ch, 0) + 1
+    for ch in s:
+        if counts[ch] == 1:
+            return ch
+    return None
+
+from collections import Counter
+from pathlib import Path
+
+
+def read_words(path: Path) -> list[str]:
+    text = path.read_text(encoding="utf-8")
+    return [word.casefold() for word in text.split() if word.isalpha()]
+
+
+def summarize(paths: list[Path], limit:

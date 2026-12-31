@@ -1,0 +1,43 @@
+Qwen4 greedy Ã‚Â· 43 prompt tokens
+Quadro P4000 sm_61 (14 SMs)
+Q6_K head layout: six-bit tiled
+Qwen4: 40 CPU and 0 GPU expert layers; 2324 MiB device weights, 7218 MiB available
+Device weights ready. 4892 MiB free
+Reading 19232 MiB of CPU weights into the Windows file cache
+Read 2176 MiB
+Read 4336 MiB
+Read 6496 MiB
+Read 8656 MiB
+Read 10816 MiB
+Read 12976 MiB
+Read 15088 MiB
+Read 17200 MiB
+mem_log event=after_dense free_mib=4892
+mem_log event=after_kv_sparse_state free_mib=3136
+mem_log event=after_workspace free_mib=2848
+Qwen4 blk.40 NextN/MTP loaded (48 MiB VRAM, kv=2048, swap_eh=false, rope_shift=0, thresh=0.78, warm=256)
+mem_log event=after_mtp free_mib=2798
+Qwen4 hot-expert cache: 1402 full-expert slots (2541 MiB VRAM, layers 0..40, max_up=32, evict_up=8, burst=128, admit=2)
+mem_log event=after_hotcache free_mib=202
+mem_log event=after_graphs free_mib=206
+Loaded in 16.35s
+schedule=copy round=0
+decode fusion=true
+batch=512 CPU expert weight estimate=148.15 MiB/token
+mem_log event=after_vgraph_capture n=5 free_mib=188
+mem_log event=after_vgraph_capture n=4 free_mib=209
+mem_log event=after_vgraph_capture n=2 free_mib=197
+mem_log event=after_vgraph_capture n=3 free_mib=148
+prompt-copy rows=24 attempts=0 accepted=0/0 replay=0
+mtp-blk40 attempts=15 accepted=48/52 (92.3%) rewinds=4 skips=0 draft_ms=5.07/tok warm=94/42 (12.74ms)
+ids=[71093, 12305, 198, 727, 1118, 20974, 1243, 62683, 1104, 1590, 198, 262, 14159, 283, 4535, 198, 262, 364, 509, 303, 274, 25, 198, 285, 14159, 55824, 60, 283, 14159, 652, 7284, 11, 220, 15, 8, 478, 220, 16, 198, 262, 364, 509, 303, 274, 25, 198, 285, 413, 14159, 55824, 60, 606, 220, 16, 25, 198, 309, 460, 509, 198, 262, 460, 2168, 198]
+prompt 43 in 0.589s (73.03 tok/s); decode 63 in 1.732s (36.38 tok/s)
+hot_stats resident=1280/2262 fixed_cap=1402 hits=8974/21440 (41.86%) fixed_hits=8974 borrowed_hits=0 pp_hits=0/13760 uploads=1280 evictions=0 retire_calls=0 retire_slots=0 retire_ms=0.000
+schedule=copy round=1
+decode fusion=true
+batch=512 CPU expert weight estimate=148.15 MiB/token
+prompt-copy rows=24 attempts=0 accepted=0/0 replay=0
+mtp-blk40 attempts=15 accepted=48/52 (92.3%) rewinds=4 skips=0 draft_ms=5.11/tok warm=94/42 (12.62ms)
+ids=[71093, 12305, 198, 727, 1118, 20974, 1243, 62683, 1104, 1590, 198, 262, 14159, 283, 4535, 198, 262, 364, 509, 303, 274, 25, 198, 285, 14159, 55824, 60, 283, 14159, 652, 7284, 11, 220, 15, 8, 478, 220, 16, 198, 262, 364, 509, 303, 274, 25, 198, 285, 413, 14159, 55824, 60, 606, 220, 16, 25, 198, 309, 460, 509, 198, 262, 460, 2168, 198]
+prompt 43 in 0.567s (75.79 tok/s); decode 63 in 1.646s (38.28 tok/s)
+hot_stats resident=1408/2262 fixed_cap=1402 hits=8591/21440 (40.07%) fixed_hits=8591 borrowed_hits=0 pp_hits=0/13760 uploads=1408 evictions=0 retire_calls=0 retire_slots=0 retire_ms=0.000

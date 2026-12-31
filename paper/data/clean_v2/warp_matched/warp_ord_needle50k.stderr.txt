@@ -1,0 +1,27 @@
+Qwen4 greedy Ã‚Â· 72386 prompt tokens
+Quadro P4000 sm_61 (14 SMs)
+Q6_K head layout: six-bit tiled
+Qwen4: 40 CPU and 0 GPU expert layers; 2324 MiB device weights, 7218 MiB available
+Device weights ready. 4892 MiB free
+Reading 18704 MiB of CPU weights into the Windows file cache
+Read 2176 MiB
+Read 4336 MiB
+Read 6496 MiB
+Read 8656 MiB
+Read 10816 MiB
+Read 12976 MiB
+Read 15088 MiB
+Read 17200 MiB
+mem_log event=after_dense free_mib=4892
+mem_log event=after_kv_sparse_state free_mib=3136
+mem_log event=after_workspace free_mib=2848
+mem_log event=after_mtp free_mib=2848
+Qwen4 hot-expert cache: 1509 full-expert slots (2735 MiB VRAM, layers 0..40, max_up=32, evict_up=8, burst=128, admit=2)
+mem_log event=after_hotcache free_mib=105
+mem_log event=after_graphs free_mib=97
+Loaded in 60.72s
+decode fusion=true
+batch=512 CPU expert weight estimate=24.08 MiB/token
+ids=[14778, 24674, 435, 271, 4277, 271, 71093, 12305, 198, 727, 1118, 20974, 1243, 62683, 8959, 1104, 1590, 198, 262, 494, 14856, 1120, 19133, 198, 262, 14159, 283, 19133, 1104, 8, 198, 262, 364, 1122, 303, 274, 25, 198, 285, 413, 14159, 89506, 60, 606, 220, 16, 25, 198, 309, 460, 1122, 198, 262, 460, 2168, 198, 71093, 271, 332, 67407, 314, 854, 22373, 64700, 271, 12, 2972, 46, 1393, 8, 854, 332, 1892, 1332, 307, 369, 279, 2984, 314, 279, 886, 13, 1165, 1236, 799, 1440, 310, 1870, 279, 3542, 11304, 1698, 318, 46, 1393, 5553, 1179]
+prompt 72386 in 239.055s (302.80 tok/s); decode 96 in 4.336s (22.14 tok/s)
+hot_stats resident=1589/1589 fixed_cap=1509 hits=9972/30720 (32.46%) fixed_hits=9489 borrowed_hits=483 pp_hits=18722388/23163520 uploads=6813 evictions=5224 retire_calls=77 retire_slots=770 retire_ms=470.901

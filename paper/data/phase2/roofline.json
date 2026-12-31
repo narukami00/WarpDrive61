@@ -1,0 +1,21 @@
+{
+  "cuda_pcie": {
+    "gddr5_dtod_gb_s": 166.35,
+    "pcie_h2d_pinned_gb_s": 11.45,
+    "pcie_d2h_pinned_gb_s": 10.73,
+    "pcie_h2d_pageable_gb_s": 8.42,
+    "pcie_h2d_expert181mib_pageable_gb_s": 6.74
+  },
+  "ddr4_avx2": {
+    "ddr4_read_1t_gb_s": 16.15,
+    "ddr4_read_4t_gb_s": 26.62,
+    "ddr4_read_8t_gb_s": 24.84,
+    "sink": 0
+  },
+  "gddr5_streaming_read_from_pascal_bandwidth_cu_gb_s": 173.12,
+  "theoretical_peaks": {
+    "quadro_p4000_gddr5_gb_s": 243.3,
+    "pcie_3_x16_unidir_gb_s": 15.75,
+    "ddr4_2400_dual_channel_gb_s": 38.4
+  }
+}

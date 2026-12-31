@@ -1,0 +1,28 @@
+Change the default limit of summarize from 10 to 25. Return the full Python file with only that change, preserving blank lines. No explanation or markdown fences.
+
+from collections import Counter
+from pathlib import Path
+
+
+def read_words(path: Path) -> list[str]:
+    text = path.read_text(encoding="utf-8")
+    return [word.casefold() for word in text.split() if word.isalpha()]
+
+
+def summarize(paths: list[Path], limit: int = 10) -> list[tuple[str, int]]:
+    totals = Counter()
+    for path in paths:
+        totals.update(read_words(path))
+    return totals.most_common(limit)
+
+
+def render_table(rows: list[tuple[str, int]]) -> str:
+    header = "word,count"
+    values = [f"{word},{count}" for word, count in rows]
+    return "\n".join([header, *values])
+
+
+if __name__ == "__main__":
+    import sys
+    inputs = [Path(name) for name in sys.argv[1:]]
+    print(render_table(summarize(inputs)))

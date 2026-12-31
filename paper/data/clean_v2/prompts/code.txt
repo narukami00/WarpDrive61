@@ -1,0 +1,1 @@
+Write a Python function that returns the first non-repeating character in a string. Return only code.

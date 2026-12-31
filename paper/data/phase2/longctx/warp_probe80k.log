@@ -1,0 +1,95 @@
+Quadro P4000 sm_61 (14 SMs)
+Q6_K head layout: six-bit tiled
+Qwen4: 40 CPU and 0 GPU expert layers; 2324 MiB device weights, 7218 MiB available
+Device weights ready. 4892 MiB free
+Reading 19232 MiB of CPU weights into the Windows file cache
+Read 2176 MiB
+Read 4336 MiB
+Read 6496 MiB
+Read 8656 MiB
+Read 10816 MiB
+Read 12976 MiB
+Read 15088 MiB
+Read 17200 MiB
+Qwen4 blk.40 NextN/MTP loaded (48 MiB VRAM, kv=2048, swap_eh=false, rope_shift=0, thresh=0.78, warm=256)
+Qwen4 hot-expert cache: 1481 full-expert slots (2684 MiB VRAM, layers 0..40, max_up=32, evict_up=8, burst=128, admit=2)
+Loaded in 63.39s
+prefix 2048 in 6.65s (308.06 tok/s), last chunk 6.65s
+prefix 4096 in 13.12s (312.15 tok/s), last chunk 6.47s
+prefix 6144 in 19.65s (312.66 tok/s), last chunk 6.53s
+prefix 8192 in 26.26s (311.96 tok/s), last chunk 6.61s
+prefix 10240 in 32.90s (311.24 tok/s), last chunk 6.64s
+prefix 12288 in 39.48s (311.27 tok/s), last chunk 6.58s
+prefix 14336 in 46.06s (311.26 tok/s), last chunk 6.58s
+prefix 16384 in 52.66s (311.14 tok/s), last chunk 6.60s
+prefix 18432 in 59.28s (310.95 tok/s), last chunk 6.62s
+prefix 20480 in 65.89s (310.84 tok/s), last chunk 6.61s
+prefix 22528 in 72.53s (310.60 tok/s), last chunk 6.64s
+prefix 24576 in 79.19s (310.33 tok/s), last chunk 6.66s
+prefix 26624 in 85.85s (310.14 tok/s), last chunk 6.65s
+prefix 28672 in 92.53s (309.86 tok/s), last chunk 6.69s
+prefix 30720 in 99.20s (309.68 tok/s), last chunk 6.67s
+prefix 32768 in 105.88s (309.49 tok/s), last chunk 6.68s
+prefix 34816 in 112.57s (309.27 tok/s), last chunk 6.70s
+prefix 36864 in 119.31s (308.97 tok/s), last chunk 6.74s
+prefix 38912 in 126.08s (308.63 tok/s), last chunk 6.77s
+prefix 40960 in 132.86s (308.30 tok/s), last chunk 6.78s
+prefix 43008 in 139.71s (307.84 tok/s), last chunk 6.85s
+prefix 45056 in 146.56s (307.42 tok/s), last chunk 6.85s
+prefix 47104 in 153.41s (307.04 tok/s), last chunk 6.85s
+prefix 49152 in 160.33s (306.56 tok/s), last chunk 6.92s
+prefix 49950 in 163.20s (306.06 tok/s), last chunk 2.87s
+probe 50000: pp 163.821s 305.21 tok/s, decode 96 in 4.197s 22.87 tok/s, recall=true
+amber falcon
+
+```python
+def first_non_repeating_char(s):
+    from collections import Counter
+    counts = Counter(s)
+    for char in s:
+        if counts[char] == 1:
+            return char
+    return None
+```
+
+**Time complexity: O(n)**, where n is the length of the string. The function makes two passes over the string — one to count character frequencies using `Counter`, and one to find the first character
+suffix replay 50 tokens: first 14778/14778, different logits 0, finite=true
+mtp-blk40 attempts=30 accepted=65/83 (78.3%) rewinds=15 skips=0 draft_ms=5.19/tok warm=145/49 (14.82ms)
+probe_spec 50000: decode 96 in 2.585s 37.14 tok/s exact_match=true
+prefix 51998 in 171.34s (303.47 tok/s), last chunk 8.14s
+prefix 54046 in 179.10s (301.76 tok/s), last chunk 7.76s
+prefix 56094 in 186.66s (300.52 tok/s), last chunk 7.55s
+prefix 58142 in 194.11s (299.53 tok/s), last chunk 7.45s
+prefix 60190 in 201.37s (298.90 tok/s), last chunk 7.26s
+prefix 62238 in 208.52s (298.48 tok/s), last chunk 7.15s
+prefix 64286 in 215.89s (297.78 tok/s), last chunk 7.37s
+prefix 66334 in 223.43s (296.89 tok/s), last chunk 7.54s
+prefix 68382 in 230.70s (296.41 tok/s), last chunk 7.27s
+prefix 70430 in 238.03s (295.89 tok/s), last chunk 7.32s
+prefix 72478 in 245.43s (295.31 tok/s), last chunk 7.40s
+prefix 74526 in 252.97s (294.61 tok/s), last chunk 7.54s
+prefix 76574 in 260.43s (294.03 tok/s), last chunk 7.47s
+prefix 78622 in 267.95s (293.42 tok/s), last chunk 7.52s
+prefix 79850 in 272.71s (292.81 tok/s), last chunk 4.76s
+probe 79900: pp 273.379s 292.27 tok/s, decode 96 in 4.063s 23.63 tok/s, recall=true
+amber falcon
+
+---
+
+```python
+def first_non_repeating_char(s: str) -> str:
+    """Return the first non-repeating character in a string, or empty string if none."""
+    from collections import Counter
+    counts = Counter(s)
+    for char in s:
+        if counts[char] == 1:
+            return char
+    return ""
+```
+
+**Time Complexity: O(n)**
+
+The function makes two passes over
+suffix replay 50 tokens: first 14778/14778, different logits 0, finite=true
+mtp-blk40 attempts=28 accepted=68/85 (80.0%) rewinds=12 skips=0 draft_ms=5.29/tok warm=145/49 (15.26ms)
+probe_spec 79900: decode 96 in 2.466s 38.92 tok/s exact_match=true

@@ -1,0 +1,163 @@
+{
+  "tag": "cuda_c120k_fitted_none",
+  "engine": "llama.cpp-cuda",
+  "backend": "cuda",
+  "ctx": 120000,
+  "ngl": 40,
+  "ncmoe": 37,
+  "override_tensor": "blk\\.([3-9]|[1-4][0-9])\\.ffn_(up|down|gate_up|gate)_(ch|)exps=CPU",
+  "batch": 2048,
+  "ubatch": 512,
+  "threads": 8,
+  "load_mode": "none",
+  "spec_type": "none",
+  "ready": true,
+  "load_s": 58.52,
+  "pre_gpu": {
+    "gpu": "Quadro P4000",
+    "vram_used_mib": 695,
+    "vram_total_mib": 8192,
+    "temp_c": 54,
+    "clock_gr_mhz": 759,
+    "clock_mem_mhz": 810
+  },
+  "loaded_gpu": {
+    "gpu": "Quadro P4000",
+    "vram_used_mib": 6703,
+    "vram_total_mib": 8192,
+    "temp_c": 50,
+    "clock_gr_mhz": 1252,
+    "clock_mem_mhz": 2999
+  },
+  "pre_free_ram_gib": 21.41,
+  "loaded_free_ram_gib": 2.79,
+  "fa_disabled_warning": true,
+  "blk40_ignored": true,
+  "rows": [
+    {
+      "rep": 0,
+      "workload": "code",
+      "n_gen_req": 64,
+      "wall_s": 5.821,
+      "pre_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 6703,
+        "vram_total_mib": 8192,
+        "temp_c": 50,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "post_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 6719,
+        "vram_total_mib": 8192,
+        "temp_c": 52,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "prompt_n": 43,
+      "prompt_ms": 1472.877,
+      "pp_tps": 29.194562750317914,
+      "predicted_n": 51,
+      "predicted_ms": 4337.053,
+      "tg_tps": 11.528565595117238,
+      "draft_n": null,
+      "draft_n_accepted": null,
+      "content_preview": "```python\ndef first_non_repeating(s):\n    from collections import Counter\n    counts = Counter(s)\n    for char in s:\n        if counts[char] == 1:\n            return char\n    return None\n```"
+    },
+    {
+      "rep": 0,
+      "workload": "source",
+      "n_gen_req": 64,
+      "wall_s": 15.816,
+      "pre_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 6719,
+        "vram_total_mib": 8192,
+        "temp_c": 52,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "post_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 6779,
+        "vram_total_mib": 8192,
+        "temp_c": 53,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "prompt_n": 1689,
+      "prompt_ms": 10251.405,
+      "pp_tps": 164.7579039165851,
+      "predicted_n": 64,
+      "predicted_ms": 5529.728,
+      "tg_tps": 11.392965440614802,
+      "draft_n": null,
+      "draft_n_accepted": null,
+      "content_preview": "# Main Function Explanation\n\nThe `__main__` block serves as the entry point for a **smoke-testing harness** that validates a local LLM inference binary (`warp-qwen4.exe`) by running a set of prompts t"
+    },
+    {
+      "rep": 1,
+      "workload": "code",
+      "n_gen_req": 64,
+      "wall_s": 5.329,
+      "pre_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 6786,
+        "vram_total_mib": 8192,
+        "temp_c": 53,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "post_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 6782,
+        "vram_total_mib": 8192,
+        "temp_c": 54,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "prompt_n": 43,
+      "prompt_ms": 1080.278,
+      "pp_tps": 39.80456882395087,
+      "predicted_n": 51,
+      "predicted_ms": 4178.103,
+      "tg_tps": 11.96715351440594,
+      "draft_n": null,
+      "draft_n_accepted": null,
+      "content_preview": "```python\ndef first_non_repeating(s):\n    from collections import Counter\n    counts = Counter(s)\n    for char in s:\n        if counts[char] == 1:\n            return char\n    return None\n```"
+    },
+    {
+      "rep": 1,
+      "workload": "source",
+      "n_gen_req": 64,
+      "wall_s": 15.157,
+      "pre_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 6782,
+        "vram_total_mib": 8192,
+        "temp_c": 54,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "post_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 6779,
+        "vram_total_mib": 8192,
+        "temp_c": 55,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "prompt_n": 1689,
+      "prompt_ms": 9759.733,
+      "pp_tps": 173.0580129599857,
+      "predicted_n": 64,
+      "predicted_ms": 5332.049,
+      "tg_tps": 11.815345282835924,
+      "draft_n": null,
+      "draft_n_accepted": null,
+      "content_preview": "# Main Function Explanation\n\nThe `__main__` block serves as the entry point for a **smoke-testing harness** that validates a local LLM inference binary (`warp-qwen4.exe`) by running a set of prompts t"
+    }
+  ],
+  "needle50k": null
+}

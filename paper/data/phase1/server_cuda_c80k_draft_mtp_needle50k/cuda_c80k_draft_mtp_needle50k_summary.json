@@ -1,0 +1,67 @@
+{
+  "tag": "cuda_c80k_draft_mtp_needle50k",
+  "engine": "llama.cpp-cuda",
+  "backend": "cuda",
+  "ctx": 80000,
+  "ngl": 99,
+  "ncmoe": 37,
+  "override_tensor": "blk\\.([3-9]|[1-4][0-9])\\.ffn_(up|down|gate_up|gate)_(ch|)exps=CPU",
+  "batch": 2048,
+  "ubatch": 512,
+  "threads": 8,
+  "load_mode": "none",
+  "spec_type": "draft-mtp",
+  "ready": true,
+  "load_s": 61.12,
+  "pre_gpu": {
+    "gpu": "Quadro P4000",
+    "vram_used_mib": 553,
+    "vram_total_mib": 8192,
+    "temp_c": 72,
+    "clock_gr_mhz": 1252,
+    "clock_mem_mhz": 2999
+  },
+  "loaded_gpu": {
+    "gpu": "Quadro P4000",
+    "vram_used_mib": 7194,
+    "vram_total_mib": 8192,
+    "temp_c": 62,
+    "clock_gr_mhz": 1252,
+    "clock_mem_mhz": 2999
+  },
+  "pre_free_ram_gib": 21.42,
+  "loaded_free_ram_gib": 3.35,
+  "fa_disabled_warning": true,
+  "blk40_ignored": false,
+  "rows": [],
+  "needle50k": {
+    "workload": "needle50k",
+    "wall_s": 331.273,
+    "pre_gpu": {
+      "gpu": "Quadro P4000",
+      "vram_used_mib": 7194,
+      "vram_total_mib": 8192,
+      "temp_c": 62,
+      "clock_gr_mhz": 1252,
+      "clock_mem_mhz": 2999
+    },
+    "post_gpu": {
+      "gpu": "Quadro P4000",
+      "vram_used_mib": 7303,
+      "vram_total_mib": 8192,
+      "temp_c": 64,
+      "clock_gr_mhz": 1252,
+      "clock_mem_mhz": 2999
+    },
+    "prompt_n": 49956,
+    "prompt_ms": 325539.916,
+    "pp_tps": 153.4558361193409,
+    "predicted_n": 96,
+    "predicted_ms": 5674.097,
+    "tg_tps": 16.742752194754516,
+    "draft_n": 84,
+    "draft_n_accepted": 67,
+    "recall_amber_falcon": true,
+    "content": "amber falcon\n\n```python\ndef first_non_repeating(s):\n    from collections import Counter\n    counts = Counter(s)\n    for char in s:\n        if counts[char] == 1:\n            return char\n    return None\n```\n\n**Time complexity:** O(n), where n is the length of the string. The `Counter` pass is O(n) and the iteration to find the first character with count 1 is also O(n"
+  }
+}

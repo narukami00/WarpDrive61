@@ -1,0 +1,114 @@
+Quadro P4000 sm_61 (14 SMs)
+Q6_K head layout: six-bit tiled
+Qwen4: 40 CPU and 0 GPU expert layers; 2324 MiB device weights, 7218 MiB available
+Device weights ready. 4892 MiB free
+Reading 19232 MiB of CPU weights into the Windows file cache
+Read 2176 MiB
+Read 4336 MiB
+Read 6496 MiB
+Read 8656 MiB
+Read 10816 MiB
+Read 12976 MiB
+Read 15088 MiB
+Read 17200 MiB
+Qwen4 blk.40 NextN/MTP loaded (48 MiB VRAM, kv=2048, swap_eh=false, rope_shift=0, thresh=0.78, warm=256)
+Qwen4 hot-expert cache: 1018 full-expert slots (1845 MiB VRAM, layers 0..40, max_up=32, evict_up=8, burst=128, admit=2)
+Loaded in 62.60s
+prefix 2048 in 6.59s (310.99 tok/s), last chunk 6.59s
+prefix 4096 in 13.08s (313.22 tok/s), last chunk 6.49s
+prefix 6144 in 19.61s (313.31 tok/s), last chunk 6.53s
+prefix 8192 in 26.17s (313.04 tok/s), last chunk 6.56s
+prefix 10240 in 32.76s (312.57 tok/s), last chunk 6.59s
+prefix 12288 in 39.32s (312.48 tok/s), last chunk 6.56s
+prefix 14336 in 45.91s (312.28 tok/s), last chunk 6.58s
+prefix 16384 in 52.50s (312.10 tok/s), last chunk 6.59s
+prefix 18432 in 59.08s (311.96 tok/s), last chunk 6.59s
+prefix 20480 in 65.67s (311.85 tok/s), last chunk 6.59s
+prefix 22528 in 72.30s (311.58 tok/s), last chunk 6.63s
+prefix 24576 in 78.94s (311.34 tok/s), last chunk 6.63s
+prefix 26624 in 85.58s (311.09 tok/s), last chunk 6.65s
+prefix 28672 in 92.28s (310.71 tok/s), last chunk 6.70s
+prefix 30720 in 99.02s (310.24 tok/s), last chunk 6.74s
+prefix 32768 in 105.87s (309.51 tok/s), last chunk 6.85s
+prefix 34816 in 112.73s (308.83 tok/s), last chunk 6.86s
+prefix 36864 in 119.54s (308.39 tok/s), last chunk 6.80s
+prefix 38912 in 126.37s (307.93 tok/s), last chunk 6.83s
+prefix 40960 in 133.21s (307.48 tok/s), last chunk 6.85s
+prefix 43008 in 140.15s (306.87 tok/s), last chunk 6.94s
+prefix 45056 in 147.10s (306.30 tok/s), last chunk 6.94s
+prefix 47104 in 154.06s (305.75 tok/s), last chunk 6.96s
+prefix 49152 in 161.06s (305.17 tok/s), last chunk 7.00s
+prefix 51200 in 168.13s (304.53 tok/s), last chunk 7.06s
+prefix 53248 in 175.16s (304.00 tok/s), last chunk 7.03s
+prefix 55296 in 182.27s (303.37 tok/s), last chunk 7.11s
+prefix 57344 in 189.63s (302.40 tok/s), last chunk 7.35s
+prefix 59392 in 196.82s (301.75 tok/s), last chunk 7.20s
+prefix 61440 in 204.06s (301.09 tok/s), last chunk 7.24s
+prefix 63488 in 211.33s (300.42 tok/s), last chunk 7.27s
+prefix 65536 in 218.71s (299.65 tok/s), last chunk 7.37s
+prefix 67584 in 226.15s (298.85 tok/s), last chunk 7.44s
+prefix 69632 in 233.54s (298.16 tok/s), last chunk 7.39s
+prefix 71680 in 241.01s (297.42 tok/s), last chunk 7.47s
+prefix 73728 in 248.81s (296.32 tok/s), last chunk 7.81s
+prefix 75776 in 256.43s (295.50 tok/s), last chunk 7.62s
+prefix 77824 in 264.01s (294.77 tok/s), last chunk 7.58s
+prefix 79872 in 271.67s (294.01 tok/s), last chunk 7.65s
+prefix 81920 in 279.38s (293.22 tok/s), last chunk 7.71s
+prefix 83968 in 287.24s (292.32 tok/s), last chunk 7.86s
+prefix 86016 in 295.02s (291.56 tok/s), last chunk 7.78s
+prefix 88064 in 303.11s (290.53 tok/s), last chunk 8.09s
+prefix 90112 in 311.21s (289.56 tok/s), last chunk 8.10s
+prefix 92160 in 319.18s (288.74 tok/s), last chunk 7.97s
+prefix 94208 in 327.14s (287.97 tok/s), last chunk 7.96s
+prefix 96256 in 335.08s (287.26 tok/s), last chunk 7.94s
+prefix 98304 in 343.09s (286.53 tok/s), last chunk 8.01s
+prefix 99950 in 349.84s (285.70 tok/s), last chunk 6.76s
+probe 100000: pp 350.568s 285.25 tok/s, decode 96 in 4.402s 21.81 tok/s, recall=true
+amber falcon
+
+---
+
+```python
+def first_non_repeating_char(s: str) -> str:
+    """Return the first non-repeating character in a string, or empty string if none."""
+    from collections import Counter
+    counts = Counter(s)
+    for char in s:
+        if counts[char] == 1:
+            return char
+    return ""
+```
+
+**Time Complexity: O(n)**
+
+The function makes two passes over
+suffix replay 50 tokens: first 14778/14778, different logits 0, finite=true
+mtp-blk40 attempts=28 accepted=66/85 (77.6%) rewinds=14 skips=0 draft_ms=5.37/tok warm=144/49 (14.71ms)
+probe_spec 100000: decode 96 in 2.818s 34.07 tok/s exact_match=true
+prefix 101998 in 358.98s (284.13 tok/s), last chunk 9.13s
+prefix 104046 in 367.73s (282.94 tok/s), last chunk 8.76s
+prefix 106094 in 376.25s (281.98 tok/s), last chunk 8.51s
+prefix 108142 in 384.54s (281.22 tok/s), last chunk 8.30s
+prefix 110190 in 392.77s (280.55 tok/s), last chunk 8.22s
+prefix 112238 in 401.26s (279.72 tok/s), last chunk 8.49s
+prefix 114286 in 409.55s (279.05 tok/s), last chunk 8.30s
+prefix 116334 in 418.23s (278.16 tok/s), last chunk 8.68s
+prefix 118382 in 427.49s (276.93 tok/s), last chunk 9.26s
+prefix 119850 in 433.85s (276.25 tok/s), last chunk 6.36s
+probe 119900: pp 434.537s 275.93 tok/s, decode 96 in 4.186s 22.93 tok/s, recall=true
+amber falcon
+
+```python
+def first_non_repeating_char(s):
+    from collections import Counter
+    counts = Counter(s)
+    for char in s:
+        if counts[char] == 1:
+            return char
+    return None
+```
+
+**Time complexity: O(n)**, where n is the length of the string. The function makes two passes through the string — one to count character frequencies with `Counter`, and one to find the first character
+suffix replay 50 tokens: first 14778/14778, different logits 0, finite=true
+mtp-blk40 attempts=30 accepted=65/83 (78.3%) rewinds=14 skips=0 draft_ms=5.28/tok warm=145/49 (15.85ms)
+probe_spec 119900: decode 96 in 2.805s 34.22 tok/s exact_match=true

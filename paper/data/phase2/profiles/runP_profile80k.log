@@ -1,0 +1,32 @@
+Qwen4 greedy Ã‚Â· 1689 prompt tokens
+Quadro P4000 sm_61 (14 SMs)
+Q6_K head layout: six-bit tiled
+Qwen4: 40 CPU and 0 GPU expert layers; 2324 MiB device weights, 7218 MiB available
+Device weights ready. 4892 MiB free
+Reading 18704 MiB of CPU weights into the Windows file cache
+Read 2176 MiB
+Read 4336 MiB
+Read 6496 MiB
+Read 8656 MiB
+Read 10816 MiB
+Read 12976 MiB
+Read 15088 MiB
+Read 17200 MiB
+Qwen4 hot-expert cache: 1509 full-expert slots (2735 MiB VRAM, layers 0..40, max_up=32, evict_up=8, burst=128, admit=2)
+Loaded in 66.69s
+decode fusion=true
+batch=512 CPU expert weight estimate=41.94 MiB/token
+ids=[2, 4545, 5534, 68868, 271, 760, 1510, 3689, 63, 709, 318, 1719, 1510, 331, 1259, 591, 548, 606, 12880, 3689, 548, 38593, 2424, 8, 16545, 430, 279, 4202, 1406, 364, 264, 2972, 3445, 4587, 1228, 31338, 332, 421, 25419, 264, 2136, 436, 10673, 42903, 7620, 27718, 86, 7628, 49869, 16451, 19, 18811, 31789, 539, 4162, 264, 9966, 1452, 1167, 16451, 19, 1558, 321, 12910]
+prompt 1689 in 13.427s (125.79 tok/s); decode 63 in 2.354s (26.77 tok/s)
+profile prefill (1689 tok, 7 chunks, total 13426.97 ms, 125.79 tok/s):
+  host/io: gather 506.50 ms | embed 7.06 ms | upload_init 174.64 ms | upload_sum 346.72 ms | trim 0.00 ms
+  gpu/sync (do not sum overlapping intervals): pre_cpu_wall 2530.33 ms (gpu 2399.83 ms) | shared_launch 47.94 ms (gpu 1167.86 ms, idle_gap 8685.00 ms) | gpu_layers_launch 0.00 ms (gpu 0.00 ms) | head 3.39 ms (gpu 3.35 ms)
+  cpu_batch: total 9777.84 ms (iq4xs 2335.33 ms / 56 calls, q4k 7442.51 ms / 224 calls) | prep 83.52 ms | send 421.18 ms | recv_wait 96.58 ms | merge 286.07 ms
+  cpu_batch workers: work_sum min/mean/max 7482.87/9029.08/9383.67 ms (tail 354.59 ms) | wake mean/max 921.3/5349.8 us | groups L1=8196 L2=5340 L3=4044 L4=3051 L8=12536
+profile decode (63 steps, 40 CPU / 0 GPU layers, advance 37.347 ms/tok, 26.78 tok/s):
+  critical path (non-overlapping CPU wall ms/tok): ple_gather 0.989 | ple_upload 0.042 | embed 0.011 | g.run(0..40) 19.403 | replay_shared 0.000 | pool.eval 12.597 | g.run(gpu_layers) 0.060 | head 3.121 | hot_pump 0.084 | trim 0.000
+  gpu events (ms/tok): seg0 0.500 (wall 0.529) | seg1+PLE 0.477 (wall 0.553) | delta(28) 12.148 (wall 13.226) | attn(10) 4.751 (wall 5.095) | sum_0..40 17.876
+  gpu tail & overlap (ms/tok): gpu_layers(0) 0.038 (wall 0.060) | head 3.100 (wall 3.121) | shared_gpu 6.125 (overlapped w/ pool.eval, overruns 448) | gpu_idle_gap 9.027
+  pool.eval (ms/tok): total 12.597 (iq4xs[0..8] 2.971 = 0.371/layer, q4k[8..40] 9.626 = 0.301/layer) | prep 0.075 | send 0.874 | recv_wait 0.965 | reduce 0.000
+  pool.eval workers: work min/mean/max 2.102/9.217/11.416 ms/tok (imbalance max-mean 2.199 ms/tok) | wake mean/max 64.0/229.4 us/layer
+  hot_cache: resident=2349/2349 | hits=11091/20160 (55.0%) | zero_miss_layers=142 | uploads=2981 | evictions=632

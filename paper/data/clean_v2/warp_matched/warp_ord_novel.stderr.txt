@@ -1,0 +1,37 @@
+Qwen4 greedy Ã‚Â· 51 prompt tokens
+Quadro P4000 sm_61 (14 SMs)
+Q6_K head layout: six-bit tiled
+Qwen4: 40 CPU and 0 GPU expert layers; 2324 MiB device weights, 7218 MiB available
+Device weights ready. 4892 MiB free
+Reading 18704 MiB of CPU weights into the Windows file cache
+Read 2176 MiB
+Read 4336 MiB
+Read 6496 MiB
+Read 8656 MiB
+Read 10816 MiB
+Read 12976 MiB
+Read 15088 MiB
+Read 17200 MiB
+mem_log event=after_dense free_mib=4892
+mem_log event=after_kv_sparse_state free_mib=3136
+mem_log event=after_workspace free_mib=2848
+mem_log event=after_mtp free_mib=2848
+Qwen4 hot-expert cache: 1509 full-expert slots (2735 MiB VRAM, layers 0..40, max_up=32, evict_up=8, burst=128, admit=2)
+mem_log event=after_hotcache free_mib=105
+mem_log event=after_graphs free_mib=97
+Loaded in 60.85s
+decode fusion=true
+batch=512 CPU expert weight estimate=140.06 MiB/token
+ids=[71093, 12305, 198, 1445, 14856, 1120, 40565, 1358, 727, 64314, 74683, 23548, 11, 2450, 1590, 198, 262, 4071, 5423, 37847, 31997, 25704, 318, 258, 12454, 8, 494, 2450, 303, 264, 15083, 4618, 13, 271, 262, 17167, 25, 198, 285, 4618, 25, 6249, 12366, 2357, 1411, 1103, 314, 32453, 7552, 13, 198, 285, 2450, 25, 279, 5732, 2357, 13, 271, 262, 5019, 25, 198, 285, 6249, 12366, 65975, 7552, 310, 836, 5821, 494, 2450, 13, 198, 285, 1188, 44996, 7552, 513, 38136, 13, 198, 262, 4071, 198, 262, 1527, 283, 313, 2348, 25, 220, 15, 92, 198, 262, 6951, 283, 40565, 2477, 2348, 2387, 198, 262, 1345, 6951, 25, 198, 285, 560, 283, 6951, 541, 73643, 363, 198, 285, 364, 343, 303, 4618, 652, 7897, 11, 2958, 1590, 198]
+prompt 51 in 0.660s (77.27 tok/s); decode 127 in 4.506s (28.18 tok/s)
+hot_stats resident=2369/2369 fixed_cap=1509 hits=27094/40640 (66.67%) fixed_hits=23309 borrowed_hits=3785 pp_hits=0/16320 uploads=2721 evictions=352 retire_calls=0 retire_slots=0 retire_ms=0.000
+decode fusion=true
+batch=512 CPU expert weight estimate=140.06 MiB/token
+ids=[71093, 12305, 198, 1445, 14856, 1120, 40565, 1358, 727, 64314, 74683, 23548, 11, 2450, 1590, 198, 262, 4071, 5423, 37847, 31997, 25704, 318, 258, 12454, 8, 494, 2450, 303, 264, 15083, 4618, 13, 271, 262, 17167, 25, 198, 285, 4618, 25, 6249, 12366, 2357, 1411, 1103, 314, 32453, 7552, 13, 198, 285, 2450, 25, 279, 5732, 2357, 13, 271, 262, 5019, 25, 198, 285, 6249, 12366, 65975, 7552, 310, 836, 5821, 494, 2450, 13, 198, 285, 1188, 44996, 7552, 513, 38136, 13, 198, 262, 4071, 198, 262, 1527, 283, 313, 2348, 25, 220, 15, 92, 198, 262, 6951, 283, 40565, 2477, 2348, 2387, 198, 262, 1345, 6951, 25, 198, 285, 560, 283, 6951, 541, 73643, 363, 198, 285, 364, 343, 303, 4618, 652, 7897, 11, 2958, 1590, 198]
+prompt 51 in 0.601s (84.83 tok/s); decode 127 in 4.405s (28.83 tok/s)
+hot_stats resident=2369/2369 fixed_cap=1509 hits=27094/40640 (66.67%) fixed_hits=23309 borrowed_hits=3785 pp_hits=0/16320 uploads=2721 evictions=352 retire_calls=0 retire_slots=0 retire_ms=0.000
+decode fusion=true
+batch=512 CPU expert weight estimate=140.06 MiB/token
+ids=[71093, 12305, 198, 1445, 14856, 1120, 40565, 1358, 727, 64314, 74683, 23548, 11, 2450, 1590, 198, 262, 4071, 5423, 37847, 31997, 25704, 318, 258, 12454, 8, 494, 2450, 303, 264, 15083, 4618, 13, 271, 262, 17167, 25, 198, 285, 4618, 25, 6249, 12366, 2357, 1411, 1103, 314, 32453, 7552, 13, 198, 285, 2450, 25, 279, 5732, 2357, 13, 271, 262, 5019, 25, 198, 285, 6249, 12366, 65975, 7552, 310, 836, 5821, 494, 2450, 13, 198, 285, 1188, 44996, 7552, 513, 38136, 13, 198, 262, 4071, 198, 262, 1527, 283, 313, 2348, 25, 220, 15, 92, 198, 262, 6951, 283, 40565, 2477, 2348, 2387, 198, 262, 1345, 6951, 25, 198, 285, 560, 283, 6951, 541, 73643, 363, 198, 285, 364, 343, 303, 4618, 652, 7897, 11, 2958, 1590, 198]
+prompt 51 in 0.618s (82.50 tok/s); decode 127 in 4.408s (28.81 tok/s)
+hot_stats resident=2369/2369 fixed_cap=1509 hits=27094/40640 (66.67%) fixed_hits=23309 borrowed_hits=3785 pp_hits=0/16320 uploads=2721 evictions=352 retire_calls=0 retire_slots=0 retire_ms=0.000

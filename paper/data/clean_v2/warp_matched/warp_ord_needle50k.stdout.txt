@@ -1,0 +1,17 @@
+amber falcon
+
+---
+
+```python
+def first_non_repeating_char(s):
+    from collections import Counter
+    counts = Counter(s)
+    for char in s:
+        if counts[char] == 1:
+            return char
+    return None
+```
+
+**Explanation of time complexity:**
+
+- **O(n) time** — where n is the length of the string. We make one pass to build the character frequency count (O(n)), then

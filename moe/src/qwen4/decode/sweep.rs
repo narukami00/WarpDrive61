@@ -11,10 +11,14 @@ pub(super) fn worker_prompt(r: &mut Runner, ids: &[u32], batch: usize, pump: boo
     } else {
         ids.len()
     };
+    let warm_n = r.mtp.as_ref().map_or(0, |m| m.warm_n);
     while done < ids.len() {
         let span = if done < split { split } else { ids.len() } - done;
         let n = span.div_ceil(span.div_ceil(r.worker_batch(batch)));
+        let rem_after = ids.len() - (done + n);
+        r.skip_mtp_warm = warm_n > 0 && rem_after >= warm_n;
         bytes += r.ingest_prompt(&ids[done..done + n], batch);
+        r.skip_mtp_warm = false;
         done += n;
         if done == ids.len() {
             return (r.finish_worker_chunk(true), bytes);
@@ -72,7 +76,12 @@ pub(super) fn run(r: &mut Runner, prompts: &[Vec<u32>], plan: &str) {
         };
         let fast_copy = variant.starts_with("fcopy") || is_spec;
         let mtp_draft = if is_spec {
-            Some(4usize)
+            let k = std::env::var("WARP_Q4_MTP_K")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&v| (1..=8).contains(&v))
+                .unwrap_or(4);
+            Some(k)
         } else {
             variant
                 .strip_prefix("mtp")

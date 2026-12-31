@@ -1,0 +1,294 @@
+Qwen4 greedy Ã‚Â· 3376 prompt tokens
+Qwen4 greedy Ã‚Â· 1689 prompt tokens
+Qwen4 greedy Ã‚Â· 43 prompt tokens
+Qwen4 greedy Ã‚Â· 51 prompt tokens
+Qwen4 greedy Ã‚Â· 265 prompt tokens
+Quadro P4000 sm_61 (14 SMs)
+Q6_K head layout: six-bit tiled
+Qwen4: 40 CPU and 0 GPU expert layers; 2324 MiB device weights, 7218 MiB available
+Device weights ready. 4892 MiB free
+Reading 19232 MiB of CPU weights into the Windows file cache
+Read 2176 MiB
+Read 4336 MiB
+Read 6496 MiB
+Read 8656 MiB
+Read 10816 MiB
+Read 12976 MiB
+Read 15088 MiB
+Read 17200 MiB
+Qwen4 blk.40 NextN/MTP loaded (48 MiB VRAM, kv=2048, swap_eh=false, rope_shift=0, thresh=0.78, warm=256)
+Qwen4 hot-expert cache: 1481 full-expert slots (2684 MiB VRAM, layers 0..40, max_up=32, evict_up=8, burst=128, admit=2)
+Loaded in 63.07s
+job=0:spec:1:64:512
+trial=0 candidate=false chunk=512
+stage_us at=0 n=482 total=1853741 wait=411521 masked_cpu=1389470 send=3528 misses=40999 scheduled_mib=16854
+stage_us at=482 n=481 total=1395991 wait=104434 masked_cpu=1257071 send=5704 misses=40506 scheduled_mib=16749
+stage_us at=963 n=481 total=1408551 wait=143141 masked_cpu=1235191 send=5005 misses=40834 scheduled_mib=16314
+stage_us at=1444 n=481 total=1521910 wait=150327 masked_cpu=1330208 send=5872 misses=41141 scheduled_mib=17179
+stage_us at=1925 n=481 total=1662014 wait=277273 masked_cpu=1351414 send=5433 misses=40789 scheduled_mib=16608
+stage_us at=2406 n=481 total=1724391 wait=328258 masked_cpu=1363448 send=5029 misses=41024 scheduled_mib=16672
+stage_us at=2887 n=481 total=1641988 wait=283589 masked_cpu=1328098 send=5038 misses=40926 scheduled_mib=17291
+stage_us at=3368 n=8 total=153292 wait=23068 masked_cpu=103801 send=1944 misses=1609 scheduled_mib=1424
+Checked 35165440 prompt state words
+batch=512 CPU expert weight estimate=35.28 MiB/token
+ids=[2, 2500, 279, 31989, 20366, 264, 46472, 5952, 271, 27775, 383, 279, 3766, 2450, 3425, 11, 1532, 579, 279, 809, 4534, 12692, 6195, 25, 271, 550, 220, 16, 13, 5952, 15229, 6880, 318, 2202, 11069, 8162, 8, 271, 760, 6713, 3563, 27718, 1896, 33902, 2764, 31789, 20653, 264, 12500, 310, 36066, 2772, 22295, 1265, 42181, 440, 264, 4566, 2407, 8222, 6343, 1040, 3728, 27718]
+prompt 3376 in 12.553s (268.95 tok/s); decode 63 in 2.392s (26.34 tok/s)
+Checked 35507200 prompt state words
+prefill hits=665695/1080320 capacity=2301 evictions=918
+resident=2301 uploads=3219 hits=10204 misses=9956
+trial=0 candidate=true chunk=512
+stage_us at=0 n=482 total=1940710 wait=500156 masked_cpu=1413874 send=3565 misses=40999 scheduled_mib=16854
+stage_us at=482 n=481 total=1418073 wait=101360 masked_cpu=1258394 send=5471 misses=40506 scheduled_mib=16749
+stage_us at=963 n=481 total=1406574 wait=136143 masked_cpu=1242434 send=4718 misses=40834 scheduled_mib=16314
+stage_us at=1444 n=481 total=1466397 wait=154029 masked_cpu=1281650 send=5296 misses=41141 scheduled_mib=17179
+stage_us at=1925 n=481 total=1533948 wait=245573 masked_cpu=1259218 send=4816 misses=40789 scheduled_mib=16608
+stage_us at=2406 n=481 total=1607902 wait=285478 masked_cpu=1293492 send=4692 misses=41024 scheduled_mib=16672
+stage_us at=2887 n=481 total=1758724 wait=286362 masked_cpu=1285818 send=4741 misses=40926 scheduled_mib=17291
+stage_us at=3368 n=8 total=119894 wait=23107 masked_cpu=68472 send=2803 misses=1616 scheduled_mib=1425
+Checked 35165440 prompt state words
+batch=512 CPU expert weight estimate=35.28 MiB/token
+vgraph_us at=3376 n=2 total=58816 wait=18946 cpu=28224 send=2285 head=3933 misses=455
+vgraph_us at=3378 n=5 total=89705 wait=26385 cpu=48900 send=2047 head=7079 misses=979
+vgraph_us at=3383 n=3 total=82624 wait=19755 cpu=49158 send=2634 head=4747 misses=675
+vgraph_us at=3386 n=3 total=71787 wait=20707 cpu=38211 send=2451 head=4827 misses=636
+vgraph_us at=3388 n=2 total=65510 wait=18791 cpu=33719 send=2941 head=3980 misses=381
+vgraph_us at=3389 n=4 total=76662 wait=22540 cpu=41889 send=1744 head=5803 misses=785
+vgraph_us at=3393 n=2 total=53918 wait=19502 cpu=24727 send=1840 head=3929 misses=392
+vgraph_us at=3395 n=5 total=84846 wait=26798 cpu=44380 send=1809 head=7059 misses=907
+vgraph_us at=3399 n=4 total=69498 wait=22835 cpu=34944 send=1801 head=5801 misses=676
+vgraph_us at=3403 n=3 total=61048 wait=21483 cpu=28304 send=1595 head=4753 misses=546
+vgraph_us at=3405 n=2 total=50877 wait=20522 cpu=20358 send=1495 head=3938 misses=321
+vgraph_us at=3406 n=3 total=61389 wait=21309 cpu=29005 send=1669 head=4764 misses=508
+vgraph_us at=3408 n=2 total=50004 wait=20120 cpu=20603 send=1473 head=3934 misses=290
+vgraph_us at=3410 n=2 total=53089 wait=19802 cpu=22724 send=2359 head=3959 misses=306
+vgraph_us at=3412 n=4 total=70587 wait=23454 cpu=35194 send=1586 head=5821 misses=644
+vgraph_us at=3415 n=2 total=45232 wait=21322 cpu=15440 send=1216 head=3937 misses=273
+vgraph_us at=3417 n=2 total=55550 wait=19090 cpu=25781 send=1439 head=3933 misses=338
+vgraph_us at=3418 n=2 total=48106 wait=20554 cpu=18253 send=1243 head=3914 misses=271
+vgraph_us at=3419 n=5 total=79307 wait=28236 cpu=38318 send=1801 head=7080 misses=695
+vgraph_us at=3424 n=4 total=63483 wait=25488 cpu=26212 send=1308 head=5803 misses=522
+vgraph_us at=3425 n=4 total=64950 wait=24630 cpu=28399 send=1443 head=5819 misses=526
+vgraph_us at=3427 n=2 total=46096 wait=20832 cpu=16349 send=1120 head=3918 misses=274
+vgraph_us at=3428 n=4 total=65608 wait=25125 cpu=29619 send=1527 head=5781 misses=527
+vgraph_us at=3432 n=2 total=46087 wait=21242 cpu=16390 send=1251 head=3927 misses=239
+vgraph_us at=3434 n=2 total=48486 wait=20695 cpu=18925 send=1098 head=3937 misses=268
+vgraph_us at=3435 n=2 total=47288 wait=21453 cpu=16316 send=1154 head=3923 misses=255
+vgraph_us at=3436 n=2 total=48376 wait=21192 cpu=17084 send=1514 head=3970 misses=223
+vgraph_us at=3437 n=2 total=50651 wait=20084 cpu=20242 send=1617 head=3936 misses=285
+prompt-copy rows=24 attempts=0 accepted=0/0 replay=0
+mtp-blk40 attempts=28 accepted=34/53 (64.2%) rewinds=16 skips=0 draft_ms=5.12/tok (pre=0.76 cpu=1.08 post=3.27) warm=326/264 (147.13ms)
+ids=[2, 2500, 279, 31989, 20366, 264, 46472, 5952, 271, 27775, 383, 279, 3766, 2450, 3425, 11, 1532, 579, 279, 809, 4534, 12692, 6195, 25, 271, 550, 220, 16, 13, 5952, 15229, 6880, 318, 2202, 11069, 8162, 8, 271, 760, 6713, 3563, 27718, 1896, 33902, 2764, 31789, 20653, 264, 12500, 310, 36066, 2772, 22295, 1265, 42181, 440, 264, 4566, 2407, 8222, 6343, 1040, 3728, 27718]
+prompt 3376 in 11.451s (294.82 tok/s); decode 63 in 2.142s (29.42 tok/s)
+Checked 35507200 prompt state words
+prefill hits=665688/1080320 capacity=2301 evictions=870
+resident=2301 uploads=3171 hits=12942 misses=13298
+job=1:spec:1:64:512
+trial=0 candidate=false chunk=512
+stage_us at=0 n=421 total=2004205 wait=460430 masked_cpu=1517519 send=3306 misses=35880 scheduled_mib=16567
+stage_us at=421 n=420 total=1237885 wait=129851 masked_cpu=1074383 send=5396 misses=34210 scheduled_mib=13311
+stage_us at=841 n=420 total=1351403 wait=162956 masked_cpu=1160314 send=4327 misses=35700 scheduled_mib=14989
+stage_us at=1261 n=420 total=1309453 wait=167398 masked_cpu=1113303 send=4483 misses=35533 scheduled_mib=15059
+stage_us at=1681 n=8 total=103124 wait=21272 masked_cpu=61471 send=2234 misses=1227 scheduled_mib=1227
+Checked 25987840 prompt state words
+batch=512 CPU expert weight estimate=36.21 MiB/token
+ids=[2, 4545, 5534, 68868, 271, 760, 1510, 3689, 63, 709, 318, 1719, 1510, 331, 1259, 591, 548, 606, 12880, 3689, 548, 38593, 2424, 8, 16545, 430, 279, 4202, 1406, 364, 264, 2972, 3445, 4587, 1228, 31338, 332, 421, 25419, 264, 2136, 436, 10673, 42903, 7620, 27718, 86, 7628, 49869, 16451, 19, 18811, 31789, 539, 4162, 264, 9966, 1452, 1167, 16451, 19, 1558, 321, 12910]
+prompt 1689 in 6.458s (261.52 tok/s); decode 63 in 2.324s (27.11 tok/s)
+Checked 26330880 prompt state words
+prefill hits=341513/540480 capacity=2321 evictions=770
+resident=2321 uploads=3091 hits=11395 misses=8765
+trial=0 candidate=true chunk=512
+stage_us at=0 n=421 total=1869479 wait=413140 masked_cpu=1432289 send=3033 misses=35880 scheduled_mib=16567
+stage_us at=421 n=420 total=1234556 wait=134965 masked_cpu=1059388 send=5201 misses=34210 scheduled_mib=13311
+stage_us at=841 n=420 total=1376128 wait=146179 masked_cpu=1199253 send=5028 misses=35700 scheduled_mib=14989
+stage_us at=1261 n=420 total=1454174 wait=168922 masked_cpu=1169320 send=5053 misses=35533 scheduled_mib=15059
+stage_us at=1681 n=8 total=105235 wait=20330 masked_cpu=58224 send=2604 misses=1228 scheduled_mib=1228
+Checked 25987840 prompt state words
+batch=512 CPU expert weight estimate=36.21 MiB/token
+vgraph_us at=1689 n=4 total=74053 wait=22583 cpu=36695 send=2183 head=5813 misses=677
+vgraph_us at=1690 n=2 total=48937 wait=18842 cpu=20928 send=1417 head=3951 misses=340
+vgraph_us at=1692 n=4 total=76031 wait=22345 cpu=41116 send=1704 head=5825 misses=774
+vgraph_us at=1694 n=5 total=79418 wait=25459 cpu=40925 send=1565 head=7063 misses=801
+vgraph_us at=1699 n=2 total=57262 wait=18143 cpu=29235 send=1703 head=3973 misses=383
+vgraph_us at=1701 n=5 total=80352 wait=25127 cpu=42070 send=1986 head=7040 misses=740
+vgraph_us at=1706 n=5 total=73590 wait=25773 cpu=34853 send=1443 head=7049 misses=658
+vgraph_us at=1710 n=4 total=70468 wait=22339 cpu=37250 send=1392 head=5821 misses=691
+vgraph_us at=1714 n=2 total=49841 wait=20614 cpu=20724 send=1198 head=3927 misses=330
+vgraph_us at=1716 n=3 total=59572 wait=20537 cpu=28992 send=1333 head=4746 misses=499
+vgraph_us at=1719 n=3 total=57738 wait=21934 cpu=25558 send=1366 head=4748 misses=415
+vgraph_us at=1721 n=3 total=55469 wait=21986 cpu=23889 send=1466 head=4738 misses=421
+vgraph_us at=1724 n=3 total=57519 wait=21236 cpu=26286 send=1551 head=4775 misses=456
+vgraph_us at=1727 n=3 total=57248 wait=22028 cpu=25105 send=1428 head=4791 misses=400
+vgraph_us at=1729 n=2 total=46810 wait=20046 cpu=17061 send=1261 head=3932 misses=228
+vgraph_us at=1730 n=3 total=51852 wait=23162 cpu=19496 send=1164 head=4780 misses=354
+vgraph_us at=1733 n=2 total=49471 wait=20202 cpu=19835 send=1372 head=3949 misses=274
+vgraph_us at=1734 n=5 total=70631 wait=26315 cpu=32174 send=1566 head=7071 misses=575
+vgraph_us at=1739 n=3 total=57945 wait=21370 cpu=25411 send=2019 head=4756 misses=353
+vgraph_us at=1742 n=3 total=62998 wait=21162 cpu=29711 send=2009 head=4746 misses=455
+vgraph_us at=1744 n=2 total=48012 wait=19842 cpu=18077 send=1597 head=3951 misses=246
+vgraph_us at=1745 n=3 total=50941 wait=23522 cpu=18044 send=1220 head=4777 misses=274
+vgraph_us at=1748 n=4 total=59735 wait=24112 cpu=24454 send=1294 head=5833 misses=426
+prompt-copy rows=24 attempts=0 accepted=0/0 replay=0
+mtp-blk40 attempts=23 accepted=39/52 (75.0%) rewinds=10 skips=0 draft_ms=5.03/tok (pre=0.75 cpu=1.01 post=3.26) warm=326/264 (83.27ms)
+ids=[2, 4545, 5534, 68868, 271, 760, 1510, 3689, 63, 709, 318, 1719, 1510, 331, 1259, 591, 548, 606, 12880, 3689, 548, 38593, 2424, 8, 16545, 430, 279, 4202, 1406, 364, 264, 2972, 3445, 4587, 1228, 31338, 332, 421, 25419, 264, 2136, 436, 10673, 42903, 7620, 27718, 86, 7628, 49869, 16451, 19, 18811, 31789, 539, 4162, 264, 9966, 1452, 1167, 16451, 19, 1558, 321, 12910]
+prompt 1689 in 6.082s (277.72 tok/s); decode 63 in 1.724s (36.54 tok/s)
+Checked 26330880 prompt state words
+prefill hits=341502/540480 capacity=2321 evictions=642
+resident=2321 uploads=2963 hits=13405 misses=10915
+job=2:spec:2:64:512
+trial=0 candidate=false chunk=512
+stage_us at=0 n=43 total=560420 wait=82433 masked_cpu=0 send=0 misses=0 scheduled_mib=6370
+Checked 17032960 prompt state words
+batch=512 CPU expert weight estimate=148.15 MiB/token
+ids=[71093, 12305, 198, 727, 1118, 20974, 1243, 62683, 1104, 1590, 198, 262, 14159, 283, 4535, 198, 262, 364, 509, 303, 274, 25, 198, 285, 14159, 55824, 60, 283, 14159, 652, 7284, 11, 220, 15, 8, 478, 220, 16, 198, 262, 364, 509, 303, 274, 25, 198, 285, 413, 14159, 55824, 60, 606, 220, 16, 25, 198, 309, 460, 509, 198, 262, 460, 2168, 198]
+prompt 43 in 0.566s (75.98 tok/s); decode 63 in 2.320s (27.15 tok/s)
+Checked 17376000 prompt state words
+prefill hits=0/13760 capacity=2341 evictions=0
+resident=2102 uploads=2102 hits=11667 misses=8493
+trial=0 candidate=true chunk=512
+stage_us at=0 n=43 total=533574 wait=83158 masked_cpu=0 send=0 misses=0 scheduled_mib=6370
+Checked 17032960 prompt state words
+batch=512 CPU expert weight estimate=148.15 MiB/token
+vgraph_us at=43 n=5 total=114859 wait=24768 cpu=77058 send=1679 head=7046 misses=1600
+vgraph_us at=48 n=4 total=97002 wait=22276 cpu=61629 send=1518 head=5801 misses=1215
+vgraph_us at=51 n=5 total=106669 wait=25557 cpu=68288 send=1576 head=7083 misses=1227
+vgraph_us at=55 n=5 total=98711 wait=25559 cpu=60532 send=1573 head=7104 misses=1176
+vgraph_us at=60 n=2 total=54708 wait=18204 cpu=26802 send=1189 head=3934 misses=467
+vgraph_us at=61 n=5 total=102167 wait=25730 cpu=63551 send=1610 head=7055 misses=1093
+vgraph_us at=66 n=5 total=94018 wait=25618 cpu=55758 send=1490 head=7090 misses=969
+vgraph_us at=71 n=5 total=88423 wait=24413 cpu=51884 send=1434 head=7118 misses=1067
+vgraph_us at=76 n=5 total=96166 wait=24909 cpu=57947 send=1569 head=7132 misses=871
+vgraph_us at=81 n=5 total=71753 wait=25891 cpu=33384 send=1341 head=7042 misses=566
+vgraph_us at=85 n=5 total=85210 wait=25310 cpu=46680 send=1513 head=7085 misses=711
+vgraph_us at=90 n=3 total=54583 wait=20370 cpu=24444 send=1276 head=4744 misses=397
+vgraph_us at=93 n=5 total=99285 wait=24479 cpu=59790 send=2056 head=7130 misses=824
+vgraph_us at=98 n=5 total=69868 wait=25699 cpu=31054 send=1846 head=7063 misses=513
+vgraph_us at=103 n=3 total=60169 wait=20626 cpu=29017 send=1448 head=4783 misses=344
+prompt-copy rows=24 attempts=0 accepted=0/0 replay=0
+mtp-blk40 attempts=15 accepted=48/52 (92.3%) rewinds=4 skips=0 draft_ms=4.96/tok (pre=0.75 cpu=0.96 post=3.24) warm=105/42 (12.80ms)
+ids=[71093, 12305, 198, 727, 1118, 20974, 1243, 62683, 1104, 1590, 198, 262, 14159, 283, 4535, 198, 262, 364, 509, 303, 274, 25, 198, 285, 14159, 55824, 60, 283, 14159, 652, 7284, 11, 220, 15, 8, 478, 220, 16, 198, 262, 364, 509, 303, 274, 25, 198, 285, 413, 14159, 55824, 60, 606, 220, 16, 25, 198, 309, 460, 509, 198, 262, 460, 2168, 198]
+prompt 43 in 0.538s (79.99 tok/s); decode 63 in 1.565s (40.25 tok/s)
+Checked 17376000 prompt state words
+prefill hits=0/13760 capacity=2341 evictions=0
+resident=1280 uploads=1280 hits=8400 misses=13040
+trial=1 candidate=true chunk=512
+stage_us at=0 n=43 total=566783 wait=82223 masked_cpu=0 send=0 misses=0 scheduled_mib=6370
+Checked 17032960 prompt state words
+batch=512 CPU expert weight estimate=148.15 MiB/token
+vgraph_us at=43 n=5 total=102256 wait=25218 cpu=63350 send=2040 head=7054 misses=1367
+vgraph_us at=48 n=4 total=97845 wait=22662 cpu=63590 send=1464 head=5811 misses=1215
+vgraph_us at=51 n=5 total=105036 wait=25314 cpu=66822 send=1665 head=7098 misses=1228
+vgraph_us at=55 n=5 total=101239 wait=26561 cpu=62423 send=1570 head=7052 misses=1171
+vgraph_us at=60 n=2 total=58442 wait=19321 cpu=29651 send=1523 head=3980 misses=408
+vgraph_us at=61 n=5 total=91798 wait=24782 cpu=54954 send=1359 head=7066 misses=1095
+vgraph_us at=66 n=5 total=100675 wait=24494 cpu=61797 send=1733 head=7101 misses=996
+vgraph_us at=71 n=5 total=84661 wait=24486 cpu=48338 send=1401 head=7059 misses=980
+vgraph_us at=76 n=5 total=95690 wait=25653 cpu=57244 send=1640 head=7087 misses=873
+vgraph_us at=81 n=5 total=70972 wait=25983 cpu=33096 send=1441 head=7068 misses=588
+vgraph_us at=85 n=5 total=86168 wait=25511 cpu=47506 send=1609 head=7091 misses=718
+vgraph_us at=90 n=3 total=53817 wait=20400 cpu=24046 send=1316 head=4755 misses=404
+vgraph_us at=93 n=5 total=93800 wait=25239 cpu=55742 send=1546 head=7045 misses=826
+vgraph_us at=98 n=5 total=66590 wait=26778 cpu=27986 send=1411 head=7112 misses=513
+vgraph_us at=103 n=3 total=56998 wait=21362 cpu=25499 send=1550 head=4798 misses=343
+prompt-copy rows=24 attempts=0 accepted=0/0 replay=0
+mtp-blk40 attempts=15 accepted=48/52 (92.3%) rewinds=4 skips=0 draft_ms=4.89/tok (pre=0.73 cpu=0.91 post=3.24) warm=105/42 (12.81ms)
+ids=[71093, 12305, 198, 727, 1118, 20974, 1243, 62683, 1104, 1590, 198, 262, 14159, 283, 4535, 198, 262, 364, 509, 303, 274, 25, 198, 285, 14159, 55824, 60, 283, 14159, 652, 7284, 11, 220, 15, 8, 478, 220, 16, 198, 262, 364, 509, 303, 274, 25, 198, 285, 413, 14159, 55824, 60, 606, 220, 16, 25, 198, 309, 460, 509, 198, 262, 460, 2168, 198]
+prompt 43 in 0.571s (75.31 tok/s); decode 63 in 1.535s (41.05 tok/s)
+Checked 17376000 prompt state words
+prefill hits=0/13760 capacity=2341 evictions=0
+resident=1280 uploads=1280 hits=8715 misses=12725
+trial=1 candidate=false chunk=512
+stage_us at=0 n=43 total=529387 wait=82978 masked_cpu=0 send=0 misses=0 scheduled_mib=6370
+Checked 17032960 prompt state words
+batch=512 CPU expert weight estimate=148.15 MiB/token
+ids=[71093, 12305, 198, 727, 1118, 20974, 1243, 62683, 1104, 1590, 198, 262, 14159, 283, 4535, 198, 262, 364, 509, 303, 274, 25, 198, 285, 14159, 55824, 60, 283, 14159, 652, 7284, 11, 220, 15, 8, 478, 220, 16, 198, 262, 364, 509, 303, 274, 25, 198, 285, 413, 14159, 55824, 60, 606, 220, 16, 25, 198, 309, 460, 509, 198, 262, 460, 2168, 198]
+prompt 43 in 0.533s (80.64 tok/s); decode 63 in 2.283s (27.59 tok/s)
+Checked 17376000 prompt state words
+prefill hits=0/13760 capacity=2341 evictions=0
+resident=2119 uploads=2119 hits=11676 misses=8484
+job=3:spec:1:128:512
+trial=0 candidate=false chunk=512
+stage_us at=0 n=51 total=618343 wait=97379 masked_cpu=0 send=0 misses=0 scheduled_mib=7143
+Checked 17076480 prompt state words
+batch=512 CPU expert weight estimate=140.06 MiB/token
+ids=[71093, 12305, 198, 1445, 14856, 1120, 40565, 1358, 727, 64314, 74683, 23548, 11, 2450, 1590, 198, 262, 4071, 5423, 37847, 31997, 25704, 318, 258, 12454, 8, 494, 2450, 303, 264, 15083, 4618, 13, 271, 262, 17167, 25, 198, 285, 4618, 25, 6249, 12366, 2357, 1411, 1103, 314, 32453, 7552, 13, 198, 285, 2450, 25, 279, 5732, 2357, 13, 271, 262, 5019, 25, 198, 285, 6249, 12366, 65975, 7552, 310, 836, 5821, 494, 2450, 13, 198, 285, 1188, 44996, 7552, 513, 38136, 13, 198, 262, 4071, 198, 262, 1527, 283, 313, 2348, 25, 220, 15, 92, 198, 262, 6951, 283, 40565, 2477, 2348, 2387, 198, 262, 1345, 6951, 25, 198, 285, 560, 283, 6951, 541, 73643, 363, 198, 285, 364, 343, 303, 4618, 652, 7897, 11, 2958, 1590, 198]
+prompt 51 in 0.635s (80.28 tok/s); decode 127 in 4.437s (28.62 tok/s)
+Checked 17767680 prompt state words
+prefill hits=0/16320 capacity=2341 evictions=375
+resident=2341 uploads=2716 hits=27256 misses=13384
+trial=0 candidate=true chunk=512
+stage_us at=0 n=51 total=686882 wait=96152 masked_cpu=0 send=0 misses=0 scheduled_mib=7143
+Checked 17076480 prompt state words
+batch=512 CPU expert weight estimate=140.06 MiB/token
+vgraph_us at=51 n=5 total=103987 wait=24423 cpu=65441 send=2129 head=7073 misses=1372
+vgraph_us at=56 n=3 total=89133 wait=19054 cpu=55960 send=2249 head=4839 misses=868
+vgraph_us at=58 n=4 total=88848 wait=20943 cpu=54608 send=2010 head=5853 misses=982
+vgraph_us at=61 n=2 total=69235 wait=18409 cpu=39995 send=1638 head=3997 misses=502
+vgraph_us at=63 n=5 total=101945 wait=24269 cpu=64008 send=2021 head=7086 misses=1273
+vgraph_us at=68 n=2 total=55247 wait=19267 cpu=26458 send=1498 head=3998 misses=405
+vgraph_us at=69 n=2 total=60405 wait=18958 cpu=31545 send=1386 head=3929 misses=456
+vgraph_us at=70 n=2 total=63302 wait=19414 cpu=33141 send=1616 head=4006 misses=440
+vgraph_us at=71 n=3 total=65869 wait=19942 cpu=35707 send=1520 head=4784 misses=632
+vgraph_us at=74 n=2 total=59232 wait=19080 cpu=30850 send=1438 head=3970 misses=397
+vgraph_us at=76 n=3 total=64750 wait=20116 cpu=34977 send=1394 head=4740 misses=552
+vgraph_us at=79 n=5 total=87004 wait=24824 cpu=49424 send=1437 head=7100 misses=749
+vgraph_us at=84 n=3 total=63179 wait=19493 cpu=32491 send=1617 head=4750 misses=517
+vgraph_us at=86 n=5 total=97901 wait=23515 cpu=58760 send=2137 head=7064 misses=773
+vgraph_us at=91 n=3 total=64929 wait=19215 cpu=33355 send=1994 head=4851 misses=378
+vgraph_us at=94 n=3 total=58136 wait=20508 cpu=27219 send=1265 head=4760 misses=418
+vgraph_us at=96 n=3 total=56314 wait=20873 cpu=24380 send=1369 head=4809 misses=343
+vgraph_us at=98 n=3 total=56217 wait=20267 cpu=26060 send=1330 head=4775 misses=386
+vgraph_us at=101 n=3 total=59463 wait=21348 cpu=27315 send=1367 head=4792 misses=336
+vgraph_us at=103 n=3 total=52570 wait=21211 cpu=21306 send=1222 head=4739 misses=322
+vgraph_us at=105 n=4 total=63694 wait=22414 cpu=29333 send=1551 head=5855 misses=375
+vgraph_us at=109 n=5 total=71058 wait=25784 cpu=31726 send=1761 head=7100 misses=456
+vgraph_us at=114 n=4 total=57882 wait=27717 cpu=17621 send=1520 head=5797 misses=202
+vgraph_us at=116 n=4 total=57674 wait=26344 cpu=19494 send=1315 head=5815 misses=261
+vgraph_us at=117 n=5 total=68302 wait=27455 cpu=27562 send=1485 head=7127 misses=341
+vgraph_us at=122 n=5 total=68353 wait=26629 cpu=29684 send=1420 head=7057 misses=424
+vgraph_us at=127 n=5 total=80994 wait=24850 cpu=41748 send=1620 head=7056 misses=661
+vgraph_us at=131 n=2 total=50469 wait=18386 cpu=21429 send=1816 head=3915 misses=304
+vgraph_us at=132 n=5 total=69747 wait=26792 cpu=30418 send=1556 head=7083 misses=396
+vgraph_us at=137 n=2 total=43903 wait=21503 cpu=13296 send=1473 head=3917 misses=155
+vgraph_us at=139 n=5 total=78016 wait=27325 cpu=36822 send=1777 head=7089 misses=620
+vgraph_us at=144 n=5 total=68760 wait=25220 cpu=30454 send=1595 head=7063 misses=581
+vgraph_us at=149 n=5 total=76657 wait=24674 cpu=37704 send=1602 head=7096 misses=569
+vgraph_us at=154 n=5 total=67535 wait=25324 cpu=29195 send=1904 head=7032 misses=482
+vgraph_us at=159 n=5 total=64776 wait=26428 cpu=26065 send=1329 head=7064 misses=379
+vgraph_us at=164 n=5 total=63882 wait=27940 cpu=24143 send=1350 head=7074 misses=366
+vgraph_us at=169 n=5 total=65697 wait=26766 cpu=25555 send=2083 head=7072 misses=361
+vgraph_us at=174 n=4 total=57938 wait=23880 cpu=23367 send=1421 head=5786 misses=366
+prompt-copy rows=24 attempts=0 accepted=0/0 replay=0
+mtp-blk40 attempts=38 accepted=89/106 (84.0%) rewinds=14 skips=0 draft_ms=5.01/tok (pre=0.75 cpu=0.99 post=3.26) warm=177/50 (15.63ms)
+ids=[71093, 12305, 198, 1445, 14856, 1120, 40565, 1358, 727, 64314, 74683, 23548, 11, 2450, 1590, 198, 262, 4071, 5423, 37847, 31997, 25704, 318, 258, 12454, 8, 494, 2450, 303, 264, 15083, 4618, 13, 271, 262, 17167, 25, 198, 285, 4618, 25, 6249, 12366, 2357, 1411, 1103, 314, 32453, 7552, 13, 198, 285, 2450, 25, 279, 5732, 2357, 13, 271, 262, 5019, 25, 198, 285, 6249, 12366, 65975, 7552, 310, 836, 5821, 494, 2450, 13, 198, 285, 1188, 44996, 7552, 513, 38136, 13, 198, 262, 4071, 198, 262, 1527, 283, 313, 2348, 25, 220, 15, 92, 198, 262, 6951, 283, 40565, 2477, 2348, 2387, 198, 262, 1345, 6951, 25, 198, 285, 560, 283, 6951, 541, 73643, 363, 198, 285, 364, 343, 303, 4618, 652, 7897, 11, 2958, 1590, 198]
+prompt 51 in 0.691s (73.79 tok/s); decode 127 in 3.168s (40.08 tok/s)
+Checked 17767680 prompt state words
+prefill hits=0/16320 capacity=2341 evictions=64
+resident=2341 uploads=2405 hits=26680 misses=19400
+job=4:spec:1:64:512
+trial=0 candidate=false chunk=512
+stage_us at=0 n=257 total=1462895 wait=294237 masked_cpu=1144971 send=3396 misses=22098 scheduled_mib=13557
+stage_us at=257 n=8 total=86951 wait=20513 masked_cpu=43300 send=2278 misses=665 scheduled_mib=809
+Checked 18241280 prompt state words
+batch=512 CPU expert weight estimate=54.21 MiB/token
+ids=[1445, 14856, 1120, 19133, 198, 1445, 51372, 1120, 7683, 1358, 727, 1301, 18408, 5406, 25, 7683, 8, 1411, 1103, 16793, 5491, 198, 262, 1414, 283, 1752, 3989, 4185, 82898, 420, 4609, 12, 23, 871, 198, 262, 460, 498, 1119, 66365, 19352, 363, 364, 3299, 303, 1414, 5121, 363, 413, 3299, 2011, 6918, 25708, 1358, 727, 59987, 52887, 25, 1103, 58, 1757, 1089, 3798, 25]
+prompt 265 in 1.637s (161.92 tok/s); decode 63 in 2.041s (30.86 tok/s)
+Checked 18584320 prompt state words
+prefill hits=62012/84800 capacity=2331 evictions=340
+resident=2331 uploads=2671 hits=15427 misses=4733
+trial=0 candidate=true chunk=512
+stage_us at=0 n=257 total=1458847 wait=270709 masked_cpu=1087803 send=2940 misses=22098 scheduled_mib=13557
+stage_us at=257 n=8 total=96778 wait=19274 masked_cpu=48605 send=2800 misses=665 scheduled_mib=809
+Checked 18241280 prompt state words
+batch=512 CPU expert weight estimate=54.21 MiB/token
+vgraph_us at=265 n=5 total=66734 wait=29281 cpu=23635 send=1804 head=7385 misses=384
+vgraph_us at=270 n=5 total=67135 wait=28006 cpu=25679 send=2128 head=7117 misses=431
+stage_us at=275 n=24 total=165987 wait=48587 masked_cpu=90749 send=1867 misses=2125 scheduled_mib=2084
+stage_us at=299 n=24 total=163388 wait=45970 masked_cpu=93036 send=2159 misses=2117 scheduled_mib=2119
+vgraph_us at=323 n=5 total=67126 wait=26186 cpu=27442 send=2075 head=7087 misses=435
+prompt-copy rows=24 attempts=3 accepted=50/50 replay=0
+mtp-blk40 attempts=2 accepted=8/8 (100.0%) rewinds=0 skips=0 draft_ms=5.05/tok (pre=0.79 cpu=0.93 post=3.33) warm=274/264 (80.95ms)
+ids=[1445, 14856, 1120, 19133, 198, 1445, 51372, 1120, 7683, 1358, 727, 1301, 18408, 5406, 25, 7683, 8, 1411, 1103, 16793, 5491, 198, 262, 1414, 283, 1752, 3989, 4185, 82898, 420, 4609, 12, 23, 871, 198, 262, 460, 498, 1119, 66365, 19352, 363, 364, 3299, 303, 1414, 5121, 363, 413, 3299, 2011, 6918, 25708, 1358, 727, 59987, 52887, 25, 1103, 58, 1757, 1089, 3798, 25]
+prompt 265 in 1.563s (169.51 tok/s); decode 63 in 0.642s (98.14 tok/s)
+Checked 18584320 prompt state words
+prefill hits=73130/100160 capacity=2331 evictions=80
+resident=2331 uploads=2411 hits=3550 misses=1250

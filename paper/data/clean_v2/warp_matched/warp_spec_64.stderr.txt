@@ -1,0 +1,214 @@
+Qwen4 greedy Ã‚Â· 3376 prompt tokens
+Qwen4 greedy Ã‚Â· 1689 prompt tokens
+Qwen4 greedy Ã‚Â· 43 prompt tokens
+Qwen4 greedy Ã‚Â· 265 prompt tokens
+Quadro P4000 sm_61 (14 SMs)
+Q6_K head layout: six-bit tiled
+Qwen4: 40 CPU and 0 GPU expert layers; 2324 MiB device weights, 7218 MiB available
+Device weights ready. 4892 MiB free
+Available RAM below preload target. Warming up to 19130 MiB and loading other experts on demand.
+Reading 19130 MiB of CPU weights into the Windows file cache
+Read 2176 MiB
+Read 4336 MiB
+Read 6496 MiB
+Read 8656 MiB
+Read 10816 MiB
+Read 12976 MiB
+Read 15088 MiB
+Read 17200 MiB
+mem_log event=after_dense free_mib=4892
+mem_log event=after_kv_sparse_state free_mib=3136
+mem_log event=after_workspace free_mib=2848
+Qwen4 blk.40 NextN/MTP loaded (48 MiB VRAM, kv=2048, swap_eh=false, rope_shift=0, thresh=0.78, warm=256)
+mem_log event=after_mtp free_mib=2798
+Qwen4 hot-expert cache: 1481 full-expert slots (2684 MiB VRAM, layers 0..40, max_up=32, evict_up=8, burst=128, admit=2)
+mem_log event=after_hotcache free_mib=112
+mem_log event=after_graphs free_mib=72
+Loaded in 63.34s
+schedule=copy round=0
+decode fusion=true
+batch=512 CPU expert weight estimate=34.56 MiB/token
+mem_log event=after_vgraph_capture n=2 free_mib=45
+mem_log event=after_vgraph_capture n=5 free_mib=31
+mem_log event=after_vgraph_capture n=3 free_mib=60
+rewind_ms path=vgraph n=3 used=2 ms=36.794
+rewind_ms path=vgraph n=2 used=1 ms=2.553
+mem_log event=after_vgraph_capture n=4 free_mib=0
+rewind_ms path=vgraph n=5 used=4 ms=3.193
+rewind_ms path=vgraph n=3 used=2 ms=2.603
+rewind_ms path=vgraph n=2 used=1 ms=2.372
+rewind_ms path=vgraph n=3 used=2 ms=2.691
+rewind_ms path=vgraph n=4 used=3 ms=2.949
+rewind_ms path=vgraph n=2 used=1 ms=2.376
+rewind_ms path=vgraph n=2 used=1 ms=2.349
+rewind_ms path=vgraph n=4 used=1 ms=2.340
+rewind_ms path=vgraph n=4 used=2 ms=2.599
+rewind_ms path=vgraph n=2 used=1 ms=2.190
+rewind_ms path=vgraph n=2 used=1 ms=2.478
+rewind_ms path=vgraph n=2 used=1 ms=2.385
+rewind_ms path=vgraph n=2 used=1 ms=2.397
+rewind_ms path=vgraph n=2 used=1 ms=2.236
+prompt-copy rows=24 attempts=0 accepted=0/0 replay=0
+mtp-blk40 attempts=28 accepted=34/53 (64.2%) rewinds=16 skips=0 draft_ms=6.26/tok warm=306/256 (89.83ms)
+ids=[2, 2500, 279, 31989, 20366, 264, 46472, 5952, 271, 27775, 383, 279, 3766, 2450, 3425, 11, 1532, 579, 279, 809, 4534, 12692, 6195, 25, 271, 550, 220, 16, 13, 5952, 15229, 6880, 318, 2202, 11069, 8162, 8, 271, 760, 6713, 3563, 27718, 1896, 33902, 2764, 31789, 20653, 264, 12500, 310, 36066, 2772, 22295, 1265, 42181, 440, 264, 4566, 2407, 8222, 6343, 1040, 3728, 27718]
+prompt 3376 in 38.001s (88.84 tok/s); decode 63 in 10.262s (6.14 tok/s)
+hot_stats resident=2301/2301 fixed_cap=1481 hits=13126/26240 (50.02%) fixed_hits=9721 borrowed_hits=3405 pp_hits=654532/1080320 uploads=3107 evictions=806 retire_calls=3 retire_slots=30 retire_ms=35.410
+schedule=copy round=0
+decode fusion=true
+batch=512 CPU expert weight estimate=34.67 MiB/token
+rewind_ms path=vgraph n=2 used=1 ms=2.506
+rewind_ms path=vgraph n=4 used=2 ms=2.666
+rewind_ms path=vgraph n=5 used=4 ms=2.980
+rewind_ms path=vgraph n=3 used=2 ms=2.718
+rewind_ms path=vgraph n=3 used=2 ms=2.679
+rewind_ms path=vgraph n=2 used=1 ms=2.325
+rewind_ms path=vgraph n=4 used=3 ms=2.904
+rewind_ms path=vgraph n=3 used=2 ms=2.476
+rewind_ms path=vgraph n=5 used=4 ms=3.539
+prompt-copy rows=24 attempts=0 accepted=0/0 replay=0
+mtp-blk40 attempts=22 accepted=40/50 (80.0%) rewinds=9 skips=0 draft_ms=6.33/tok warm=458/409 (130.96ms)
+ids=[2, 4545, 5534, 68868, 271, 760, 1510, 3689, 63, 709, 318, 1719, 1510, 331, 1259, 591, 548, 606, 12880, 3689, 548, 38593, 2424, 8, 16545, 430, 279, 4202, 1406, 364, 264, 2972, 3445, 4587, 1228, 31338, 332, 421, 25419, 264, 2136, 436, 10673, 42903, 7620, 27718, 86, 7628, 49869, 16451, 19, 18811, 31789, 539, 4162, 264, 9966, 1452, 1167, 16451, 19, 1558, 321, 12910]
+prompt 1689 in 15.244s (110.80 tok/s); decode 63 in 2.436s (25.86 tok/s)
+hot_stats resident=2321/2321 fixed_cap=1481 hits=12911/23360 (55.27%) fixed_hits=8410 borrowed_hits=4501 pp_hits=339974/540480 uploads=2947 evictions=626 retire_calls=1 retire_slots=10 retire_ms=19.983
+schedule=copy round=0
+decode fusion=true
+batch=512 CPU expert weight estimate=148.15 MiB/token
+rewind_ms path=vgraph n=4 used=3 ms=2.720
+rewind_ms path=vgraph n=5 used=4 ms=2.990
+rewind_ms path=vgraph n=2 used=1 ms=2.567
+rewind_ms path=vgraph n=5 used=4 ms=3.379
+prompt-copy rows=24 attempts=0 accepted=0/0 replay=0
+mtp-blk40 attempts=15 accepted=48/52 (92.3%) rewinds=4 skips=0 draft_ms=5.19/tok warm=94/42 (12.56ms)
+ids=[71093, 12305, 198, 727, 1118, 20974, 1243, 62683, 1104, 1590, 198, 262, 14159, 283, 4535, 198, 262, 364, 509, 303, 274, 25, 198, 285, 14159, 55824, 60, 283, 14159, 652, 7284, 11, 220, 15, 8, 478, 220, 16, 198, 262, 364, 509, 303, 274, 25, 198, 285, 413, 14159, 55824, 60, 606, 220, 16, 25, 198, 309, 460, 509, 198, 262, 460, 2168, 198]
+prompt 43 in 1.086s (39.61 tok/s); decode 63 in 2.076s (30.35 tok/s)
+hot_stats resident=1664/2341 fixed_cap=1481 hits=9246/21440 (43.12%) fixed_hits=9246 borrowed_hits=0 pp_hits=0/13760 uploads=1664 evictions=0 retire_calls=0 retire_slots=0 retire_ms=0.000
+schedule=copy round=0
+decode fusion=true
+batch=512 CPU expert weight estimate=52.15 MiB/token
+prompt-copy rows=24 attempts=3 accepted=50/50 replay=0
+mtp-blk40 attempts=2 accepted=8/8 (100.0%) rewinds=0 skips=0 draft_ms=5.46/tok warm=264/256 (80.79ms)
+ids=[1445, 14856, 1120, 19133, 198, 1445, 51372, 1120, 7683, 1358, 727, 1301, 18408, 5406, 25, 7683, 8, 1411, 1103, 16793, 5491, 198, 262, 1414, 283, 1752, 3989, 4185, 82898, 420, 4609, 12, 23, 871, 198, 262, 460, 498, 1119, 66365, 19352, 363, 364, 3299, 303, 1414, 5121, 363, 413, 3299, 2011, 6918, 25708, 1358, 727, 59987, 52887, 25, 1103, 58, 1757, 1089, 3798, 25]
+prompt 265 in 4.229s (62.67 tok/s); decode 63 in 0.719s (87.66 tok/s)
+hot_stats resident=2331/2331 fixed_cap=1481 hits=3470/4800 (72.29%) fixed_hits=2435 borrowed_hits=1035 pp_hits=73204/100160 uploads=2379 evictions=48 retire_calls=0 retire_slots=0 retire_ms=0.000
+schedule=copy round=1
+decode fusion=true
+batch=512 CPU expert weight estimate=34.56 MiB/token
+rewind_ms path=vgraph n=3 used=2 ms=2.434
+rewind_ms path=vgraph n=2 used=1 ms=2.211
+rewind_ms path=vgraph n=5 used=4 ms=2.946
+rewind_ms path=vgraph n=3 used=2 ms=2.470
+rewind_ms path=vgraph n=2 used=1 ms=2.215
+rewind_ms path=vgraph n=3 used=2 ms=2.443
+rewind_ms path=vgraph n=4 used=3 ms=2.727
+rewind_ms path=vgraph n=2 used=1 ms=2.212
+rewind_ms path=vgraph n=2 used=1 ms=2.721
+rewind_ms path=vgraph n=4 used=1 ms=2.391
+rewind_ms path=vgraph n=4 used=2 ms=2.527
+rewind_ms path=vgraph n=2 used=1 ms=2.201
+rewind_ms path=vgraph n=2 used=1 ms=2.227
+rewind_ms path=vgraph n=2 used=1 ms=2.278
+rewind_ms path=vgraph n=2 used=1 ms=2.944
+rewind_ms path=vgraph n=2 used=1 ms=2.563
+prompt-copy rows=24 attempts=0 accepted=0/0 replay=0
+mtp-blk40 attempts=28 accepted=34/53 (64.2%) rewinds=16 skips=0 draft_ms=5.12/tok warm=306/256 (80.79ms)
+ids=[2, 2500, 279, 31989, 20366, 264, 46472, 5952, 271, 27775, 383, 279, 3766, 2450, 3425, 11, 1532, 579, 279, 809, 4534, 12692, 6195, 25, 271, 550, 220, 16, 13, 5952, 15229, 6880, 318, 2202, 11069, 8162, 8, 271, 760, 6713, 3563, 27718, 1896, 33902, 2764, 31789, 20653, 264, 12500, 310, 36066, 2772, 22295, 1265, 42181, 440, 264, 4566, 2407, 8222, 6343, 1040, 3728, 27718]
+prompt 3376 in 27.566s (122.47 tok/s); decode 63 in 2.183s (28.86 tok/s)
+hot_stats resident=2301/2301 fixed_cap=1481 hits=12982/26240 (49.47%) fixed_hits=9630 borrowed_hits=3352 pp_hits=654532/1080320 uploads=3107 evictions=806 retire_calls=3 retire_slots=30 retire_ms=28.534
+schedule=copy round=1
+decode fusion=true
+batch=512 CPU expert weight estimate=34.67 MiB/token
+rewind_ms path=vgraph n=2 used=1 ms=2.320
+rewind_ms path=vgraph n=4 used=2 ms=2.605
+rewind_ms path=vgraph n=5 used=4 ms=2.980
+rewind_ms path=vgraph n=3 used=2 ms=2.456
+rewind_ms path=vgraph n=3 used=2 ms=2.423
+rewind_ms path=vgraph n=2 used=1 ms=2.201
+rewind_ms path=vgraph n=4 used=3 ms=2.724
+rewind_ms path=vgraph n=3 used=2 ms=2.459
+rewind_ms path=vgraph n=5 used=4 ms=3.002
+prompt-copy rows=24 attempts=0 accepted=0/0 replay=0
+mtp-blk40 attempts=22 accepted=40/50 (80.0%) rewinds=9 skips=0 draft_ms=5.15/tok warm=458/409 (129.00ms)
+ids=[2, 4545, 5534, 68868, 271, 760, 1510, 3689, 63, 709, 318, 1719, 1510, 331, 1259, 591, 548, 606, 12880, 3689, 548, 38593, 2424, 8, 16545, 430, 279, 4202, 1406, 364, 264, 2972, 3445, 4587, 1228, 31338, 332, 421, 25419, 264, 2136, 436, 10673, 42903, 7620, 27718, 86, 7628, 49869, 16451, 19, 18811, 31789, 539, 4162, 264, 9966, 1452, 1167, 16451, 19, 1558, 321, 12910]
+prompt 1689 in 7.277s (232.09 tok/s); decode 63 in 1.779s (35.42 tok/s)
+hot_stats resident=2321/2321 fixed_cap=1481 hits=12869/23360 (55.09%) fixed_hits=8359 borrowed_hits=4510 pp_hits=339974/540480 uploads=2947 evictions=626 retire_calls=1 retire_slots=10 retire_ms=18.408
+schedule=copy round=1
+decode fusion=true
+batch=512 CPU expert weight estimate=148.15 MiB/token
+rewind_ms path=vgraph n=4 used=3 ms=2.701
+rewind_ms path=vgraph n=5 used=4 ms=3.019
+rewind_ms path=vgraph n=2 used=1 ms=2.593
+rewind_ms path=vgraph n=5 used=4 ms=2.962
+prompt-copy rows=24 attempts=0 accepted=0/0 replay=0
+mtp-blk40 attempts=15 accepted=48/52 (92.3%) rewinds=4 skips=0 draft_ms=5.24/tok warm=94/42 (12.59ms)
+ids=[71093, 12305, 198, 727, 1118, 20974, 1243, 62683, 1104, 1590, 198, 262, 14159, 283, 4535, 198, 262, 364, 509, 303, 274, 25, 198, 285, 14159, 55824, 60, 283, 14159, 652, 7284, 11, 220, 15, 8, 478, 220, 16, 198, 262, 364, 509, 303, 274, 25, 198, 285, 413, 14159, 55824, 60, 606, 220, 16, 25, 198, 309, 460, 509, 198, 262, 460, 2168, 198]
+prompt 43 in 0.592s (72.64 tok/s); decode 63 in 1.858s (33.91 tok/s)
+hot_stats resident=1536/2341 fixed_cap=1481 hits=8958/21440 (41.78%) fixed_hits=8958 borrowed_hits=0 pp_hits=0/13760 uploads=1536 evictions=0 retire_calls=0 retire_slots=0 retire_ms=0.000
+schedule=copy round=1
+decode fusion=true
+batch=512 CPU expert weight estimate=52.15 MiB/token
+prompt-copy rows=24 attempts=3 accepted=50/50 replay=0
+mtp-blk40 attempts=2 accepted=8/8 (100.0%) rewinds=0 skips=0 draft_ms=5.29/tok warm=264/256 (83.17ms)
+ids=[1445, 14856, 1120, 19133, 198, 1445, 51372, 1120, 7683, 1358, 727, 1301, 18408, 5406, 25, 7683, 8, 1411, 1103, 16793, 5491, 198, 262, 1414, 283, 1752, 3989, 4185, 82898, 420, 4609, 12, 23, 871, 198, 262, 460, 498, 1119, 66365, 19352, 363, 364, 3299, 303, 1414, 5121, 363, 413, 3299, 2011, 6918, 25708, 1358, 727, 59987, 52887, 25, 1103, 58, 1757, 1089, 3798, 25]
+prompt 265 in 1.907s (138.96 tok/s); decode 63 in 0.696s (90.47 tok/s)
+hot_stats resident=2331/2331 fixed_cap=1481 hits=3402/4800 (70.88%) fixed_hits=2428 borrowed_hits=974 pp_hits=73217/100160 uploads=2379 evictions=48 retire_calls=0 retire_slots=0 retire_ms=0.000
+schedule=copy round=2
+decode fusion=true
+batch=512 CPU expert weight estimate=34.56 MiB/token
+rewind_ms path=vgraph n=3 used=2 ms=2.409
+rewind_ms path=vgraph n=2 used=1 ms=2.306
+rewind_ms path=vgraph n=5 used=4 ms=2.988
+rewind_ms path=vgraph n=3 used=2 ms=2.430
+rewind_ms path=vgraph n=2 used=1 ms=2.201
+rewind_ms path=vgraph n=3 used=2 ms=2.423
+rewind_ms path=vgraph n=4 used=3 ms=2.707
+rewind_ms path=vgraph n=2 used=1 ms=2.247
+rewind_ms path=vgraph n=2 used=1 ms=2.203
+rewind_ms path=vgraph n=4 used=1 ms=2.195
+rewind_ms path=vgraph n=4 used=2 ms=2.415
+rewind_ms path=vgraph n=2 used=1 ms=2.361
+rewind_ms path=vgraph n=2 used=1 ms=2.198
+rewind_ms path=vgraph n=2 used=1 ms=2.269
+rewind_ms path=vgraph n=2 used=1 ms=2.287
+rewind_ms path=vgraph n=2 used=1 ms=2.190
+prompt-copy rows=24 attempts=0 accepted=0/0 replay=0
+mtp-blk40 attempts=28 accepted=34/53 (64.2%) rewinds=16 skips=0 draft_ms=5.18/tok warm=306/256 (80.16ms)
+ids=[2, 2500, 279, 31989, 20366, 264, 46472, 5952, 271, 27775, 383, 279, 3766, 2450, 3425, 11, 1532, 579, 279, 809, 4534, 12692, 6195, 25, 271, 550, 220, 16, 13, 5952, 15229, 6880, 318, 2202, 11069, 8162, 8, 271, 760, 6713, 3563, 27718, 1896, 33902, 2764, 31789, 20653, 264, 12500, 310, 36066, 2772, 22295, 1265, 42181, 440, 264, 4566, 2407, 8222, 6343, 1040, 3728, 27718]
+prompt 3376 in 14.177s (238.14 tok/s); decode 63 in 2.093s (30.09 tok/s)
+hot_stats resident=2301/2301 fixed_cap=1481 hits=12979/26240 (49.46%) fixed_hits=9628 borrowed_hits=3351 pp_hits=654512/1080320 uploads=3107 evictions=806 retire_calls=3 retire_slots=30 retire_ms=38.918
+schedule=copy round=2
+decode fusion=true
+batch=512 CPU expert weight estimate=34.67 MiB/token
+rewind_ms path=vgraph n=2 used=1 ms=2.238
+rewind_ms path=vgraph n=4 used=2 ms=2.428
+rewind_ms path=vgraph n=5 used=4 ms=2.957
+rewind_ms path=vgraph n=3 used=2 ms=2.438
+rewind_ms path=vgraph n=3 used=2 ms=2.440
+rewind_ms path=vgraph n=2 used=1 ms=2.196
+rewind_ms path=vgraph n=4 used=3 ms=2.786
+rewind_ms path=vgraph n=3 used=2 ms=2.433
+rewind_ms path=vgraph n=5 used=4 ms=3.036
+prompt-copy rows=24 attempts=0 accepted=0/0 replay=0
+mtp-blk40 attempts=22 accepted=40/50 (80.0%) rewinds=9 skips=0 draft_ms=5.19/tok warm=458/409 (129.07ms)
+ids=[2, 4545, 5534, 68868, 271, 760, 1510, 3689, 63, 709, 318, 1719, 1510, 331, 1259, 591, 548, 606, 12880, 3689, 548, 38593, 2424, 8, 16545, 430, 279, 4202, 1406, 364, 264, 2972, 3445, 4587, 1228, 31338, 332, 421, 25419, 264, 2136, 436, 10673, 42903, 7620, 27718, 86, 7628, 49869, 16451, 19, 18811, 31789, 539, 4162, 264, 9966, 1452, 1167, 16451, 19, 1558, 321, 12910]
+prompt 1689 in 6.462s (261.36 tok/s); decode 63 in 1.707s (36.90 tok/s)
+hot_stats resident=2321/2321 fixed_cap=1481 hits=12869/23360 (55.09%) fixed_hits=8359 borrowed_hits=4510 pp_hits=339957/540480 uploads=2947 evictions=626 retire_calls=1 retire_slots=10 retire_ms=14.444
+schedule=copy round=2
+decode fusion=true
+batch=512 CPU expert weight estimate=148.15 MiB/token
+rewind_ms path=vgraph n=4 used=3 ms=2.761
+rewind_ms path=vgraph n=5 used=4 ms=3.340
+rewind_ms path=vgraph n=2 used=1 ms=2.573
+rewind_ms path=vgraph n=5 used=4 ms=2.942
+prompt-copy rows=24 attempts=0 accepted=0/0 replay=0
+mtp-blk40 attempts=15 accepted=48/52 (92.3%) rewinds=4 skips=0 draft_ms=5.12/tok warm=94/42 (13.31ms)
+ids=[71093, 12305, 198, 727, 1118, 20974, 1243, 62683, 1104, 1590, 198, 262, 14159, 283, 4535, 198, 262, 364, 509, 303, 274, 25, 198, 285, 14159, 55824, 60, 283, 14159, 652, 7284, 11, 220, 15, 8, 478, 220, 16, 198, 262, 364, 509, 303, 274, 25, 198, 285, 413, 14159, 55824, 60, 606, 220, 16, 25, 198, 309, 460, 509, 198, 262, 460, 2168, 198]
+prompt 43 in 0.602s (71.40 tok/s); decode 63 in 1.680s (37.50 tok/s)
+hot_stats resident=1152/2341 fixed_cap=1481 hits=7664/21440 (35.75%) fixed_hits=7664 borrowed_hits=0 pp_hits=0/13760 uploads=1152 evictions=0 retire_calls=0 retire_slots=0 retire_ms=0.000
+schedule=copy round=2
+decode fusion=true
+batch=512 CPU expert weight estimate=52.15 MiB/token
+prompt-copy rows=24 attempts=3 accepted=50/50 replay=0
+mtp-blk40 attempts=2 accepted=8/8 (100.0%) rewinds=0 skips=0 draft_ms=5.30/tok warm=264/256 (80.26ms)
+ids=[1445, 14856, 1120, 19133, 198, 1445, 51372, 1120, 7683, 1358, 727, 1301, 18408, 5406, 25, 7683, 8, 1411, 1103, 16793, 5491, 198, 262, 1414, 283, 1752, 3989, 4185, 82898, 420, 4609, 12, 23, 871, 198, 262, 460, 498, 1119, 66365, 19352, 363, 364, 3299, 303, 1414, 5121, 363, 413, 3299, 2011, 6918, 25708, 1358, 727, 59987, 52887, 25, 1103, 58, 1757, 1089, 3798, 25]
+prompt 265 in 1.597s (165.90 tok/s); decode 63 in 0.703s (89.58 tok/s)
+hot_stats resident=2331/2331 fixed_cap=1481 hits=3405/4800 (70.94%) fixed_hits=2431 borrowed_hits=974 pp_hits=73248/100160 uploads=2379 evictions=48 retire_calls=0 retire_slots=0 retire_ms=0.000

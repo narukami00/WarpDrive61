@@ -1,0 +1,7 @@
+# How the Worker Handles a Coding Request
+
+Based on the provided source files, here's the end-to-end flow:
+
+## 1. Request Initiation (UI → Server)
+
+The browser UI (`ui/work.js`) sends a POST to `/control/<action>` with a JSON body containing configuration like mode (`

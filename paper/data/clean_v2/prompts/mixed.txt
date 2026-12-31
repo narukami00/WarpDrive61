@@ -1,0 +1,292 @@
+src/worker.rs ---
+//! Private pipe protocol. A request is a length-prefixed UTF-8 prompt with
+//! explicit control tokens. Only the HTTP adapter inserts these boundaries.
+use crate::engine::Engine;
+pub(crate) mod cache;
+use std::{
+    collections::{HashMap, VecDeque},
+    io::{self, BufRead, Write},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc,
+    },
+    time::Instant,
+};
+
+// Both backends share scheduling, cancellation, budget and exact-prefix
+// reuse. Only the backend knows how to advance its persistent state.
+pub trait Backend {
+    type Snapshot;
+    fn snapshot(&self) -> Self::Snapshot;
+    fn restore(&mut self, state: &Self::Snapshot);
+    fn reserve_restore(&mut self, _at: usize) {}
+    fn read_state(&self, _: &mut cache::Stream, _: usize) -> io::Result<Self::Snapshot> {
+        Err(cache::invalid())
+    }
+    fn write_state(&self, _: &mut cache::Stream, _: &Self::Snapshot) -> io::Result<()> {
+        Err(cache::invalid())
+    }
+    fn transfer(&self, _: &mut cache::Stream, _: usize, _: usize, _: bool) -> io::Result<()> {
+        Err(cache::invalid())
+    }
+    fn ctx(&self) -> usize;
+    fn batch(&self) -> usize;
+    fn vocab(&self) -> &crate::token::Tokenizer;
+    fn reset_state(&mut self);
+    fn mpos(&self) -> usize {
+        0
+    }
+    fn ingest(&mut self, ids: &[u32], pos: usize, last: bool) -> u32;
+    fn ingest_mm(
+        &mut self,
+        ids: &[u32],
+        _pos3: &[[i32; 3]],
+        _embds: &[Option<&[f32]>],
+        _mpos_after: usize,
+        pos: usize,
+        last: bool,
+    ) -> u32 {
+        self.ingest(ids, pos, last)
+    }
+    fn begin_reply(&mut self, _pos: usize, _n: usize) {}
+    fn next_token(&mut self, id: u32, pos: usize) -> u32;
+    // Optional greedy blocks. Only the last element is pending ingestion.
+    // All earlier elements must have been committed to the backend.
+    fn prepare_copy(&mut self, _
+server.py ---
+"""Single-GPU loopback server. Python 3.10+, no pip dependencies."""
+
+from collections import OrderedDict
+import argparse
+import codecs
+import json
+import os
+import queue
+import re
+import secrets
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import chat
+import responses
+import runtime
+import prefix_resume
+from workbench import Workbench
+
+ROOT = Path(__file__).resolve().parent
+MODEL = "cyber-tiel"
+KEY = os.getenv("WARP_API_KEY", "")
+LIMIT = 4 << 20
+
+
+class HarnessHistory:
+    """Bounded exact continuations when a CLI omits thinking on text turns."""
+
+    def __init__(self, qwen4=False):
+        self.think = chat.Q4_THINK if qwen4 else chat.THINK
+        self.assistant = chat.Q4_ASSISTANT if qwen4 else chat.ASSISTANT
+        self.entries = OrderedDict()
+
+    def extend(self, prompt):
+        match = max((k for k in self.entries if prompt.startswith(k)), key=len, default=None)
+        if match:
+            self.entries.move_to_end(match)
+            return self.entries[match] + prompt[len(match) :]
+        return prompt
+
+    def remember(self, visible, native, thought, answer):
+        # Prefix includes all tool definitions and messages. A final message
+        # boundary prevents a partial or edited answer from matching.
+        key = (
+            visible.removesuffix(self.think) + self.assistant + answer + chat.END
+        )
+        value = native + thought + "\x01F" + answer + chat.END
+        # A new answer with the same visible prefix can have different
+        # reasoning. Descendants of that old branch are no longer valid.
+        if key in self.entries and self.entries[key] != value:
+            for k in list(self.entries):
+                if k.startswith(key):
+                    del self.entries[k]
+        self.e
+ui/work.js ---
+// The server injects this script only into the top-level local page.
+;(() => {
+ const token='__CONTROL__'
+ const main=document.querySelector('main'),side=document.querySelector('aside')
+ $('toggle').after($('modes'))
+ $('modes').after($('projectBar'))
+ $('status').after($('engineOpen'))
+ side.append($('projects'))
+ main.append($('workApp'))
+ let project=null,mode=false,active=null,waiting=false,tab='files',preview=null,engine=null,enginePending=false
+ let selected=localStorage.warpProject||'',lastRevision=-1,refreshTimer,requestID=0,sessionListKey='',viewID=0
+ const defaults=()=>({mode:'plan',budget:'256',tokens:4096,steps:48,minutes:45,webEntry:'',repair:true,allowed:[],requirements:[]})
+ let config=defaults()
+ let stopping=false
+ const running=()=>!!active
+ const ask=async(action,body={})=>{
+   const res=await fetch('/control/'+action,{method:'POST',headers:{...headers(),'X-Warp-Session':token},body:JSON.stringify(body)})
+   const data=await res.json()
+   if(!res.ok)throw Error(data.error?.message||'Control request failed')
+   return data
+ }
+ function failure(e){
+   if($('engineDialog').open)$('engineError').textContent=e.message
+   else toast(e.message)
+ }
+ function el(tag,text,cls){
+    const node=document.createElement(tag)
+    if(text!==undefined)node.textContent=text
+    if(cls)node.className=cls
+    return node
+ }
+ function button(text,fn){
+   const node=el('button',text);node.onclick=fn;return node
+ }
+ const currentRef=()=>({id:selected,revision:project?.revision})
+ const hidePanel=()=>{viewID++;$('inspector').hidden=true}
+ function switchMode(work){
+   if(work&&busy)return toast('Stop chat generation before opening Work')
+   closeStudio()
+   mode=work
+   document.body.classList.toggle('working',work)
+   $('chatMode').setAttribute('aria-pressed',String(!work))
+   $('workMode').setAttribute('aria-pressed',String(work))
+   sessionStorage.warpMod
+src/worker/cache.rs ---
+//! Local inference checkpoints. Only the latest state in each slot is
+//! published. KV is append-only, so an interrupted save leaves its previous
+//! committed prefix readable. No prompt strings or device pointers on disk.
+use super::{encode_mm, Anchor, Backend, Plan};
+#[cfg(feature = "qwen4")]
+use std::env;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+const SLOTS: usize = 12;
+const MIB: u64 = 1 << 20;
+const HEADER: usize = 128;
+#[cfg(windows)]
+fn room(dir: &Path, extra: u64) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            path: *const u16,
+            available: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    let path: Vec<_> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut n = 0;
+    unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut n,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ) != 0
+            && n >= extra + 2048 * MIB
+    }
+}
+#[cfg(not(windows))]
+fn room(_: &Path, _: u64) -> bool {
+    false
+}
+type Digest = [u8; 32];
+pub fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid prefix checkpoint")
+}
+
+#[cfg(windows)]
+fn hash(bytes: &[u8]) -> io::Result<Digest> {
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptOpenAlgorithmProvider(
+            h: *mut usize,
+            id: *const u16,
+            provider: *const u16,
+            flags: u32,
+        ) -> i32;
+        fn BCryptHash(
+            h: usize,
+            secret: *const u8,
+            n: u32,
+            data: *const u8,
+            len: u32,
+            out: *mut u8,
+            size: u32,
+        ) -> i32;
+ui/work.css ---
+#modes,.workTools,.inspectBar,#projectBar,.engineTitle,.presets,.machineCard{display:flex;align-items:center;gap:6px}
+#modes{background:#0a0e12;border:1px solid var(--line);border-radius:12px;padding:3px;gap:2px;margin-right:10px}
+#modes button,#engineOpen{font-size:13px;padding:7px 12px;gap:6px;font-weight:550;white-space:nowrap}
+#modes button[aria-pressed=true]{background:#233337;color:var(--accent);box-shadow:0 2px 6px #0002}
+#modes svg,#engineOpen svg{width:16px;height:16px}
+#engineOpen{border:1px solid var(--line);font:12px var(--mono)}
+body:not(.working) #projects,body:not(.working) #workApp,
+.working aside>:not(.brand,#projects),.working #feed,.working #dock,.working #hero,.working #prefs,.working #recap{display:none!important}
+#projects,#workMain,#workSession,#inspector{display:flex;flex-direction:column;flex:1;min-height:0;min-width:0}
+#projects .pick{background:#1c2228;border:1px solid #303944;justify-content:start;color:#f4f7fa;font-weight:550;padding:8px 12px}
+#projects .pick span{font-size:18px;color:var(--accent)}
+#playground{font-size:13px;justify-content:start;margin:4px 0 24px;padding-left:15px}
+#sessionList{overflow:auto;margin-top:12px;flex:1}
+#sessionList button{display:block;text-align:left;width:100%;padding:11px 13px}
+#sessionList button>*{display:block;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+#sessionList b{font-weight:550;color:#e3e9ef}
+#sessionList .chosen{background:#1c272b}
+#sessionList .chosen b,#piVersion{color:var(--accent)}
+#sideNote{padding:16px 9px 7px;border-top:1px solid var(--line)}
+#sideNote small,#sessionList small,#projectBar small,dialog label small,#reviewActions small,#fileCount{display:block;margin-top:5px}
+#workApp small,#projects small,#piOptions small,#engineDialog small{font-size:12px;color:var(--muted);line-height:1.5}
+#workApp{display:flex;flex:1;min-height:0;border-top:1px solid #242a
+warp-pi.mjs ---
+// Loaded explicitly by the WarpDrive61 launcher. No npm dependencies.
+import {fileURLToPath} from "node:url";
+import fs from "node:fs";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
+
+const readOnly = new Set(["read", "grep", "find", "ls"]);
+const changes = new Set(["write", "edit"]);
+const stop = reason => ({ block: true, reason, terminate: true });
+
+// Only parse the edited file. Never import the project or run generated code.
+export function syntaxFeedback(file) {
+    const ext = path.extname(file).toLowerCase();
+    const python = ext === ".py" || ext === ".pyi";
+    if (!python && ext !== ".mjs" && ext !== ".cjs") return;
+    const exe = python ? process.env.WARP_PI_PYTHON : process.execPath;
+    if (!exe || !path.isAbsolute(exe) || fs.statSync(file).size > 512 * 1024) return;
+    const args = python ? ["-I", "-S", "-c",
+        "import sys; compile(sys.stdin.buffer.read().decode('utf-8-sig'), '<edited>', 'exec')"]
+        : ["--check", "--input-type=" + (ext === ".mjs" ? "module" : "commonjs")];
+    const check = spawnSync(exe, args, {
+        input: fs.readFileSync(file), encoding: "utf8", timeout: 3000,
+        windowsHide: true, maxBuffer: 65536,
+    });
+    if (check.error || check.status === null) return "Syntax check unavailable.";
+    if (check.status) {
+        const line = check.stderr.match(/(?:<edited>", line |\[stdin\]:)(\d+)/)?.[1];
+        const message = check.stderr.match(/^(?:Syntax|Indentation|Tab|UnicodeDecode)Error: .+$/m)?.[0];
+        return "File saved. Check syntax" + (line ? " at line " + line : "") +
+            ". " + (message || "Parser rejected the file.").slice(0, 200) + " Fix before finishing.";
+    }
+}
+
+// This limits the built-in file tools. It is not a filesystem sandbox.
+export function projectPath(cwd, input, writing) {
+    const root = f
+Explain how the worker handles a coding request.

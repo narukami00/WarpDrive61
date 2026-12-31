@@ -1,0 +1,1157 @@
+[
+  {
+    "step_id": "A0_static_gpu3",
+    "description": "Static 3-layer GPU offload (no HotCache, unfused, no pipeline, no stream)",
+    "gpu_layers": 3,
+    "env": {
+      "WARP_Q4_HOT_MIB": "0",
+      "WARP_Q4_FAST_PP": "0",
+      "WARP_Q4_PIPE_PP": "0",
+      "WARP_Q4_STREAM_PP": "0",
+      "WARP_Q4_FAST_PP_GPU": "0",
+      "WARP_Q4_WIDE": "0",
+      "WARP_Q4_UNFUSED": "1",
+      "WARP_Q4_MTP": "0",
+      "WARP_Q4_SPEC": "0"
+    },
+    "wall_s": 135.36,
+    "load_s": 59.09,
+    "pre_gpu": {
+      "gpu": "Quadro P4000",
+      "vram_used_mib": 709,
+      "vram_total_mib": 8192,
+      "temp_c": 43,
+      "clock_gr_mhz": 139,
+      "clock_mem_mhz": 405
+    },
+    "post_gpu": {
+      "gpu": "Quadro P4000",
+      "vram_used_mib": 699,
+      "vram_total_mib": 8192,
+      "temp_c": 54,
+      "clock_gr_mhz": 1252,
+      "clock_mem_mhz": 2999
+    },
+    "pre_free_ram_gib": 21.38,
+    "exact_greedy_parity": true,
+    "workloads": [
+      {
+        "workload": "mixed",
+        "prompt_tokens": 3376,
+        "prompt_s": 37.027,
+        "pp_tps": 91.18,
+        "decode_tokens": 63,
+        "decode_s": 3.069,
+        "tg_tps": 20.52,
+        "cpu_mib_per_tok": 49.97
+      },
+      {
+        "workload": "source",
+        "prompt_tokens": 1689,
+        "prompt_s": 18.267,
+        "pp_tps": 92.46,
+        "decode_tokens": 63,
+        "decode_s": 3.077,
+        "tg_tps": 20.47,
+        "cpu_mib_per_tok": 48.45
+      },
+      {
+        "workload": "code",
+        "prompt_tokens": 43,
+        "prompt_s": 0.537,
+        "pp_tps": 80.02,
+        "decode_tokens": 63,
+        "decode_s": 3.007,
+        "tg_tps": 20.95,
+        "cpu_mib_per_tok": 137.57
+      },
+      {
+        "workload": "novel",
+        "prompt_tokens": 51,
+        "prompt_s": 0.618,
+        "pp_tps": 82.53,
+        "decode_tokens": 63,
+        "decode_s": 3.037,
+        "tg_tps": 20.75,
+        "cpu_mib_per_tok": 129.72
+      },
+      {
+        "workload": "edit",
+        "prompt_tokens": 265,
+        "prompt_s": 2.942,
+        "pp_tps": 90.08,
+        "decode_tokens": 63,
+        "decode_s": 2.972,
+        "tg_tps": 21.19,
+        "cpu_mib_per_tok": 53.75
+      }
+    ]
+  },
+  {
+    "step_id": "A1_fixed_hot",
+    "description": "+Fused decode, pipelined prefill, single-pass AVX2 & Fixed HotCache",
+    "gpu_layers": 0,
+    "env": {
+      "WARP_Q4_HOT_MIB": "auto",
+      "WARP_Q4_FAST_PP": "1",
+      "WARP_Q4_ELASTIC": "0",
+      "WARP_Q4_PIPE_PP": "1",
+      "WARP_Q4_STREAM_PP": "0",
+      "WARP_Q4_FAST_PP_GPU": "0",
+      "WARP_Q4_MTP": "0",
+      "WARP_Q4_SPEC": "0"
+    },
+    "wall_s": 58.07,
+    "load_s": 10.43,
+    "pre_gpu": {
+      "gpu": "Quadro P4000",
+      "vram_used_mib": 706,
+      "vram_total_mib": 8192,
+      "temp_c": 54,
+      "clock_gr_mhz": 1252,
+      "clock_mem_mhz": 2999
+    },
+    "post_gpu": {
+      "gpu": "Quadro P4000",
+      "vram_used_mib": 667,
+      "vram_total_mib": 8192,
+      "temp_c": 58,
+      "clock_gr_mhz": 1252,
+      "clock_mem_mhz": 2999
+    },
+    "pre_free_ram_gib": 21.39,
+    "exact_greedy_parity": true,
+    "workloads": [
+      {
+        "workload": "mixed",
+        "prompt_tokens": 3376,
+        "prompt_s": 21.54,
+        "pp_tps": 156.73,
+        "decode_tokens": 63,
+        "decode_s": 2.495,
+        "tg_tps": 25.25,
+        "cpu_mib_per_tok": 46.36
+      },
+      {
+        "workload": "source",
+        "prompt_tokens": 1689,
+        "prompt_s": 10.259,
+        "pp_tps": 164.64,
+        "decode_tokens": 63,
+        "decode_s": 2.353,
+        "tg_tps": 26.77,
+        "cpu_mib_per_tok": 43.94
+      },
+      {
+        "workload": "code",
+        "prompt_tokens": 43,
+        "prompt_s": 0.434,
+        "pp_tps": 99.16,
+        "decode_tokens": 63,
+        "decode_s": 2.368,
+        "tg_tps": 26.61,
+        "cpu_mib_per_tok": 112.46
+      },
+      {
+        "workload": "novel",
+        "prompt_tokens": 51,
+        "prompt_s": 0.439,
+        "pp_tps": 116.12,
+        "decode_tokens": 63,
+        "decode_s": 2.253,
+        "tg_tps": 27.97,
+        "cpu_mib_per_tok": 102.38
+      },
+      {
+        "workload": "edit",
+        "prompt_tokens": 265,
+        "prompt_s": 1.636,
+        "pp_tps": 162.02,
+        "decode_tokens": 63,
+        "decode_s": 2.334,
+        "tg_tps": 26.99,
+        "cpu_mib_per_tok": 61.26
+      }
+    ]
+  },
+  {
+    "step_id": "A2_elastic_hot",
+    "description": "+Elastic KV-borrowed HotCache",
+    "gpu_layers": 0,
+    "env": {
+      "WARP_Q4_HOT_MIB": "auto",
+      "WARP_Q4_FAST_PP": "1",
+      "WARP_Q4_ELASTIC": "1",
+      "WARP_Q4_PIPE_PP": "1",
+      "WARP_Q4_STREAM_PP": "0",
+      "WARP_Q4_FAST_PP_GPU": "0",
+      "WARP_Q4_MTP": "0",
+      "WARP_Q4_SPEC": "0"
+    },
+    "wall_s": 55.05,
+    "load_s": 10.35,
+    "pre_gpu": {
+      "gpu": "Quadro P4000",
+      "vram_used_mib": 674,
+      "vram_total_mib": 8192,
+      "temp_c": 58,
+      "clock_gr_mhz": 1252,
+      "clock_mem_mhz": 2999
+    },
+    "post_gpu": {
+      "gpu": "Quadro P4000",
+      "vram_used_mib": 667,
+      "vram_total_mib": 8192,
+      "temp_c": 61,
+      "clock_gr_mhz": 1252,
+      "clock_mem_mhz": 2999
+    },
+    "pre_free_ram_gib": 21.34,
+    "exact_greedy_parity": true,
+    "workloads": [
+      {
+        "workload": "mixed",
+        "prompt_tokens": 3376,
+        "prompt_s": 21.139,
+        "pp_tps": 159.71,
+        "decode_tokens": 63,
+        "decode_s": 2.421,
+        "tg_tps": 26.02,
+        "cpu_mib_per_tok": 45.04
+      },
+      {
+        "workload": "source",
+        "prompt_tokens": 1689,
+        "prompt_s": 8.721,
+        "pp_tps": 193.66,
+        "decode_tokens": 63,
+        "decode_s": 2.235,
+        "tg_tps": 28.19,
+        "cpu_mib_per_tok": 37.96
+      },
+      {
+        "workload": "code",
+        "prompt_tokens": 43,
+        "prompt_s": 0.389,
+        "pp_tps": 110.63,
+        "decode_tokens": 63,
+        "decode_s": 2.244,
+        "tg_tps": 28.08,
+        "cpu_mib_per_tok": 96.89
+      },
+      {
+        "workload": "novel",
+        "prompt_tokens": 51,
+        "prompt_s": 0.395,
+        "pp_tps": 129.25,
+        "decode_tokens": 63,
+        "decode_s": 2.122,
+        "tg_tps": 29.69,
+        "cpu_mib_per_tok": 85.18
+      },
+      {
+        "workload": "edit",
+        "prompt_tokens": 265,
+        "prompt_s": 1.272,
+        "pp_tps": 208.27,
+        "decode_tokens": 63,
+        "decode_s": 2.217,
+        "tg_tps": 28.41,
+        "cpu_mib_per_tok": 51.91
+      }
+    ]
+  },
+  {
+    "step_id": "A3_splitk_dp4a",
+    "description": "+Split-K Pascal DP4A GEMMs (q4_mm8_w4 / exact64_k256)",
+    "gpu_layers": 0,
+    "env": {
+      "WARP_Q4_HOT_MIB": "auto",
+      "WARP_Q4_FAST_PP": "1",
+      "WARP_Q4_ELASTIC": "1",
+      "WARP_Q4_PIPE_PP": "1",
+      "WARP_Q4_STREAM_PP": "0",
+      "WARP_Q4_FAST_PP_GPU": "1",
+      "WARP_Q4_MTP": "0",
+      "WARP_Q4_SPEC": "0"
+    },
+    "wall_s": 59.93,
+    "load_s": 10.32,
+    "pre_gpu": {
+      "gpu": "Quadro P4000",
+      "vram_used_mib": 674,
+      "vram_total_mib": 8192,
+      "temp_c": 61,
+      "clock_gr_mhz": 1252,
+      "clock_mem_mhz": 2999
+    },
+    "post_gpu": {
+      "gpu": "Quadro P4000",
+      "vram_used_mib": 727,
+      "vram_total_mib": 8192,
+      "temp_c": 62,
+      "clock_gr_mhz": 1252,
+      "clock_mem_mhz": 2999
+    },
+    "pre_free_ram_gib": 21.33,
+    "exact_greedy_parity": true,
+    "workloads": [
+      {
+        "workload": "mixed",
+        "prompt_tokens": 3376,
+        "prompt_s": 21.156,
+        "pp_tps": 159.57,
+        "decode_tokens": 63,
+        "decode_s": 2.574,
+        "tg_tps": 24.48,
+        "cpu_mib_per_tok": 45.06
+      },
+      {
+        "workload": "source",
+        "prompt_tokens": 1689,
+        "prompt_s": 12.446,
+        "pp_tps": 135.71,
+        "decode_tokens": 63,
+        "decode_s": 2.449,
+        "tg_tps": 25.72,
+        "cpu_mib_per_tok": 37.97
+      },
+      {
+        "workload": "code",
+        "prompt_tokens": 43,
+        "prompt_s": 0.415,
+        "pp_tps": 103.68,
+        "decode_tokens": 63,
+        "decode_s": 2.357,
+        "tg_tps": 26.72,
+        "cpu_mib_per_tok": 96.67
+      },
+      {
+        "workload": "novel",
+        "prompt_tokens": 51,
+        "prompt_s": 0.387,
+        "pp_tps": 131.73,
+        "decode_tokens": 63,
+        "decode_s": 2.343,
+        "tg_tps": 26.88,
+        "cpu_mib_per_tok": 84.79
+      },
+      {
+        "workload": "edit",
+        "prompt_tokens": 265,
+        "prompt_s": 1.36,
+        "pp_tps": 194.82,
+        "decode_tokens": 63,
+        "decode_s": 2.393,
+        "tg_tps": 26.32,
+        "cpu_mib_per_tok": 51.88
+      }
+    ]
+  },
+  {
+    "step_id": "A4_full_ordinary",
+    "description": "+Balanced 73/27 PCIe expert streaming (Full Ordinary 1-Tok)",
+    "gpu_layers": 0,
+    "env": {
+      "WARP_Q4_HOT_MIB": "auto",
+      "WARP_Q4_FAST_PP": "1",
+      "WARP_Q4_ELASTIC": "1",
+      "WARP_Q4_PIPE_PP": "1",
+      "WARP_Q4_STREAM_PP": "1",
+      "WARP_Q4_FAST_PP_GPU": "1",
+      "WARP_Q4_MTP": "0",
+      "WARP_Q4_SPEC": "0"
+    },
+    "wall_s": 47.28,
+    "load_s": 10.72,
+    "pre_gpu": {
+      "gpu": "Quadro P4000",
+      "vram_used_mib": 727,
+      "vram_total_mib": 8192,
+      "temp_c": 62,
+      "clock_gr_mhz": 1252,
+      "clock_mem_mhz": 2999
+    },
+    "post_gpu": {
+      "gpu": "Quadro P4000",
+      "vram_used_mib": 711,
+      "vram_total_mib": 8192,
+      "temp_c": 62,
+      "clock_gr_mhz": 1252,
+      "clock_mem_mhz": 2999
+    },
+    "pre_free_ram_gib": 21.14,
+    "exact_greedy_parity": true,
+    "workloads": [
+      {
+        "workload": "mixed",
+        "prompt_tokens": 3376,
+        "prompt_s": 13.296,
+        "pp_tps": 253.91,
+        "decode_tokens": 63,
+        "decode_s": 2.456,
+        "tg_tps": 25.65,
+        "cpu_mib_per_tok": 34.48
+      },
+      {
+        "workload": "source",
+        "prompt_tokens": 1689,
+        "prompt_s": 7.794,
+        "pp_tps": 216.7,
+        "decode_tokens": 63,
+        "decode_s": 2.301,
+        "tg_tps": 27.38,
+        "cpu_mib_per_tok": 33.5
+      },
+      {
+        "workload": "code",
+        "prompt_tokens": 43,
+        "prompt_s": 0.357,
+        "pp_tps": 120.41,
+        "decode_tokens": 63,
+        "decode_s": 2.389,
+        "tg_tps": 26.37,
+        "cpu_mib_per_tok": 94.83
+      },
+      {
+        "workload": "novel",
+        "prompt_tokens": 51,
+        "prompt_s": 0.413,
+        "pp_tps": 123.53,
+        "decode_tokens": 63,
+        "decode_s": 2.212,
+        "tg_tps": 28.49,
+        "cpu_mib_per_tok": 84.08
+      },
+      {
+        "workload": "edit",
+        "prompt_tokens": 265,
+        "prompt_s": 1.154,
+        "pp_tps": 229.58,
+        "decode_tokens": 63,
+        "decode_s": 2.34,
+        "tg_tps": 26.92,
+        "cpu_mib_per_tok": 46.57
+      }
+    ]
+  },
+  {
+    "step_id": "D2_spec_raw",
+    "description": "+Speculative blk.40 MTP & Prompt-Copy (no VerifyGraph, full 40L replay rewind, warm=0)",
+    "gpu_layers": 0,
+    "env": {
+      "WARP_Q4_HOT_MIB": "auto",
+      "WARP_Q4_FAST_PP": "1",
+      "WARP_Q4_SPEC": "1",
+      "WARP_Q4_NO_VGRAPH": "1",
+      "WARP_Q4_SLOW_REWIND": "1",
+      "WARP_Q4_MTP_WARM": "0",
+      "WARP_Q4_MTP_OLD_HEAD": "1"
+    },
+    "wall_s": 50.04,
+    "load_s": 13.18,
+    "pre_gpu": {
+      "gpu": "Quadro P4000",
+      "vram_used_mib": 711,
+      "vram_total_mib": 8192,
+      "temp_c": 62,
+      "clock_gr_mhz": 1252,
+      "clock_mem_mhz": 2999
+    },
+    "post_gpu": {
+      "gpu": "Quadro P4000",
+      "vram_used_mib": 571,
+      "vram_total_mib": 8192,
+      "temp_c": 63,
+      "clock_gr_mhz": 1252,
+      "clock_mem_mhz": 2999
+    },
+    "pre_free_ram_gib": 21.15,
+    "exact_greedy_parity": true,
+    "workloads": [
+      {
+        "workload": "mixed",
+        "prompt_tokens": 3376,
+        "prompt_s": 13.459,
+        "pp_tps": 250.83,
+        "decode_tokens": 63,
+        "decode_s": 3.99,
+        "tg_tps": 15.79,
+        "cpu_mib_per_tok": 34.56,
+        "mtp": {
+          "attempts": 31,
+          "accepted": 30,
+          "proposed": 52,
+          "accept_pct": 57.7,
+          "rewinds": 20,
+          "skips": 1,
+          "draft_ms": 5.02,
+          "kv_len": 62,
+          "warmed_tokens": 0,
+          "warm_ms": 0.0
+        },
+        "copy": {
+          "rows": 24,
+          "attempts": 0,
+          "accepted": 0,
+          "proposed": 0,
+          "replays": 0
+        }
+      },
+      {
+        "workload": "source",
+        "prompt_tokens": 1689,
+        "prompt_s": 6.287,
+        "pp_tps": 268.66,
+        "decode_tokens": 63,
+        "decode_s": 3.028,
+        "tg_tps": 20.8,
+        "cpu_mib_per_tok": 34.06,
+        "mtp": {
+          "attempts": 26,
+          "accepted": 35,
+          "proposed": 51,
+          "accept_pct": 68.6,
+          "rewinds": 14,
+          "skips": 1,
+          "draft_ms": 5.12,
+          "kv_len": 62,
+          "warmed_tokens": 0,
+          "warm_ms": 0.0
+        },
+        "copy": {
+          "rows": 24,
+          "attempts": 0,
+          "accepted": 0,
+          "proposed": 0,
+          "replays": 0
+        }
+      },
+      {
+        "workload": "code",
+        "prompt_tokens": 43,
+        "prompt_s": 0.395,
+        "pp_tps": 108.92,
+        "decode_tokens": 63,
+        "decode_s": 2.112,
+        "tg_tps": 29.83,
+        "cpu_mib_per_tok": 95.9,
+        "mtp": {
+          "attempts": 17,
+          "accepted": 46,
+          "proposed": 57,
+          "accept_pct": 80.7,
+          "rewinds": 7,
+          "skips": 0,
+          "draft_ms": 5.1,
+          "kv_len": 63,
+          "warmed_tokens": 0,
+          "warm_ms": 0.0
+        },
+        "copy": {
+          "rows": 24,
+          "attempts": 0,
+          "accepted": 0,
+          "proposed": 0,
+          "replays": 0
+        }
+      },
+      {
+        "workload": "novel",
+        "prompt_tokens": 51,
+        "prompt_s": 0.394,
+        "pp_tps": 129.45,
+        "decode_tokens": 63,
+        "decode_s": 2.62,
+        "tg_tps": 24.05,
+        "cpu_mib_per_tok": 86.58,
+        "mtp": {
+          "attempts": 22,
+          "accepted": 39,
+          "proposed": 59,
+          "accept_pct": 66.1,
+          "rewinds": 13,
+          "skips": 2,
+          "draft_ms": 5.41,
+          "kv_len": 63,
+          "warmed_tokens": 0,
+          "warm_ms": 0.0
+        },
+        "copy": {
+          "rows": 24,
+          "attempts": 0,
+          "accepted": 0,
+          "proposed": 0,
+          "replays": 0
+        }
+      },
+      {
+        "workload": "edit",
+        "prompt_tokens": 265,
+        "prompt_s": 1.268,
+        "pp_tps": 208.91,
+        "decode_tokens": 63,
+        "decode_s": 1.353,
+        "tg_tps": 46.57,
+        "cpu_mib_per_tok": 47.02,
+        "mtp": {
+          "attempts": 4,
+          "accepted": 5,
+          "proposed": 9,
+          "accept_pct": 55.6,
+          "rewinds": 4,
+          "skips": 0,
+          "draft_ms": 5.34,
+          "kv_len": 9,
+          "warmed_tokens": 0,
+          "warm_ms": 0.0
+        },
+        "copy": {
+          "rows": 24,
+          "attempts": 3,
+          "accepted": 51,
+          "proposed": 51,
+          "replays": 0
+        }
+      }
+    ]
+  },
+  {
+    "step_id": "D3_spec_rewind",
+    "description": "+Sub-2ms bit-exact DeltaNet-only rewind (no VerifyGraph, warm=0)",
+    "gpu_layers": 0,
+    "env": {
+      "WARP_Q4_HOT_MIB": "auto",
+      "WARP_Q4_FAST_PP": "1",
+      "WARP_Q4_SPEC": "1",
+      "WARP_Q4_NO_VGRAPH": "1",
+      "WARP_Q4_MTP_WARM": "0",
+      "WARP_Q4_MTP_OLD_HEAD": "1"
+    },
+    "wall_s": 95.13,
+    "load_s": 63.63,
+    "pre_gpu": {
+      "gpu": "Quadro P4000",
+      "vram_used_mib": 571,
+      "vram_total_mib": 8192,
+      "temp_c": 63,
+      "clock_gr_mhz": 1252,
+      "clock_mem_mhz": 2999
+    },
+    "post_gpu": {
+      "gpu": "Quadro P4000",
+      "vram_used_mib": 699,
+      "vram_total_mib": 8192,
+      "temp_c": 58,
+      "clock_gr_mhz": 1252,
+      "clock_mem_mhz": 2999
+    },
+    "pre_free_ram_gib": 21.17,
+    "exact_greedy_parity": true,
+    "workloads": [
+      {
+        "workload": "mixed",
+        "prompt_tokens": 3376,
+        "prompt_s": 12.607,
+        "pp_tps": 267.79,
+        "decode_tokens": 63,
+        "decode_s": 2.699,
+        "tg_tps": 23.34,
+        "cpu_mib_per_tok": 34.56,
+        "mtp": {
+          "attempts": 31,
+          "accepted": 30,
+          "proposed": 52,
+          "accept_pct": 57.7,
+          "rewinds": 20,
+          "skips": 1,
+          "draft_ms": 4.76,
+          "kv_len": 62,
+          "warmed_tokens": 0,
+          "warm_ms": 0.0
+        },
+        "copy": {
+          "rows": 24,
+          "attempts": 0,
+          "accepted": 0,
+          "proposed": 0,
+          "replays": 0
+        }
+      },
+      {
+        "workload": "source",
+        "prompt_tokens": 1689,
+        "prompt_s": 5.781,
+        "pp_tps": 292.16,
+        "decode_tokens": 63,
+        "decode_s": 2.239,
+        "tg_tps": 28.14,
+        "cpu_mib_per_tok": 34.22,
+        "mtp": {
+          "attempts": 26,
+          "accepted": 35,
+          "proposed": 51,
+          "accept_pct": 68.6,
+          "rewinds": 14,
+          "skips": 1,
+          "draft_ms": 4.78,
+          "kv_len": 62,
+          "warmed_tokens": 0,
+          "warm_ms": 0.0
+        },
+        "copy": {
+          "rows": 24,
+          "attempts": 0,
+          "accepted": 0,
+          "proposed": 0,
+          "replays": 0
+        }
+      },
+      {
+        "workload": "code",
+        "prompt_tokens": 43,
+        "prompt_s": 0.367,
+        "pp_tps": 117.07,
+        "decode_tokens": 63,
+        "decode_s": 1.585,
+        "tg_tps": 39.75,
+        "cpu_mib_per_tok": 95.63,
+        "mtp": {
+          "attempts": 17,
+          "accepted": 46,
+          "proposed": 57,
+          "accept_pct": 80.7,
+          "rewinds": 7,
+          "skips": 0,
+          "draft_ms": 5.1,
+          "kv_len": 63,
+          "warmed_tokens": 0,
+          "warm_ms": 0.0
+        },
+        "copy": {
+          "rows": 24,
+          "attempts": 0,
+          "accepted": 0,
+          "proposed": 0,
+          "replays": 0
+        }
+      },
+      {
+        "workload": "novel",
+        "prompt_tokens": 51,
+        "prompt_s": 0.392,
+        "pp_tps": 130.0,
+        "decode_tokens": 63,
+        "decode_s": 1.915,
+        "tg_tps": 32.89,
+        "cpu_mib_per_tok": 86.22,
+        "mtp": {
+          "attempts": 22,
+          "accepted": 39,
+          "proposed": 59,
+          "accept_pct": 66.1,
+          "rewinds": 13,
+          "skips": 2,
+          "draft_ms": 5.26,
+          "kv_len": 63,
+          "warmed_tokens": 0,
+          "warm_ms": 0.0
+        },
+        "copy": {
+          "rows": 24,
+          "attempts": 0,
+          "accepted": 0,
+          "proposed": 0,
+          "replays": 0
+        }
+      },
+      {
+        "workload": "edit",
+        "prompt_tokens": 265,
+        "prompt_s": 1.033,
+        "pp_tps": 256.61,
+        "decode_tokens": 63,
+        "decode_s": 0.995,
+        "tg_tps": 63.3,
+        "cpu_mib_per_tok": 46.93,
+        "mtp": {
+          "attempts": 4,
+          "accepted": 5,
+          "proposed": 9,
+          "accept_pct": 55.6,
+          "rewinds": 4,
+          "skips": 0,
+          "draft_ms": 5.14,
+          "kv_len": 9,
+          "warmed_tokens": 0,
+          "warm_ms": 0.0
+        },
+        "copy": {
+          "rows": 24,
+          "attempts": 3,
+          "accepted": 51,
+          "proposed": 51,
+          "replays": 0
+        }
+      }
+    ]
+  },
+  {
+    "step_id": "D4_spec_vgraph",
+    "description": "+CUDA-graphed VerifyGraph & HOT_V4 (warm=0)",
+    "gpu_layers": 0,
+    "env": {
+      "WARP_Q4_HOT_MIB": "auto",
+      "WARP_Q4_FAST_PP": "1",
+      "WARP_Q4_SPEC": "1",
+      "WARP_Q4_MTP_WARM": "0",
+      "WARP_Q4_HOT_V4": "1"
+    },
+    "wall_s": 93.73,
+    "load_s": 62.87,
+    "pre_gpu": {
+      "gpu": "Quadro P4000",
+      "vram_used_mib": 707,
+      "vram_total_mib": 8192,
+      "temp_c": 58,
+      "clock_gr_mhz": 1252,
+      "clock_mem_mhz": 2999
+    },
+    "post_gpu": {
+      "gpu": "Quadro P4000",
+      "vram_used_mib": 687,
+      "vram_total_mib": 8192,
+      "temp_c": 57,
+      "clock_gr_mhz": 1252,
+      "clock_mem_mhz": 2999
+    },
+    "pre_free_ram_gib": 21.22,
+    "exact_greedy_parity": true,
+    "workloads": [
+      {
+        "workload": "mixed",
+        "prompt_tokens": 3376,
+        "prompt_s": 12.667,
+        "pp_tps": 266.51,
+        "decode_tokens": 63,
+        "decode_s": 2.328,
+        "tg_tps": 27.06,
+        "cpu_mib_per_tok": 34.56,
+        "mtp": {
+          "attempts": 31,
+          "accepted": 30,
+          "proposed": 52,
+          "accept_pct": 57.7,
+          "rewinds": 20,
+          "skips": 1,
+          "draft_ms": 5.16,
+          "kv_len": 62,
+          "warmed_tokens": 0,
+          "warm_ms": 0.0
+        },
+        "copy": {
+          "rows": 24,
+          "attempts": 0,
+          "accepted": 0,
+          "proposed": 0,
+          "replays": 0
+        }
+      },
+      {
+        "workload": "source",
+        "prompt_tokens": 1689,
+        "prompt_s": 6.096,
+        "pp_tps": 277.06,
+        "decode_tokens": 63,
+        "decode_s": 1.925,
+        "tg_tps": 32.72,
+        "cpu_mib_per_tok": 33.55,
+        "mtp": {
+          "attempts": 26,
+          "accepted": 35,
+          "proposed": 51,
+          "accept_pct": 68.6,
+          "rewinds": 14,
+          "skips": 1,
+          "draft_ms": 5.28,
+          "kv_len": 62,
+          "warmed_tokens": 0,
+          "warm_ms": 0.0
+        },
+        "copy": {
+          "rows": 24,
+          "attempts": 0,
+          "accepted": 0,
+          "proposed": 0,
+          "replays": 0
+        }
+      },
+      {
+        "workload": "code",
+        "prompt_tokens": 43,
+        "prompt_s": 0.37,
+        "pp_tps": 116.19,
+        "decode_tokens": 63,
+        "decode_s": 1.529,
+        "tg_tps": 41.22,
+        "cpu_mib_per_tok": 95.85,
+        "mtp": {
+          "attempts": 17,
+          "accepted": 46,
+          "proposed": 57,
+          "accept_pct": 80.7,
+          "rewinds": 7,
+          "skips": 0,
+          "draft_ms": 5.09,
+          "kv_len": 63,
+          "warmed_tokens": 0,
+          "warm_ms": 0.0
+        },
+        "copy": {
+          "rows": 24,
+          "attempts": 0,
+          "accepted": 0,
+          "proposed": 0,
+          "replays": 0
+        }
+      },
+      {
+        "workload": "novel",
+        "prompt_tokens": 51,
+        "prompt_s": 0.392,
+        "pp_tps": 130.22,
+        "decode_tokens": 63,
+        "decode_s": 1.736,
+        "tg_tps": 36.28,
+        "cpu_mib_per_tok": 86.93,
+        "mtp": {
+          "attempts": 22,
+          "accepted": 39,
+          "proposed": 59,
+          "accept_pct": 66.1,
+          "rewinds": 13,
+          "skips": 2,
+          "draft_ms": 5.29,
+          "kv_len": 63,
+          "warmed_tokens": 0,
+          "warm_ms": 0.0
+        },
+        "copy": {
+          "rows": 24,
+          "attempts": 0,
+          "accepted": 0,
+          "proposed": 0,
+          "replays": 0
+        }
+      },
+      {
+        "workload": "edit",
+        "prompt_tokens": 265,
+        "prompt_s": 1.07,
+        "pp_tps": 247.64,
+        "decode_tokens": 63,
+        "decode_s": 0.899,
+        "tg_tps": 70.05,
+        "cpu_mib_per_tok": 46.84,
+        "mtp": {
+          "attempts": 4,
+          "accepted": 5,
+          "proposed": 9,
+          "accept_pct": 55.6,
+          "rewinds": 4,
+          "skips": 0,
+          "draft_ms": 5.17,
+          "kv_len": 9,
+          "warmed_tokens": 0,
+          "warm_ms": 0.0
+        },
+        "copy": {
+          "rows": 24,
+          "attempts": 3,
+          "accepted": 51,
+          "proposed": 51,
+          "replays": 0
+        }
+      }
+    ]
+  },
+  {
+    "step_id": "D5_full_warp61",
+    "description": "+Tail-only CUDA-graphed MTP KV warmup (warm=256) & fused MTP head (Full WarpDrive61)",
+    "gpu_layers": 0,
+    "env": {
+      "WARP_Q4_HOT_MIB": "auto",
+      "WARP_Q4_FAST_PP": "1",
+      "WARP_Q4_SPEC": "1",
+      "WARP_Q4_MTP_WARM": "256",
+      "WARP_Q4_HOT_V4": "1"
+    },
+    "wall_s": 93.56,
+    "load_s": 63.1,
+    "pre_gpu": {
+      "gpu": "Quadro P4000",
+      "vram_used_mib": 687,
+      "vram_total_mib": 8192,
+      "temp_c": 57,
+      "clock_gr_mhz": 1252,
+      "clock_mem_mhz": 2999
+    },
+    "post_gpu": {
+      "gpu": "Quadro P4000",
+      "vram_used_mib": 655,
+      "vram_total_mib": 8192,
+      "temp_c": 55,
+      "clock_gr_mhz": 1252,
+      "clock_mem_mhz": 2999
+    },
+    "pre_free_ram_gib": 21.21,
+    "exact_greedy_parity": true,
+    "workloads": [
+      {
+        "workload": "mixed",
+        "prompt_tokens": 3376,
+        "prompt_s": 12.847,
+        "pp_tps": 262.79,
+        "decode_tokens": 63,
+        "decode_s": 2.24,
+        "tg_tps": 28.12,
+        "cpu_mib_per_tok": 34.56,
+        "mtp": {
+          "attempts": 28,
+          "accepted": 34,
+          "proposed": 53,
+          "accept_pct": 64.2,
+          "rewinds": 16,
+          "skips": 0,
+          "draft_ms": 5.15,
+          "kv_len": 318,
+          "warmed_tokens": 256,
+          "warm_ms": 91.89
+        },
+        "copy": {
+          "rows": 24,
+          "attempts": 0,
+          "accepted": 0,
+          "proposed": 0,
+          "replays": 0
+        }
+      },
+      {
+        "workload": "source",
+        "prompt_tokens": 1689,
+        "prompt_s": 6.002,
+        "pp_tps": 281.42,
+        "decode_tokens": 63,
+        "decode_s": 1.67,
+        "tg_tps": 37.73,
+        "cpu_mib_per_tok": 33.61,
+        "mtp": {
+          "attempts": 22,
+          "accepted": 40,
+          "proposed": 50,
+          "accept_pct": 80.0,
+          "rewinds": 9,
+          "skips": 0,
+          "draft_ms": 5.06,
+          "kv_len": 471,
+          "warmed_tokens": 409,
+          "warm_ms": 128.0
+        },
+        "copy": {
+          "rows": 24,
+          "attempts": 0,
+          "accepted": 0,
+          "proposed": 0,
+          "replays": 0
+        }
+      },
+      {
+        "workload": "code",
+        "prompt_tokens": 43,
+        "prompt_s": 0.375,
+        "pp_tps": 114.6,
+        "decode_tokens": 63,
+        "decode_s": 1.349,
+        "tg_tps": 46.69,
+        "cpu_mib_per_tok": 95.51,
+        "mtp": {
+          "attempts": 15,
+          "accepted": 48,
+          "proposed": 52,
+          "accept_pct": 92.3,
+          "rewinds": 4,
+          "skips": 0,
+          "draft_ms": 5.04,
+          "kv_len": 105,
+          "warmed_tokens": 42,
+          "warm_ms": 13.36
+        },
+        "copy": {
+          "rows": 24,
+          "attempts": 0,
+          "accepted": 0,
+          "proposed": 0,
+          "replays": 0
+        }
+      },
+      {
+        "workload": "novel",
+        "prompt_tokens": 51,
+        "prompt_s": 0.398,
+        "pp_tps": 128.27,
+        "decode_tokens": 63,
+        "decode_s": 1.533,
+        "tg_tps": 41.11,
+        "cpu_mib_per_tok": 86.67,
+        "mtp": {
+          "attempts": 22,
+          "accepted": 41,
+          "proposed": 51,
+          "accept_pct": 80.4,
+          "rewinds": 10,
+          "skips": 0,
+          "draft_ms": 5.07,
+          "kv_len": 113,
+          "warmed_tokens": 50,
+          "warm_ms": 16.02
+        },
+        "copy": {
+          "rows": 24,
+          "attempts": 0,
+          "accepted": 0,
+          "proposed": 0,
+          "replays": 0
+        }
+      },
+      {
+        "workload": "edit",
+        "prompt_tokens": 265,
+        "prompt_s": 1.284,
+        "pp_tps": 206.37,
+        "decode_tokens": 63,
+        "decode_s": 0.774,
+        "tg_tps": 81.41,
+        "cpu_mib_per_tok": 46.85,
+        "mtp": {
+          "attempts": 2,
+          "accepted": 8,
+          "proposed": 8,
+          "accept_pct": 100.0,
+          "rewinds": 0,
+          "skips": 0,
+          "draft_ms": 5.12,
+          "kv_len": 266,
+          "warmed_tokens": 256,
+          "warm_ms": 78.58
+        },
+        "copy": {
+          "rows": 24,
+          "attempts": 3,
+          "accepted": 50,
+          "proposed": 50,
+          "replays": 0
+        }
+      }
+    ]
+  }
+]

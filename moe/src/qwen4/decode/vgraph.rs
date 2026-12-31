@@ -51,12 +51,13 @@ fn proj_small(
     b: u32,
 ) {
     assert_eq!(rows % 4, 0);
-    if b <= 5 && cols == 8192 && matches!(rows, 256 | 260) {
+    if b <= 6 && cols == 8192 && matches!(rows, 256 | 260) {
         let k = match b {
             2 => "q4_hc_down8_t2",
             3 => "q4_hc_down8_t3",
             4 => "q4_hc_down8_t4",
-            _ => "q4_hc_down8_t5",
+            5 => "q4_hc_down8_t5",
+            _ => "q4_hc_down8_t6",
         };
         g.launch(
             k,
@@ -65,12 +66,14 @@ fn proj_small(
             128,
             &mut [weight, packed, dst, rows, b as u64],
         );
-    } else if b <= 5 && rows <= 512 {
+    } else if b <= 7 && rows <= 512 {
         let k = match b {
             2 => "q4_mm8_s2",
             3 => "q4_mm8_s3",
             4 => "q4_mm8_s4",
-            _ => "q4_mm8_s5",
+            5 => "q4_mm8_s5",
+            6 => "q4_mm8_s6",
+            _ => "q4_mm8_s7",
         };
         g.launch(
             k,
@@ -79,12 +82,14 @@ fn proj_small(
             128,
             &mut [weight, packed, dst, cols, rows, b as u64],
         );
-    } else if b <= 5 {
+    } else if b <= 7 {
         let k = match b {
             2 => "q4_mm8_t2",
             3 => "q4_mm8_t3",
             4 => "q4_mm8_t4",
-            _ => "q4_mm8_t5",
+            5 => "q4_mm8_t5",
+            6 => "q4_mm8_t6",
+            _ => "q4_mm8_t7",
         };
         g.launch(
             k,
@@ -197,7 +202,7 @@ impl VerifyGraph {
         } else {
             40
         };
-        let hot_v4 = n <= 5 && std::env::var("WARP_Q4_HOT_V4").as_deref() == Ok("1");
+        let hot_v4 = std::env::var("WARP_Q4_HOT_V4").as_deref() != Ok("0");
 
         let host_pos = r.g.alloc_pinned(8);
         let host_emb = r.g.alloc_pinned(n * 2048 * 4);
@@ -637,6 +642,8 @@ impl VerifyGraph {
             3 => ("q4_copy_head3", 1u32),
             4 => ("q4_copy_head4", 1u32),
             5 => ("q4_copy_head5", 1u32),
+            6 => ("q4_copy_head6", 1u32),
+            7 => ("q4_copy_head7", 1u32),
             _ => ("q4_copy_head4", b.div_ceil(4)),
         };
         r.g.launch(

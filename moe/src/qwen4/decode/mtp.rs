@@ -54,10 +54,51 @@ pub(super) fn warm_plan(
     }
 }
 
-/// Parse `WARP_Q4_MTP_WARM` env var (0 or unset disables warmup; clamped to `cap`).
+/// Pure KV cursor commit rule after drafting `written` rows from `saved_kv`.
+/// Prevents advancing past actually materialized rows on full acceptance
+/// (`accepted_drafts == written`) and resets conservatively across a 2,048 wrap.
+pub(super) fn commit_kv_len(
+    saved_kv: usize,
+    written: usize,
+    wrapped: bool,
+    accepted_drafts: usize,
+    cap: usize,
+) -> usize {
+    if wrapped {
+        return 0;
+    }
+    let desired = saved_kv.saturating_add(accepted_drafts).saturating_add(1);
+    let max_valid = saved_kv.saturating_add(written);
+    desired.min(max_valid).min(cap)
+}
+
+/// Parse `WARP_Q4_MTP_WARM` env var (unset defaults to `DEFAULT_MTP_WARM = 256`; `0` disables; clamped to `cap`).
+pub(super) const DEFAULT_MTP_WARM: usize = 256;
 pub(super) fn parse_warm_n(raw: Option<&str>, cap: usize) -> usize {
-    raw.and_then(|s| s.trim().parse::<usize>().ok())
-        .map_or(0, |v| v.min(cap))
+    match raw {
+        None => DEFAULT_MTP_WARM.min(cap),
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                DEFAULT_MTP_WARM.min(cap)
+            } else {
+                trimmed.parse::<usize>().map_or(0, |v| v.min(cap))
+            }
+        }
+    }
+}
+
+struct WarmGraph {
+    step: usize,
+    uploaded: crate::gpu::Event,
+    host_in: *mut u8,
+}
+
+impl Drop for WarmGraph {
+    fn drop(&mut self) {
+        Gpu::destroy_graph(self.step);
+        Gpu::free_pinned(self.host_in);
+    }
 }
 
 struct MtpGraphs {
@@ -119,6 +160,7 @@ pub(super) struct MtpDrafter {
     logits: u64,
     res: u64,
     graphs: Option<MtpGraphs>,
+    warm_graph: Option<WarmGraph>,
     pub(super) swap_eh: bool,
     pub(super) rope_shift: isize,
     pub(super) thresh: f32,
@@ -134,6 +176,9 @@ pub(super) struct MtpDrafter {
     pub(super) rewinds: usize,
     pub(super) skips: usize,
     draft_us: u128,
+    pre_us: u128,
+    cpu_us: u128,
+    post_us: u128,
 }
 
 impl MtpDrafter {
@@ -275,6 +320,7 @@ impl MtpDrafter {
             logits,
             res,
             graphs: None,
+            warm_graph: None,
             swap_eh,
             rope_shift,
             thresh,
@@ -290,6 +336,9 @@ impl MtpDrafter {
             rewinds: 0,
             skips: 0,
             draft_us: 0,
+            pre_us: 0,
+            cpu_us: 0,
+            post_us: 0,
         })
     }
 
@@ -309,13 +358,73 @@ impl MtpDrafter {
         self.rewinds = 0;
         self.skips = 0;
         self.draft_us = 0;
+        self.pre_us = 0;
+        self.cpu_us = 0;
+        self.post_us = 0;
         self.warm_us = 0;
         self.warmed_tokens = 0;
     }
 
+    fn ensure_warm_graph(&mut self, g: &mut Gpu) {
+        if self.warm_graph.is_some() {
+            return;
+        }
+        let host_in = g.alloc_pinned(2050 * 4);
+        let uploaded = g.event();
+        let w = |key: &str| self.ptrs[&format!("blk.40.{key}")];
+        g.sync();
+        g.begin();
+        g.upload_async_ptr(self.emb, host_in, 2050 * 4);
+        g.record_external(&uploaded);
+        g.launch("rms", 1, 1, 256, &mut [self.emb, w("nextn.enorm.weight"), self.e_norm, 0]);
+        g.launch("q4_stream_norm", 4, 1, 256, &mut [self.prev_stream, w("nextn.hnorm.weight"), self.h_norm]);
+        g.launch(
+            "q4_mv13_eh4",
+            2048 / 16,
+            1,
+            128,
+            &mut [
+                w("nextn.eh_proj.weight"),
+                self.e_norm,
+                self.h_norm,
+                self.streams_40,
+                u64::from(self.swap_eh),
+            ],
+        );
+        g.launch("q4_stream_norm", 4, 1, 256, &mut [self.streams_40, w("hc_attn_norm.weight"), self.xn]);
+        g.launch("q4_mv13", 260u32.div_ceil(16), 1, 128, &mut [w("hc_attn_down_inject.weight"), self.xn, self.low, 8192, 260]);
+        g.launch("q4_hc_low", 1, 1, 256, &mut [self.low, self.act, self.inject]);
+        g.launch("q4_mv13", 8192 / 16, 1, 128, &mut [w("hc_attn_up.weight"), self.act, self.gate, 256, 8192]);
+        g.launch("q4_hc_mix", 8, 1, 256, &mut [self.xn, self.gate, self.norm]);
+        g.launch("q4_mv13", 512 / 16, 1, 128, &mut [w("attn_k.weight"), self.norm, self.k, 2048, 512]);
+        g.launch("q4_mv13", 512 / 16, 1, 128, &mut [w("attn_v.weight"), self.norm, self.v, 2048, 512]);
+        g.launch(
+            "q4_heads_decode",
+            18,
+            1,
+            256,
+            &mut [
+                self.pos,
+                w("attn_q_norm.weight"),
+                w("attn_k_norm.weight"),
+                self.qkv,
+                self.k,
+                self.v,
+                self.temp,
+                self.kv,
+            ],
+        );
+        let step = g.end();
+        self.warm_graph = Some(WarmGraph {
+            step,
+            uploaded,
+            host_in,
+        });
+    }
+
     /// Populate blk.40's dense KV cache on the tail of a prefill chunk using only the
     /// attention K/V projections (skips attn_q, attention read, FFN, CPU experts, and
-    /// 248K vocab head). Mathematically identical to running pre_target K/V write.
+    /// 248K vocab head). Captured as a CUDA graph to eliminate WDDM launch overhead.
     /// No-op when `WARP_Q4_MTP_WARM` is 0 or unset.
     pub(super) fn warm_kv_tail(
         &mut self,
@@ -340,60 +449,38 @@ impl MtpDrafter {
             self.warm_n,
         );
         self.kv_len = base_kv;
-        let w = |key: &str| self.ptrs[&format!("blk.40.{key}")];
-        let mut buf = vec![0f32; 2050];
-        for r in start_r..n {
-            let src_stream = if r == 0 {
-                debug_assert!(use_prev);
-                self.prev_stream
-            } else {
-                streams_base + ((r - 1) * 8192 * 4) as u64
-            };
-            let rp = ((start_mpos + r) as isize + self.rope_shift).max(0) as usize;
-            emb_fn(tokens[r], &mut buf[..2048]);
-            buf[2048] = self.kv_len as f32;
-            buf[2049] = rp as f32;
-            g.floats(self.emb, &buf);
-            g.launch("rms", 1, 1, 256, &mut [self.emb, w("nextn.enorm.weight"), self.e_norm, 0]);
-            g.launch("q4_stream_norm", 4, 1, 256, &mut [src_stream, w("nextn.hnorm.weight"), self.h_norm]);
-            g.launch(
-                "q4_mv13_eh4",
-                2048 / 16,
-                1,
-                128,
-                &mut [
-                    w("nextn.eh_proj.weight"),
-                    self.e_norm,
-                    self.h_norm,
-                    self.streams_40,
-                    u64::from(self.swap_eh),
-                ],
-            );
-            g.launch("q4_stream_norm", 4, 1, 256, &mut [self.streams_40, w("hc_attn_norm.weight"), self.xn]);
-            g.launch("q4_mv13", 260u32.div_ceil(16), 1, 128, &mut [w("hc_attn_down_inject.weight"), self.xn, self.low, 8192, 260]);
-            g.launch("q4_hc_low", 1, 1, 256, &mut [self.low, self.act, self.inject]);
-            g.launch("q4_mv13", 8192 / 16, 1, 128, &mut [w("hc_attn_up.weight"), self.act, self.gate, 256, 8192]);
-            g.launch("q4_hc_mix", 8, 1, 256, &mut [self.xn, self.gate, self.norm]);
-            g.launch("q4_mv13", 512 / 16, 1, 128, &mut [w("attn_k.weight"), self.norm, self.k, 2048, 512]);
-            g.launch("q4_mv13", 512 / 16, 1, 128, &mut [w("attn_v.weight"), self.norm, self.v, 2048, 512]);
-            g.launch(
-                "q4_heads_decode",
-                18,
-                1,
-                256,
-                &mut [
-                    self.pos,
-                    w("attn_q_norm.weight"),
-                    w("attn_k_norm.weight"),
-                    self.qkv,
-                    self.k,
-                    self.v,
-                    self.temp,
-                    self.kv,
-                ],
-            );
-            self.kv_len += 1;
-            self.warmed_tokens += 1;
+        if start_r < n {
+            self.ensure_warm_graph(g);
+            let wg = self.warm_graph.as_ref().unwrap();
+            let mut started = false;
+            for r in start_r..n {
+                if started {
+                    g.sync_event(&wg.uploaded);
+                }
+                if r == 0 {
+                    debug_assert!(use_prev);
+                } else {
+                    g.copy(
+                        self.prev_stream,
+                        streams_base + ((r - 1) * 8192 * 4) as u64,
+                        8192 * 4,
+                    );
+                }
+                let rp = ((start_mpos + r) as isize + self.rope_shift).max(0) as usize;
+                unsafe {
+                    let hin = std::slice::from_raw_parts_mut(wg.host_in.cast::<f32>(), 2050);
+                    emb_fn(tokens[r], &mut hin[..2048]);
+                    hin[2048] = self.kv_len as f32;
+                    hin[2049] = rp as f32;
+                }
+                g.replay(wg.step);
+                started = true;
+                self.kv_len += 1;
+                self.warmed_tokens += 1;
+            }
+            if started {
+                g.sync_event(&wg.uploaded);
+            }
         }
         // Save the last hidden state of this chunk so a small continuation chunk can bridge gap-free.
         g.copy(self.prev_stream, streams_base + ((n - 1) * 8192 * 4) as u64, 8192 * 4);
@@ -403,29 +490,53 @@ impl MtpDrafter {
     }
 
     pub(super) fn report(&self) {
+        let denom = self.proposed.max(1) as f64 * 1000.0;
         let per_draft = if self.proposed > 0 {
-            self.draft_us as f64 / self.proposed as f64 / 1000.0
+            self.draft_us as f64 / denom
         } else {
             0.0
         };
         let warm_ms = self.warm_us as f64 / 1000.0;
-        eprintln!(
-            "mtp-blk40 attempts={} accepted={}/{} ({:.1}%) rewinds={} skips={} draft_ms={:.2}/tok warm={}/{} ({:.2}ms)",
-            self.attempts,
-            self.accepted,
-            self.proposed,
-            if self.proposed > 0 {
-                100.0 * self.accepted as f64 / self.proposed as f64
-            } else {
-                0.0
-            },
-            self.rewinds,
-            self.skips,
-            per_draft,
-            self.kv_len,
-            self.warmed_tokens,
-            warm_ms
-        );
+        if self.pre_us > 0 || self.cpu_us > 0 || self.post_us > 0 {
+            eprintln!(
+                "mtp-blk40 attempts={} accepted={}/{} ({:.1}%) rewinds={} skips={} draft_ms={:.2}/tok (pre={:.2} cpu={:.2} post={:.2}) warm={}/{} ({:.2}ms)",
+                self.attempts,
+                self.accepted,
+                self.proposed,
+                if self.proposed > 0 {
+                    100.0 * self.accepted as f64 / self.proposed as f64
+                } else {
+                    0.0
+                },
+                self.rewinds,
+                self.skips,
+                per_draft,
+                self.pre_us as f64 / denom,
+                self.cpu_us as f64 / denom,
+                self.post_us as f64 / denom,
+                self.kv_len,
+                self.warmed_tokens,
+                warm_ms
+            );
+        } else {
+            eprintln!(
+                "mtp-blk40 attempts={} accepted={}/{} ({:.1}%) rewinds={} skips={} draft_ms={:.2}/tok warm={}/{} ({:.2}ms)",
+                self.attempts,
+                self.accepted,
+                self.proposed,
+                if self.proposed > 0 {
+                    100.0 * self.accepted as f64 / self.proposed as f64
+                } else {
+                    0.0
+                },
+                self.rewinds,
+                self.skips,
+                per_draft,
+                self.kv_len,
+                self.warmed_tokens,
+                warm_ms
+            );
+        }
     }
 
     fn ensure_graphs(&mut self, g: &mut Gpu, target_streams: u64, vocab: u64) {
@@ -527,8 +638,13 @@ impl MtpDrafter {
         g.launch("q4_hc_low", 1, 1, 256, &mut [self.low, self.act, 0]);
         g.launch("q4_mv13", 8192 / 16, 1, 128, &mut [w("nextn.hc_head_up.weight"), self.act, self.gate, 256, 8192]);
         g.launch("q4_hc_mix", 8, 1, 256, &mut [self.xn, self.gate, self.norm]);
-        g.launch("q4_six_head_v2", 248320 / 8, 1, 256, &mut [vocab, self.norm, self.logits, HEAD_BLOCKS as u64]);
-        g.launch("q4_argmax_prob", 1, 1, 1024, &mut [self.logits, self.res, 248320]);
+        if std::env::var("WARP_Q4_MTP_OLD_HEAD").as_deref() == Ok("1") {
+            g.launch("q4_six_head_v2", 248320 / 8, 1, 256, &mut [vocab, self.norm, self.logits, HEAD_BLOCKS as u64]);
+            g.launch("q4_argmax_prob", 1, 1, 1024, &mut [self.logits, self.res, 248320]);
+        } else {
+            g.launch("q4_six_head_mtp", 248320 / 8, 1, 256, &mut [vocab, self.norm, self.logits, HEAD_BLOCKS as u64]);
+            g.launch("q4_mtp_merge", 1, 1, 1024, &mut [self.logits, self.res, (248320 / 8) as u64]);
+        }
         g.capture_dtoh_ptr(host_res, self.res, 8);
         let post = g.end();
 
@@ -556,19 +672,23 @@ impl MtpDrafter {
         current_tok: u32,
         start_pos: usize,
         k: usize,
-    ) -> (Vec<u32>, usize) {
+    ) -> (Vec<u32>, usize, usize, bool) {
         self.ensure_graphs(g, target_streams, vocab);
         self.warm_just_filled = false;
         let t0 = Instant::now();
         let saved_kv = self.kv_len;
+        let mut written = 0usize;
+        let mut wrapped = false;
         let mut drafts = Vec::with_capacity(k);
         let mut tok = current_tok;
         let mut cpu_out = [0f32; 2052];
         let mut cum_p = 1.0f32;
+        let timed = std::env::var_os("WARP_Q4_STAGE_TIMES").is_some();
         let gr = self.graphs.as_ref().unwrap();
         for step in 0..k {
             if self.kv_len >= MTP_KV_CAP {
                 self.kv_len = 0;
+                wrapped = true;
             }
             let rp = ((start_pos + step) as isize + self.rope_shift).max(0) as usize;
             unsafe {
@@ -577,8 +697,13 @@ impl MtpDrafter {
                 hin[2048] = self.kv_len as f32;
                 hin[2049] = rp as f32;
             }
+            let tp = timed.then(Instant::now);
             g.replay(if step == 0 { gr.pre_target } else { gr.pre_self });
             g.sync_event(&gr.ready);
+            if let Some(t) = tp {
+                self.pre_us += t.elapsed().as_micros();
+            }
+            let tc = timed.then(Instant::now);
             let routed = unsafe { &*(gr.host_routed.cast::<[f32; 2064]>()) };
             pool.eval(self.experts, routed, &mut cpu_out);
             unsafe {
@@ -588,9 +713,17 @@ impl MtpDrafter {
                     2048 * 4,
                 );
             }
+            if let Some(t) = tc {
+                self.cpu_us += t.elapsed().as_micros();
+            }
+            let tq = timed.then(Instant::now);
             g.replay(gr.post);
             g.sync();
+            if let Some(t) = tq {
+                self.post_us += t.elapsed().as_micros();
+            }
             self.kv_len += 1;
+            written += 1;
             let res = unsafe { std::slice::from_raw_parts(gr.host_res.cast::<f32>(), 2) };
             let next_id = res[0] as u32;
             let p_max = res[1];
@@ -610,11 +743,17 @@ impl MtpDrafter {
             }
         }
         self.draft_us += t0.elapsed().as_micros();
-        (drafts, saved_kv)
+        (drafts, saved_kv, written, wrapped)
     }
 
-    pub(super) fn commit(&mut self, saved_kv: usize, accepted_drafts: usize) {
-        self.kv_len = (saved_kv + accepted_drafts + 1).min(MTP_KV_CAP);
+    pub(super) fn commit(
+        &mut self,
+        saved_kv: usize,
+        written: usize,
+        wrapped: bool,
+        accepted_drafts: usize,
+    ) {
+        self.kv_len = commit_kv_len(saved_kv, written, wrapped, accepted_drafts, MTP_KV_CAP);
     }
 }
 
@@ -628,7 +767,7 @@ impl Runner {
         let vocab = self.device["output.weight"];
         let emb_off = self.weights.tensors["token_embd.weight"].offset as usize;
         let raw = self.weights.body.bytes();
-        let (drafts, saved_kv) = mtp.draft_k(
+        let (drafts, saved_kv, written, wrapped) = mtp.draft_k(
             &mut self.g,
             &self.pool,
             vocab,
@@ -657,7 +796,7 @@ impl Runner {
             if predictions.len() < inputs.len() {
                 m.rewinds += 1;
             }
-            m.commit(saved_kv, acc);
+            m.commit(saved_kv, written, wrapped, acc);
         }
         predictions
     }
@@ -668,9 +807,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mtp_commit_cursor_bounds_and_wrap() {
+        // Partial acceptance advances by accepted + 1 within written rows.
+        assert_eq!(commit_kv_len(100, 4, false, 0, 2048), 101);
+        assert_eq!(commit_kv_len(100, 4, false, 2, 2048), 103);
+        assert_eq!(commit_kv_len(100, 4, false, 3, 2048), 104);
+        // Full acceptance (4/4) MUST NOT advance past the 4 actually written rows!
+        assert_eq!(commit_kv_len(100, 4, false, 4, 2048), 104);
+        // Crossing the 2048 wrap boundary resets conservatively to 0 (no stale gap).
+        assert_eq!(commit_kv_len(2046, 4, true, 4, 2048), 0);
+        assert_eq!(commit_kv_len(2047, 2, true, 1, 2048), 0);
+        assert_eq!(commit_kv_len(2048, 1, true, 0, 2048), 0);
+    }
+
+    #[test]
     fn mtp_warm_parse_bounds() {
-        assert_eq!(parse_warm_n(None, 2048), 0);
-        assert_eq!(parse_warm_n(Some(""), 2048), 0);
+        assert_eq!(parse_warm_n(None, 2048), DEFAULT_MTP_WARM);
+        assert_eq!(parse_warm_n(Some(""), 2048), DEFAULT_MTP_WARM);
         assert_eq!(parse_warm_n(Some("0"), 2048), 0);
         assert_eq!(parse_warm_n(Some("bad"), 2048), 0);
         assert_eq!(parse_warm_n(Some("64"), 2048), 64);

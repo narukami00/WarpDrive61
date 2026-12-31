@@ -1,0 +1,3 @@
+# Main Function Explanation
+
+The `__main__` block serves as the entry point for a **smoke-testing harness** that validates a local LLM inference binary (`warp-qwen4.exe`) by running a set of prompts through it and checking that the output is correct, deterministic, and matches a known reference

@@ -1,0 +1,26 @@
+# Main Function Explanation
+
+The `main` function (the `if __name__ == "__main__"` block) serves as the entry point for a **smoke test harness** that validates a local LLM inference binary (`warp-qwen4.exe`) by running a quantized Qwen4 model and checking
+```python
+def first_non_repeating(s):
+    counts = {}
+    for ch in s:
+        counts[ch] = counts.get(ch, 0) + 1
+    for ch in s:
+        if counts[ch] == 1:
+            return ch
+    return None
+
+```python
+from collections import deque
+
+
+def bfs_distances(graph, source):
+    """Return shortest-path distances (in edges) from source in a directed graph.
+
+    Args:
+        graph: dict mapping node -> list of successor nodes.
+        source: the starting node.
+
+    Returns:
+       

@@ -1,0 +1,54 @@
+Qwen4 greedy Ã‚Â· 72386 prompt tokens
+Quadro P4000 sm_61 (14 SMs)
+Q6_K head layout: six-bit tiled
+Qwen4: 40 CPU and 0 GPU expert layers; 2324 MiB device weights, 7218 MiB available
+Device weights ready. 4892 MiB free
+Available RAM below preload target. Warming up to 19152 MiB and loading other experts on demand.
+Reading 19152 MiB of CPU weights into the Windows file cache
+Read 2176 MiB
+Read 4336 MiB
+Read 6496 MiB
+Read 8656 MiB
+Read 10816 MiB
+Read 12976 MiB
+Read 15088 MiB
+Read 17200 MiB
+mem_log event=after_dense free_mib=4892
+mem_log event=after_kv_sparse_state free_mib=3136
+mem_log event=after_workspace free_mib=2848
+Qwen4 blk.40 NextN/MTP loaded (48 MiB VRAM, kv=2048, swap_eh=false, rope_shift=0, thresh=0.78, warm=256)
+mem_log event=after_mtp free_mib=2798
+Qwen4 hot-expert cache: 1481 full-expert slots (2684 MiB VRAM, layers 0..40, max_up=32, evict_up=8, burst=128, admit=2)
+mem_log event=after_hotcache free_mib=53
+mem_log event=after_graphs free_mib=53
+Loaded in 62.56s
+schedule=copy round=0
+decode fusion=true
+batch=512 CPU expert weight estimate=24.24 MiB/token
+mem_log event=after_vgraph_capture n=3 free_mib=79
+rewind_ms path=vgraph n=3 used=2 ms=2.693
+mem_log event=after_vgraph_capture n=5 free_mib=21
+rewind_ms path=vgraph n=5 used=1 ms=2.209
+rewind_ms path=vgraph n=3 used=2 ms=2.439
+rewind_ms path=vgraph n=5 used=3 ms=2.690
+mem_log event=after_vgraph_capture n=4 free_mib=11
+rewind_ms path=vgraph n=4 used=3 ms=2.758
+mem_log event=after_vgraph_capture n=2 free_mib=39
+rewind_ms path=vgraph n=2 used=1 ms=2.271
+rewind_ms path=vgraph n=4 used=3 ms=2.671
+rewind_ms path=vgraph n=5 used=4 ms=2.998
+rewind_ms path=vgraph n=5 used=4 ms=2.968
+rewind_ms path=vgraph n=3 used=1 ms=2.203
+rewind_ms path=vgraph n=3 used=2 ms=2.436
+rewind_ms path=vgraph n=5 used=4 ms=2.969
+rewind_ms path=vgraph n=3 used=1 ms=2.259
+rewind_ms path=vgraph n=4 used=3 ms=2.676
+rewind_ms path=vgraph n=2 used=1 ms=2.253
+rewind_ms path=vgraph n=3 used=2 ms=2.457
+rewind_ms path=vgraph n=3 used=2 ms=2.531
+rewind_ms path=vgraph n=3 used=2 ms=2.442
+prompt-copy rows=24 attempts=0 accepted=0/0 replay=0
+mtp-blk40 attempts=31 accepted=63/87 (72.4%) rewinds=18 skips=0 draft_ms=5.35/tok warm=532/450 (154.29ms)
+ids=[14778, 24674, 435, 271, 4277, 271, 71093, 12305, 198, 727, 1118, 20974, 1243, 62683, 8959, 1104, 1590, 198, 262, 494, 14856, 1120, 19133, 198, 262, 14159, 283, 19133, 1104, 8, 198, 262, 364, 1122, 303, 274, 25, 198, 285, 413, 14159, 89506, 60, 606, 220, 16, 25, 198, 309, 460, 1122, 198, 262, 460, 2168, 198, 71093, 271, 332, 67407, 314, 854, 22373, 64700, 271, 12, 2972, 46, 1393, 8, 854, 332, 1892, 1332, 307, 369, 279, 2984, 314, 279, 886, 13, 1165, 1236, 799, 1440, 310, 1870, 279, 3542, 11304, 1698, 318, 46, 1393, 5553, 1179]
+prompt 72386 in 245.280s (295.12 tok/s); decode 96 in 3.455s (27.79 tok/s)
+hot_stats resident=1561/1561 fixed_cap=1481 hits=9880/38400 (25.73%) fixed_hits=9440 borrowed_hits=440 pp_hits=18636165/23163520 uploads=6489 evictions=4928 retire_calls=77 retire_slots=770 retire_ms=512.501

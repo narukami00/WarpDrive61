@@ -1,0 +1,1 @@
+Write a compact Python function for breadth-first distances in a directed graph. Include a test with an unreachable node and a cycle. Code only.

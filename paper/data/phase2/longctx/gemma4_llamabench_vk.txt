@@ -1,0 +1,12 @@
+load_backend: loaded RPC backend from C:\Users\Rafsan Riasat\.lmstudio\llamacpp-runtime\bin-vulkan\ggml-rpc.dll
+ggml_vulkan: Found 2 Vulkan devices:
+ggml_vulkan: 0 = Quadro P4000 (NVIDIA) | uma: 0 | rebar: 0 | fp16: 0 | bf16: 0 | fp4: 0 | warp size: 32 | shared memory: 49152 | int dot: 1 | matrix cores: none
+ggml_vulkan: 1 = Intel(R) HD Graphics 630 (Intel Corporation) | uma: 1 | rebar: 1 | fp16: 1 | bf16: 0 | fp4: 0 | warp size: 32 | shared memory: 32768 | int dot: 0 | matrix cores: none
+load_backend: loaded Vulkan backend from C:\Users\Rafsan Riasat\.lmstudio\llamacpp-runtime\bin-vulkan\ggml-vulkan.dll
+load_backend: loaded CPU backend from C:\Users\Rafsan Riasat\.lmstudio\llamacpp-runtime\bin-vulkan\ggml-cpu-haswell.dll
+| model                          |       size |     params | backend    | ngl | threads |  fa | dev          |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | ------: | --: | ------------ | --------------: | -------------------: |
+| gemma4 E4B Q4_K - Medium       |   4.95 GiB |     7.52 B | Vulkan     |  99 |       8 |   1 | Vulkan0      |           pp512 |        430.58 ± 0.88 |
+| gemma4 E4B Q4_K - Medium       |   4.95 GiB |     7.52 B | Vulkan     |  99 |       8 |   1 | Vulkan0      |            tg64 |         31.29 ± 0.13 |
+
+build: 88405c1af (13171)

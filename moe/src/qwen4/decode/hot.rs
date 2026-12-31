@@ -75,11 +75,16 @@ pub(super) struct HotCache {
     // Per-run profile counters
     pub(super) hits: u64,
     pub(super) misses: u64,
+    pub(super) fixed_hits: u64,
+    pub(super) borrowed_hits: u64,
     pub(super) prefill_hits: u64,
     pub(super) prefill_routes: u64,
     pub(super) zero_miss_layers: u64,
     pub(super) uploads: u64,
     pub(super) evictions: u64,
+    pub(super) retire_calls: u64,
+    pub(super) retire_slots: u64,
+    pub(super) retire_us: u64,
 }
 
 impl HotCache {
@@ -199,11 +204,16 @@ impl HotCache {
             worker: Some(worker),
             hits: 0,
             misses: 0,
+            fixed_hits: 0,
+            borrowed_hits: 0,
             prefill_hits: 0,
             prefill_routes: 0,
             zero_miss_layers: 0,
             uploads: 0,
             evictions: 0,
+            retire_calls: 0,
+            retire_slots: 0,
+            retire_us: 0,
         })
     }
 
@@ -264,13 +274,16 @@ impl HotCache {
             return;
         }
         if self.next_free > cap {
+            let t0 = std::time::Instant::now();
             g.sync();
             self.drain(g);
+            let mut retired = 0u64;
             for slot in cap..self.next_free {
                 debug_assert!(!self.slot_in_flight[slot]);
                 if let Some(key) = self.slot_owner[slot].take() {
                     self.present[key] = 0;
                     self.evictions += 1;
+                    retired += 1;
                 }
             }
             self.next_free = cap;
@@ -278,6 +291,9 @@ impl HotCache {
                 std::slice::from_raw_parts(self.present.as_ptr().cast::<u8>(), TOTAL_KEYS * 8)
             };
             g.upload(self.device_table, bytes);
+            self.retire_calls += 1;
+            self.retire_slots += retired;
+            self.retire_us += t0.elapsed().as_micros() as u64;
         }
         self.clock %= cap;
         self.cap = cap;
@@ -308,11 +324,20 @@ impl HotCache {
     pub(super) fn reset_stats(&mut self) {
         self.hits = 0;
         self.misses = 0;
+        self.fixed_hits = 0;
+        self.borrowed_hits = 0;
         self.prefill_hits = 0;
         self.prefill_routes = 0;
         self.zero_miss_layers = 0;
         self.uploads = 0;
         self.evictions = 0;
+        self.retire_calls = 0;
+        self.retire_slots = 0;
+        self.retire_us = 0;
+    }
+
+    pub(super) fn fixed_cap(&self) -> usize {
+        self.fixed
     }
 
     #[inline(always)]
@@ -331,6 +356,7 @@ impl HotCache {
         }
         let base = layer * 256;
         let step = self.step;
+        let fixed_end = self.pool_base + (self.fixed * SLOT_BYTES) as u64;
         let mut miss_mask = 0u8;
         for h in 0..8 {
             let id = routed[2048 + h] as usize;
@@ -338,8 +364,14 @@ impl HotCache {
             self.freq[key] = self.freq[key].saturating_add(1);
             self.last_seen[key] = step;
             self.used_step[key] = step;
-            if self.present[key] != 0 {
+            let ptr = self.present[key];
+            if ptr != 0 {
                 self.hits += 1;
+                if ptr >= self.pool_base && ptr < fixed_end {
+                    self.fixed_hits += 1;
+                } else {
+                    self.borrowed_hits += 1;
+                }
             } else {
                 self.misses += 1;
                 miss_mask |= 1 << h;
@@ -360,14 +392,21 @@ impl HotCache {
         }
         let base = layer * 256;
         let step = self.step;
+        let fixed_end = self.pool_base + (self.fixed * SLOT_BYTES) as u64;
         for row in selected.as_chunks::<16>().0 {
             for h in 0..8 {
                 let key = base + row[h] as usize;
                 self.freq[key] = self.freq[key].saturating_add(1);
                 self.last_seen[key] = step;
                 self.used_step[key] = step;
-                if self.present[key] != 0 {
+                let ptr = self.present[key];
+                if ptr != 0 {
                     self.hits += 1;
+                    if ptr >= self.pool_base && ptr < fixed_end {
+                        self.fixed_hits += 1;
+                    } else {
+                        self.borrowed_hits += 1;
+                    }
                 } else {
                     self.misses += 1;
                     if self.freq[key] >= self.min_admit {
@@ -421,7 +460,12 @@ impl HotCache {
     /// and decay at the exact token cadence of 1-token decode.
     pub(super) fn pump_verify_uploads(&mut self, g: &Gpu, experts: &[[Tensor; 3]], committed: usize) {
         let prev_step = self.step;
-        let fill = self.burst_uploads.min(128);
+        let fill = std::env::var("WARP_Q4_VERIFY_FILL")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| self.burst_uploads.min(128))
+            .min(512);
         self.schedule(g, experts, true, fill);
         let extra = committed.saturating_sub(1) as u32;
         if extra > 0 {

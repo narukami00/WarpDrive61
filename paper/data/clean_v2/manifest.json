@@ -1,0 +1,81 @@
+{
+  "timestamp": "2026-12-31T19:19:12+0600",
+  "git_head": "09e4761ca530569c2e8df02aecce024bcc390915",
+  "os": "Windows-10-10.0.19045-SP0",
+  "cuda_specs": {
+    "sm_major": 6,
+    "sm_minor": 1,
+    "sm_count": 14,
+    "mem_clock_khz": 3003000,
+    "bus_width_bits": 256,
+    "core_clock_khz": 1227500,
+    "l2_cache_bytes": 2097152,
+    "theoretical_gddr5_gb_s": 192.192
+  },
+  "nvidia_smi": "Quadro P4000, 582.99, 3, 16, 3003 MHz, 1252 MHz",
+  "binaries": {
+    "warp_qwen4": {
+      "path": "moe\\target\\release\\warp-qwen4.exe",
+      "sha256": "c20bc19be6a49a481ac06b27da4542e1e24cf7ee49ce8c7be856d6db13d60731"
+    },
+    "llama_server_cuda": {
+      "path": "<LLAMA_CUDA_BIN>/llama-server.exe",
+      "sha256": "8f3d4c007ce18d85ceb1258030510c4270a4a6d4cc6273a29ac348d4a580f9a9"
+    }
+  },
+  "gguf_audit": {
+    "files_bytes": {
+      "Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf": 22655508576,
+      "Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf": 11520258240
+    },
+    "total_disk_bytes": 34175766816,
+    "total_disk_gib": 31.82866,
+    "tensor_count": 912,
+    "total_elements": 56376690560,
+    "routed_40l_bytes": 19327352832,
+    "routed_40l_gib": 18.0,
+    "expert_l0_l7_bytes": 1835008,
+    "expert_l8_l39_bytes": 1900544,
+    "output_weight_bytes": 417177600,
+    "output_weight_mib": 397.852,
+    "blk40_dense_count": 27,
+    "blk40_dense_bytes": 40238080,
+    "blk40_dense_mib": 38.374,
+    "blk40_exps_bytes": 553648128,
+    "blk40_exps_mib": 528.0
+  },
+  "prompts": {
+    "mixed": {
+      "path": "paper\\data\\clean_v2\\prompts\\mixed.txt",
+      "bytes": 11454,
+      "sha256": "3440cec91c67f78f3fd4cec6b1dda3a780fb637939a760dd89cd2b75e105a975"
+    },
+    "source": {
+      "path": "paper\\data\\clean_v2\\prompts\\source.txt",
+      "bytes": 4855,
+      "sha256": "6a138c2cdbfddd95888274fad098b58995c3041d889facfc75d671ddc09024ae"
+    },
+    "code": {
+      "path": "paper\\data\\clean_v2\\prompts\\code.txt",
+      "bytes": 101,
+      "sha256": "0bb171a0f151fe8a074c9be0ab8d16e79d001490e3c0ede2febbd080644c3f84"
+    },
+    "novel": {
+      "path": "paper\\data\\clean_v2\\prompts\\novel.txt",
+      "bytes": 144,
+      "sha256": "6c5d98ea8045f3b280aee37c312914f46f97d2ebd7b05298c5ba911b2413718e"
+    },
+    "edit": {
+      "path": "paper\\data\\clean_v2\\prompts\\edit.txt",
+      "bytes": 898,
+      "sha256": "29913cd743cf2d3a771ec1421889b1c502386b227531a66f7d29edfdf3c6dfb3"
+    },
+    "needle50k": {
+      "path": "paper\\data\\clean_v2\\prompts\\needle50k.txt",
+      "bytes": 217749,
+      "sha256": "a7fce05e98f59ee88d33490e38d2a0df73f19b70714bc0f54360a707fa30a745",
+      "seed": 709,
+      "lines": 2776
+    }
+  }
+}

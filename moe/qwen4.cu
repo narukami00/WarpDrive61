@@ -131,6 +131,9 @@ K q4_hc_down8_t4(const int4* __restrict__ w,const int4* __restrict__ x,float* __
 K q4_hc_down8_t5(const int4* __restrict__ w,const int4* __restrict__ x,float* __restrict__ y,int m,int count){
     q4_hc_down8_rows_impl<5>(w,x,y,m,count);
 }
+K q4_hc_down8_t6(const int4* __restrict__ w,const int4* __restrict__ x,float* __restrict__ y,int m,int count){
+    q4_hc_down8_rows_impl<6>(w,x,y,m,count);
+}
 
 // For the narrow 8192 -> 260/256 hyper-connection, mv8 has barely
 // one CTA per SM. Compute the integer products with a warp per row,
@@ -678,6 +681,14 @@ K q4_mm8(const int4* __restrict__ w,const int4* __restrict__ x,
          float* out,int n,int m,int count){
     q4_mm8_impl<8>(w,x,out,n,m,count);
 }
+K q4_mm8_t7(const int4* __restrict__ w,const int4* __restrict__ x,
+            float* out,int n,int m,int count){
+    q4_mm8_impl<7>(w,x,out,n,m,count);
+}
+K q4_mm8_t6(const int4* __restrict__ w,const int4* __restrict__ x,
+            float* out,int n,int m,int count){
+    q4_mm8_impl<6>(w,x,out,n,m,count);
+}
 K q4_mm8_t5(const int4* __restrict__ w,const int4* __restrict__ x,
             float* out,int n,int m,int count){
     q4_mm8_impl<5>(w,x,out,n,m,count);
@@ -726,6 +737,14 @@ D void q4_mm8_narrow_impl(const int4* __restrict__ w,const int4* __restrict__ x,
         for(int i=4;i;i/=2)v[j]+=__shfl_xor_sync(FULL,v[j],i,8);
         if(!l && first+j<count)out[(first+j)*m+row]=v[j];
     }
+}
+K q4_mm8_s7(const int4* __restrict__ w,const int4* __restrict__ x,
+            float* out,int n,int m,int count){
+    q4_mm8_narrow_impl<7>(w,x,out,n,m,count);
+}
+K q4_mm8_s6(const int4* __restrict__ w,const int4* __restrict__ x,
+            float* out,int n,int m,int count){
+    q4_mm8_narrow_impl<6>(w,x,out,n,m,count);
 }
 K q4_mm8_s5(const int4* __restrict__ w,const int4* __restrict__ x,
             float* out,int n,int m,int count){
@@ -1707,6 +1726,103 @@ K q4_copy_head4(const u8* tiled,const float* x,float* out,int blocks,int count){
 }
 K q4_copy_head5(const u8* tiled,const float* x,float* out,int blocks,int count){
     q4_tiled_heads<5>(tiled,x,out,blocks,count);
+}
+K q4_copy_head6(const u8* tiled,const float* x,float* out,int blocks,int count){
+    q4_tiled_heads<6>(tiled,x,out,blocks,count);
+}
+K q4_copy_head7(const u8* tiled,const float* x,float* out,int blocks,int count){
+    q4_tiled_heads<7>(tiled,x,out,blocks,count);
+}
+// Fused blk.40 MTP head + per-block (max, argmax_id, exp_sum) reduction.
+// Eliminates writing 1 MiB of FP32 logits and reading 2 MiB back on 1 SM;
+// writes only 31,040 * 3 floats (363 KiB) and parallelizes all 248K expf across 14 SMs.
+K q4_six_head_mtp(const u8* __restrict__ tiled,const float* __restrict__ x,float* __restrict__ partial,int blocks){
+    __shared__ float xs[256];
+    __shared__ float sh_val[8];
+    int row=B*8+T/32;
+    int r0=row*8;
+    int tile=r0/HEAD_TILE;
+    int loc0=r0%HEAD_TILE;
+    int tlen=min(HEAD_TILE,blocks-tile*HEAD_TILE);
+    const u8* base=tiled+(size_t)tile*HEAD_TILE*210;
+    const unsigned* p_lo=(const unsigned*)base;
+    const u16* p_hi=(const u16*)(base+tlen*128);
+    const int2* p_sc=(const int2*)(base+tlen*192);
+    const u16* p_d=(const u16*)(base+tlen*208);
+    float v=0.f;
+    #pragma unroll 1
+    for(int b=0;b<8;b++){
+        xs[T]=__ldg(x+b*256+T);
+        __syncthreads();
+        int loc=loc0+b;
+        unsigned a=__ldg(p_lo+loc*32+W);
+        unsigned hi=__ldg(p_hi+loc*32+W);
+        unsigned tail=(hi<<2)|(a>>30);
+        int2 sc=__ldg(p_sc+2*loc+W/16);
+        float d=fp(__ldg(p_d+loc));
+        #pragma unroll
+        for(int j=0;j<8;j++){
+            unsigned bits=j<5?a:tail;
+            int q=bfe_s6(bits,6*(j%5));
+            int s=bfe_s8(j<4?sc.x:sc.y,(j%4)*8);
+            v+=xs[j*32+W]*((d*s)*q);
+        }
+        __syncthreads();
+    }
+    v=sum(v);
+    if(!W)sh_val[T>>5]=v;
+    __syncthreads();
+    if(!T){
+        float bmax=sh_val[0];
+        int best=0;
+        #pragma unroll
+        for(int j=1;j<8;j++){
+            if(sh_val[j]>bmax){bmax=sh_val[j];best=j;}
+        }
+        float bsum=0.f;
+        #pragma unroll
+        for(int j=0;j<8;j++)bsum+=__expf(sh_val[j]-bmax);
+        partial[B*3+0]=bmax;
+        partial[B*3+1]=(float)(B*8+best);
+        partial[B*3+2]=bsum;
+    }
+}
+// Merge 31,040 per-block (bmax, bid, bsum) triples into exact (argmax_id, top1_prob).
+K q4_mtp_merge(const float* __restrict__ partial,float* __restrict__ result,int nblocks){
+    __shared__ float sh_id[32];
+    __shared__ float sh_max[32];
+    __shared__ float gmax;
+    float mv=-1e30f,mid=0.f;
+    for(int i=T;i<nblocks;i+=1024){
+        float bm=__ldg(partial+i*3);
+        if(bm>mv){mv=bm;mid=__ldg(partial+i*3+1);}
+    }
+    float top=mx(mv);
+    int l=__ffs(__ballot_sync(FULL,mv==top))-1;
+    float wid=__shfl_sync(FULL,mid,l);
+    if(!W){sh_max[T/32]=top;sh_id[T/32]=wid;}
+    __syncthreads();
+    if(!T){
+        int a=0;
+        for(int j=1;j<32;j++)if(sh_max[j]>sh_max[a])a=j;
+        result[0]=sh_id[a];
+        gmax=sh_max[a];
+    }
+    __syncthreads();
+    float gm=gmax,z=0.f;
+    for(int i=T;i<nblocks;i+=1024){
+        float bm=__ldg(partial+i*3);
+        float bs=__ldg(partial+i*3+2);
+        z+=bs*__expf(bm-gm);
+    }
+    z=sum(z);
+    if(!W)sh_max[T/32]=z;
+    __syncthreads();
+    if(!T){
+        float total=0.f;
+        for(int j=0;j<32;j++)total+=sh_max[j];
+        result[1]=total>0.f?(1.f/total):0.f;
+    }
 }
 // Argmax + exact top-1 softmax probability for confidence-gated MTP early exit.
 K q4_argmax_prob(const float* __restrict__ x,float* __restrict__ result,int n){

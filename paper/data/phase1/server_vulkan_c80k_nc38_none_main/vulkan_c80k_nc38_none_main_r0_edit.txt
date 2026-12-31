@@ -1,0 +1,10 @@
+from collections import Counter
+from pathlib import Path
+
+
+def read_words(path: Path) -> list[str]:
+    text = path.read_text(encoding="utf-8")
+    return [word.casefold() for word in text.split() if word.isalpha()]
+
+
+def summarize(paths: list[Path], limit:

@@ -1,0 +1,70 @@
+{
+  "tag": "cuda_c80k_mtp_probe",
+  "engine": "llama.cpp-cuda",
+  "backend": "cuda",
+  "ctx": 80000,
+  "ngl": 99,
+  "ncmoe": 37,
+  "override_tensor": null,
+  "batch": 2048,
+  "ubatch": 512,
+  "threads": 8,
+  "load_mode": "auto",
+  "spec_type": "draft-mtp",
+  "ready": true,
+  "load_s": 17.07,
+  "pre_gpu": {
+    "gpu": "Quadro P4000",
+    "vram_used_mib": 609,
+    "vram_total_mib": 8192,
+    "temp_c": 43,
+    "clock_gr_mhz": 139,
+    "clock_mem_mhz": 405
+  },
+  "loaded_gpu": {
+    "gpu": "Quadro P4000",
+    "vram_used_mib": 7897,
+    "vram_total_mib": 8192,
+    "temp_c": 45,
+    "clock_gr_mhz": 1252,
+    "clock_mem_mhz": 2999
+  },
+  "pre_free_ram_gib": 21.06,
+  "loaded_free_ram_gib": 16.04,
+  "fa_disabled_warning": true,
+  "blk40_ignored": false,
+  "rows": [
+    {
+      "rep": 0,
+      "workload": "code",
+      "n_gen_req": 64,
+      "wall_s": 42.818,
+      "pre_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 7898,
+        "vram_total_mib": 8192,
+        "temp_c": 45,
+        "clock_gr_mhz": 1252,
+        "clock_mem_mhz": 2999
+      },
+      "post_gpu": {
+        "gpu": "Quadro P4000",
+        "vram_used_mib": 7906,
+        "vram_total_mib": 8192,
+        "temp_c": 45,
+        "clock_gr_mhz": 1202,
+        "clock_mem_mhz": 2999
+      },
+      "prompt_n": 43,
+      "prompt_ms": 32787.505,
+      "pp_tps": 1.3114752098398461,
+      "predicted_n": 64,
+      "predicted_ms": 10017.945,
+      "tg_tps": 6.288714901109958,
+      "draft_n": 47,
+      "draft_n_accepted": 47,
+      "content_preview": "```python\ndef first_non_repeating(s):\n    counts = {}\n    for ch in s:\n        counts[ch] = counts.get(ch, 0) + 1\n    for ch in s:\n        if counts[ch] == 1:\n            return ch\n    return None\n"
+    }
+  ],
+  "needle50k": null
+}

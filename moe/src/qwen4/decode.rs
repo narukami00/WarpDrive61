@@ -71,6 +71,7 @@ struct Runner {
     copier: Option<copy::Copier>,
     mtp: Option<mtp::MtpDrafter>,
     mtp_k: usize,
+    skip_mtp_warm: bool,
     vgraphs: BTreeMap<(usize, usize, bool), vgraph::VerifyGraph>,
 }
 
@@ -293,6 +294,10 @@ fn build(
         warm_list.extend(mtp_weights.iter());
         model.body.warm_experts(warm_list);
     }
+    let log_mem = std::env::var_os("WARP_Q4_MEM_LOG").is_some();
+    if log_mem {
+        eprintln!("mem_log event=after_dense free_mib={}", g.free() >> 20);
+    }
     let pool = Pool::new(model.body.clone(), threads);
     let recurrent = g.alloc(STATE * 4);
     let kv = g.alloc(ctx * 20480);
@@ -304,6 +309,9 @@ fn build(
     }
     let ple_state = g.alloc(10 * 8192 * 4);
     let arena = g.alloc(8 << 20);
+    if log_mem {
+        eprintln!("mem_log event=after_kv_sparse_state free_mib={}", g.free() >> 20);
+    }
     let mut next = arena;
     let mut alloc = |n: u64| {
         let p = next;
@@ -350,19 +358,34 @@ fn build(
     let hot_h = alloc(1280);
     let cpu_ex = alloc(16384);
     let workspace = prefill::Workspace::new(&g, max_batch);
+    if log_mem {
+        eprintln!("mem_log event=after_workspace free_mib={}", g.free() >> 20);
+    }
     let mtp = if load_mtp {
         mtp::MtpDrafter::new(&g, &model, false)
     } else {
         None
     };
+    if log_mem {
+        eprintln!("mem_log event=after_mtp free_mib={}", g.free() >> 20);
+    }
+    let default_reserve_mib: usize = if mtp.is_some() { 256 } else { 112 };
+    let reserve_bytes: usize = std::env::var("WARP_Q4_HOT_RESERVE_MIB")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(default_reserve_mib)
+        << 20;
     let hot_budget = if hot_leftover || hot_auto {
-        g.free().saturating_sub(112 << 20)
+        g.free().saturating_sub(reserve_bytes)
     } else if hot_req_bytes > 0 {
-        hot_req_bytes.min(g.free().saturating_sub(112 << 20))
+        hot_req_bytes.min(g.free().saturating_sub(reserve_bytes))
     } else {
         0
     };
     let mut hot = HotCache::new(&g, model.body.clone(), cpu, hot_budget, kv, ctx);
+    if log_mem {
+        eprintln!("mem_log event=after_hotcache free_mib={}", g.free() >> 20);
+    }
     if let Some(h) = hot.as_mut() {
         if !(hot_auto || hot_leftover) && std::env::var_os("WARP_Q4_ELASTIC").is_none() {
             h.elastic = false;
@@ -955,6 +978,9 @@ fn build(
     let trace =
         std::env::var_os("WARP_Q4_ROUTE_TRACE").map(|p| RouteTrace::create(Path::new(&p), cpu));
     let ple_prefetch = std::env::var_os("WARP_Q4_NO_PLE_PREFETCH").is_none();
+    if log_mem {
+        eprintln!("mem_log event=after_graphs free_mib={}", g.free() >> 20);
+    }
     Runner {
         workspace,
         device: ptrs,
@@ -1011,6 +1037,7 @@ fn build(
         copier: None,
         mtp,
         mtp_k: want_mtp.min(8),
+        skip_mtp_warm: false,
         vgraphs: BTreeMap::new(),
     }
 }
@@ -1363,7 +1390,11 @@ impl Runner {
     fn ingest_prompt(&mut self, ids: &[u32], batch: usize) -> usize {
         assert!(!ids.is_empty());
         let mut bytes = 0;
-        for chunk in ids.chunks(2048) {
+        let warm_n = self.mtp.as_ref().map_or(0, |m| m.warm_n);
+        let prev_skip = self.skip_mtp_warm;
+        for (start, chunk) in (0..ids.len()).step_by(2048).zip(ids.chunks(2048)) {
+            let rem_after = ids.len() - (start + chunk.len());
+            self.skip_mtp_warm = prev_skip || (warm_n > 0 && rem_after >= warm_n);
             let mut rows = vec![0.; chunk.len() * 2048];
             let t_g = self.profile.as_ref().map(|_| Instant::now());
             if self.ple_prefetch {
@@ -1387,6 +1418,7 @@ impl Runner {
                 p.pp_trim_ns += t.elapsed().as_nanos() as u64;
             }
         }
+        self.skip_mtp_warm = prev_skip;
         bytes
     }
     fn ingest_prompt_mm(
@@ -1912,6 +1944,12 @@ fn generate(
     copy_rows: Option<usize>,
 ) -> Vec<u32> {
     runner.reset();
+    if std::env::var_os("WARP_Q4_COLD_RESET").is_some() {
+        if let Some(hot) = runner.hot.as_mut() {
+            let burst = hot.burst_uploads;
+            hot.reset_for_sweep(&runner.g, burst);
+        }
+    }
     if let Some(p) = runner.profile.as_mut() {
         p.reset();
     }
@@ -1998,6 +2036,29 @@ fn generate(
         tokens.len() - 1,
         (tokens.len() - 1) as f64 / tg
     );
+    if std::env::var_os("WARP_Q4_HOT_STATS").is_some() {
+        if let Some(hot) = runner.hot.as_ref() {
+            let tot = (hot.hits + hot.misses).max(1);
+            eprintln!(
+                "hot_stats resident={}/{} fixed_cap={} hits={}/{} ({:.2}%) fixed_hits={} borrowed_hits={} pp_hits={}/{} uploads={} evictions={} retire_calls={} retire_slots={} retire_ms={:.3}",
+                hot.resident(),
+                hot.cap,
+                hot.fixed_cap(),
+                hot.hits,
+                hot.hits + hot.misses,
+                100. * hot.hits as f64 / tot as f64,
+                hot.fixed_hits,
+                hot.borrowed_hits,
+                hot.prefill_hits,
+                hot.prefill_routes,
+                hot.uploads,
+                hot.evictions,
+                hot.retire_calls,
+                hot.retire_slots,
+                hot.retire_us as f64 / 1e3
+            );
+        }
+    }
     if let Some(p) = runner.profile.as_mut() {
         p.report();
         if let Some(hot) = runner.hot.as_ref() {

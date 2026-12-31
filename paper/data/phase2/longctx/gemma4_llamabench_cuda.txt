@@ -1,0 +1,11 @@
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 8191 MiB):
+  Device 0: Quadro P4000, compute capability 6.1, VMM: yes, VRAM: 8191 MiB
+load_backend: loaded CUDA backend from C:\Users\Rafsan Riasat\.lmstudio\llamacpp-runtime\bin-cuda\ggml-cuda.dll
+load_backend: loaded RPC backend from C:\Users\Rafsan Riasat\.lmstudio\llamacpp-runtime\bin-cuda\ggml-rpc.dll
+load_backend: loaded CPU backend from C:\Users\Rafsan Riasat\.lmstudio\llamacpp-runtime\bin-cuda\ggml-cpu-haswell.dll
+| model                          |       size |     params | backend    | ngl | threads |  fa |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | ------: | --: | --------------: | -------------------: |
+| gemma4 E4B Q4_K - Medium       |   4.95 GiB |     7.52 B | CUDA       |  99 |       8 |   1 |           pp512 |        179.33 ± 7.42 |
+| gemma4 E4B Q4_K - Medium       |   4.95 GiB |     7.52 B | CUDA       |  99 |       8 |   1 |            tg64 |         23.56 ± 0.77 |
+
+build: 88405c1af (13171)
