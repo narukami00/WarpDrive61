@@ -41,6 +41,7 @@
 <div id="threadPickerMenu" popover class="composerMenu threadPickerMenu" aria-label="Project threads"></div>
 <div class="barTools" role="toolbar" aria-label="Project controls">
 <button id="goalOpen" type="button" class="barIconBtn" title="Autonomous Goal &amp; Milestone Map" aria-label="Autonomous Goal &amp; Map"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5"/></svg><span class="barPill" hidden></span></button>
+<button id="openPainter" type="button" class="barIconBtn" hidden aria-expanded="false" aria-controls="paintDock" title="Painter · watch Qwen paint" aria-label="Open painter"><svg viewBox="0 0 24 24"><path d="M9 13 19 3q3-1 2 2L12 16M9 13c-5-1-3 6-7 7 8 2 12-2 10-4Z"/></svg></button>
 <button id="livePreview" type="button" class="barIconBtn" hidden title="Live preview" aria-label="Live preview"><svg viewBox="0 0 24 24"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg></button>
 <button id="inspectFiles" type="button" class="barIconBtn" title="Files and changes" aria-label="Files and changes"><svg viewBox="0 0 24 24"><path d="M3 6a2 2 0 012-2h5l2 3h7a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg><span class="barCount" hidden></span></button>
 <button id="sessionMenu" type="button" class="barIconBtn" title="Project settings &amp; memory" aria-label="Project settings &amp; memory"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg></button>
@@ -225,6 +226,7 @@
 <label>Minutes per task<input id="piMinutes" type="number" required min="1" max="120"></label>
 <label>Build workflow<select id="piGuided"><option value="auto">Guided · Auto (visual &amp; new builds)</option><option value="always">Guided · Always (force blueprint + polish)</option><option value="off">Legacy · Direct unguided Build</option></select></label>
 <label>Visual polish passes<select id="piPolish"><option value="0">0 (Blueprint only)</option><option value="1" selected>1 pass</option><option value="2">2 passes</option><option value="3">3 passes</option></select></label></div>
+<details class="piArtHelp"><summary>Compare art candidates</summary><small>For a new, empty Build project, request one named PNG painting or SVG. Choose Guided · Always, visual review with native vision, at least 1 polish pass, 16 calls and 15 minutes. Leave reference attachments empty. Pi compares two studies in reverse order and keeps a revision only if both votes agree. Try 24 minutes and 36 calls.</small></details>
 <div class="switchStack">
 <label class="switch"><input type="checkbox" id="piVision">Review browser captures with the local vision model</label>
 <label class="switch"><input type="checkbox" id="piDynamic">Enable dynamic browser &amp; code testing in Build (browser_check + run_test)</label>
@@ -267,3 +269,10 @@
 <div id="engineError" role="alert"></div>
 <footer><button id="engineDefaults" type="button">Defaults</button><button id="restartServer" type="button" title="Restart Python server & worker cleanly">Restart server</button><button id="unloadModel" type="button">Unload</button><button class="primary" id="restartModel">Save & reload</button></footer>
 </form></dialog>
+
+<section id="paintDock" hidden aria-label="Painter studio">
+ <header><strong>Painter</strong><span id="paintStatus"></span><button type="button" id="closePainter" aria-label="Close painter">×</button></header>
+ <div id="paintFrame"><img id="paintImage" hidden alt="Latest local painting"><span id="paintBlank">Waiting for the first painted layer…</span></div>
+ <div id="paintCaption"></div><div id="paintStrip"></div>
+ <details open><summary>Qwen · thinking</summary><pre id="paintThought"></pre></details>
+</section>

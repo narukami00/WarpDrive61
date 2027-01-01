@@ -759,3 +759,20 @@ body.zen #hero,body.zen #suggestions{display:none!important}
  .threadRunDot,#sessionList .threadList{animation:none!important}
  #sessionList .projectLine .newThreadBtn,.threadActions,#sessionList .projectLine > .projectMain .projectChevron,#sessionList .projectLine > .projectMain .projectGlyph{transition:none}
 }
+
+.piArtHelp{margin:6px 0 10px;color:var(--theme-muted,#9cb3b0);font-size:13px}.piArtHelp summary{cursor:pointer}.piArtHelp small{display:block;line-height:1.6;margin-top:5px}#workTurns .piArtVotes pre{white-space:pre-wrap;overflow-wrap:anywhere}
+
+body:not(.working) #paintDock,#paintDock[hidden],#openPainter[hidden],#paintDock [hidden]{display:none!important}
+#paintDock{position:fixed;right:12px;top:66px;bottom:14px;z-index:30;width:min(39vw,570px);display:flex;flex-direction:column;gap:12px;padding:16px;border:1px solid var(--line);border-radius:18px;background:var(--theme-base,var(--bg,#161719));color:var(--ink);box-shadow:0 12px 46px #0002;overflow:auto}
+#paintDock header{display:flex;align-items:center;gap:12px;position:static;height:auto;padding:0;background:none}
+#paintStatus{color:var(--accent);margin-right:auto;font-size:12px}
+#paintFrame{display:grid;place-items:center;min-height:130px;flex:1 1 45%;background:#101113;border-radius:10px;overflow:hidden;color:#cdcac1;position:relative}
+#paintImage{width:100%;height:100%;position:absolute;inset:0;object-fit:contain}
+#paintStrip{display:flex;gap:6px;overflow-x:auto;flex:none;align-items:center}
+#paintStrip button{padding:3px;flex:none;border-radius:7px}
+#paintStrip button[aria-pressed=true]{outline:1px solid var(--accent);outline-offset:-1px}
+#paintStrip img{width:64px;height:44px;object-fit:contain;display:block}
+#paintCaption,#paintDock summary{font-size:13px;overflow-wrap:anywhere}
+#paintThought{white-space:pre-wrap;overflow-wrap:anywhere;max-height:24vh;overflow:auto;font:inherit;font-size:13px;line-height:1.55;margin:10px 0 0;padding:0;background:none}
+@media(min-width:1080px){body.working.paintWatching main{margin-right:min(42vw,605px)}}
+@media(max-width:1079px){#paintDock{width:min(92vw,540px)}}

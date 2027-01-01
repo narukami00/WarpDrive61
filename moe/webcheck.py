@@ -173,16 +173,41 @@ INSPECT_SCRIPT = r"""
   const headings = [...document.querySelectorAll('h1,h2,h3')].filter(vis).slice(0, 8).map(e => e.innerText.trim().slice(0, 60));
   const rawControls = [...document.querySelectorAll('button,input,select,textarea,a,[role=button],[role=tab]')].filter(vis);
   const controls = [];
+  function locator(el) {
+    const parts=[];
+    for(let node=el;node&&parts.length<7;node=node.parentElement){
+      if(node.id && node.id.length<=60 && document.querySelectorAll('#'+CSS.escape(node.id)).length===1){
+        parts.unshift('#'+CSS.escape(node.id)); break;
+      }
+      const tag=node.localName;
+      let index=1;
+      for(let sib=node.previousElementSibling;sib;sib=sib.previousElementSibling)if(sib.localName===tag)index++;
+      parts.unshift(CSS.escape(tag)+':nth-of-type('+index+')');
+    }
+    const css=parts.join('>');
+    return css.length<=160 && document.querySelectorAll(css).length===1 && document.querySelector(css)===el ? css : '';
+  }
   for (const el of rawControls.slice(0, 24)) {
     const r = el.getBoundingClientRect();
     const rect = [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)];
-    const offscreen = r.right < 0 || r.left > vw || r.bottom < 0;
-    if (offscreen) issues.push(`Offscreen control: ${el.tagName.toLowerCase()}#${el.id || ''} "${(el.innerText || el.value || '').trim().slice(0, 24)}"`);
+    const offscreen = r.right <= 0 || r.left >= vw || r.bottom <= 0 || r.top >= vh;
+    const privateField = el.closest('[data-private],input[type=password],input[type=file],[autocomplete^="cc-"],[autocomplete="one-time-code"]') ||
+      /password|secret|token|api.?key|credit.?card|cvv|otp/i.test([el.id,el.name].join(' '));
+    const text = privateField ? '[private]' : (el.getAttribute('aria-label') || el.labels?.[0]?.innerText ||
+      el.placeholder || (el.matches('textarea,input') ? '' : el.innerText) || '').trim().slice(0,36);
+    const id = privateField ? '' : (el.id || '').slice(0,60);
+    if (r.right < 0 || r.left > vw || r.bottom < 0) issues.push('Offscreen control: '+el.localName+'#'+id);
+    const cx = Math.floor((Math.max(0,r.left)+Math.min(vw,r.right))/2);
+    const cy = Math.floor((Math.max(0,r.top)+Math.min(vh,r.bottom))/2);
+    const disabled = el.matches(':disabled,[aria-disabled=true]') || !!el.closest('[inert]');
+    const state = privateField ? 'private' : disabled ? 'disabled' : offscreen ? 'offscreen' :
+      !el.contains(document.elementFromPoint(cx,cy)) ? 'center covered' : 'ready';
     controls.push({
-      tag: el.tagName.toLowerCase(),
-      id: el.id || '',
-      text: (el.innerText || el.placeholder || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 36),
-      disabled: !!el.disabled,
+      tag: el.localName, id, text, disabled, state,
+      selector: privateField ? '' : locator(el),
+      center: offscreen ? null : [cx,cy],
+      checked: el.matches('input[type=checkbox],input[type=radio]') ? el.checked : undefined,
+      expanded: el.getAttribute('aria-expanded') ?? undefined,
       rect,
     });
   }
@@ -363,6 +388,11 @@ INSPECT_SCRIPT = r"""
     return {
       id: s.id || '',
       viewBox: vbRaw,
+      poseMatrices: [...s.querySelectorAll('use[href^="#piRig"]')].slice(0,12).flatMap(use=>{
+        const m=use.getScreenCTM();
+        if(!m)return [];
+        return [{id:use.getAttribute("href").slice(1,22),matrix:[m.a,m.b,m.c,m.d,m.e,m.f]}];
+      }),
       rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)],
       shapes,
       animated,
@@ -1261,6 +1291,20 @@ def browse(payload):
                 warnings.append(cw)
 
         if not visible:
+            # A valid joint graph may be invisible behind later artwork. For
+            # static pose SVGs, measure pixels after temporarily hiding all rigs.
+            if (entry.lower().endswith(".svg") and 'data-pi-poses="' in files.get(entry,"")
+                    and not re.search(r"<(?:animate|script|set\b|foreignObject)|@keyframes",files[entry],re.I)
+                    and any(v.get("poseMatrices") for v in visual.get("svgs") or [])
+                    and time.monotonic() + 3 < stop_at):
+                try:
+                    import pose_review
+                    hidden = page.screenshot(type="png",timeout=2800,
+                        style='use[href^="#piRig"] { opacity: 0 !important; }')
+                    visual["poseVisibility"]=pose_review.pose_visibility(
+                        files[entry], final_png, hidden, {"visual":visual})
+                except Exception as exc:
+                    visual["poseAuditSkipped"]=type(exc).__name__
             visual["pixels"] = final_pixels
             if baseline_diff is not None:
                 visual["baselineDiffPct"] = baseline_diff
@@ -1390,7 +1434,10 @@ def format_report(report):
                 lines.append("SceneBounds: " + "; ".join(bits))
         if v.get("controls"):
             ctrl_bits = [
-                f"{c['tag']}{'#' + c['id'] if c['id'] else ''}({c['text']!r})@{c['rect'][0]},{c['rect'][1]}"
+                f"{c.get('selector') or c['tag']}({c['text']!r}) {c.get('state', '')}"
+                + (f" @{c['center'][0]},{c['center'][1]}" if c.get('center') else "")
+                + (f" checked={c['checked']}" if 'checked' in c else "")
+                + (f" expanded={c['expanded']}" if 'expanded' in c else "")
                 for c in v["controls"][:10]
             ]
             lines.append(
@@ -1436,6 +1483,11 @@ if __name__ == "__main__":
                 freeze=streaming and req.get("freeze", False),
                 baseline=req.get("baseline", ""),
             )
+            if streaming and req.get("art_proof") is True and shot_dir and os.environ.get("WARP_PI_NATIVE_VISION") == "1":
+                from art_study import try_proof
+                proof = try_proof(shot_dir, result)
+                if proof:
+                    result["artProof"] = proof.name
             result["summary"] = format_report(result)
             sys.stdout.buffer.write(
                 (json.dumps(result, ensure_ascii=False) + "\n").encode("utf-8")

@@ -1248,6 +1248,23 @@
      row.blueprintBox.hidden=true
    }
 
+   const stages=t.artContest?.stages||[]
+   row.artBox.hidden=!stages.length
+   if(stages.length){
+     const title=stage=>stage.stage==='studies'?'Composition':'Polish '+stage.stage.split('-').pop()
+     const pick=(stage,index)=>stage.stage==='studies'?'Study '+(index+1):(index?'Revision':'Earlier version')
+     const last=stages[stages.length-1]
+     row.artSummary.textContent='Art selection · '+(last.applied===false?'draft changed':pick(last,last.selected)+' kept')
+     const summary=stages.map(stage=>{
+       const verdict=stage.applied===false?'Ballot not applied':stage.consensus?'Agreed in both orders':'No consensus · kept first'
+       const lines=(stage.votes||[]).map((v,i)=>{
+         const order=(v.order||[]).map(j=>pick(stage,j))
+         return 'View '+(i+1)+' · A = '+order[0]+' · B = '+order[1]+'\n'+(v.reason||'No usable vote')
+       })
+       return [title(stage)+' · '+pick(stage,stage.selected),verdict,...lines].join('\n')
+     }).join('\n\n')
+     if(row.artLog.textContent!==summary)row.artLog.textContent=summary
+   }
    const searches=t.searches||[]
    if(searches.length>row.searchCount){
      row.searchesBox.hidden=false
@@ -1341,6 +1358,8 @@
    thoughtBox.append(thoughtSummary,thoughtWrap);thoughtBox.hidden=true
    const blueprintBox=el('details',undefined,'piBlueprint'),blueprintSummary=el('summary'),blueprintLog=el('pre')
    blueprintBox.append(blueprintSummary,blueprintLog);blueprintBox.hidden=true
+   const artBox=el('details',undefined,'piBlueprint piArtVotes'),artSummary=el('summary'),artLog=el('pre')
+   artBox.append(artSummary,artLog);artBox.hidden=true
    const actions=el('div','', 'piActions')
    const searchesBox=el('div',undefined,'piSearches'),shotsBox=el('div',undefined,'piShots')
    const gallery=el('details',undefined,'piGallery')
@@ -1351,8 +1370,8 @@
    head.append(stats);details.append(summary,log);details.hidden=true
    const label=el('span')
    progress.append(label,el('i'),el('i'),el('i'))
-   article.append(userWrap,head,details,thoughtBox,blueprintBox,searchesBox,result,progress,actions)
-   const row={article,userActions,head,stats,details,summary,log,thoughtBox,thoughtSummary,thoughtLog,thoughtJump,blueprintBox,blueprintSummary,blueprintLog,searchesBox,shotsBox,result,progress,label,actions,parts:[],eventCount:0,searchCount:0,gallery,shotSignature:'',thoughtTarget:'',thoughtShown:'',thoughtRaf:0,thoughtLastTs:0,thoughtLive:false,followThought:true,blueprintText:''}
+   article.append(userWrap,head,details,thoughtBox,blueprintBox,artBox,searchesBox,result,progress,actions)
+   const row={article,userActions,head,stats,details,summary,log,thoughtBox,thoughtSummary,thoughtLog,thoughtJump,blueprintBox,blueprintSummary,blueprintLog,artBox,artSummary,artLog,searchesBox,shotsBox,result,progress,label,actions,parts:[],eventCount:0,searchCount:0,gallery,shotSignature:'',thoughtTarget:'',thoughtShown:'',thoughtRaf:0,thoughtLastTs:0,thoughtLive:false,followThought:true,blueprintText:''}
    thoughtLog.addEventListener('scroll',()=>{
      const near=thoughtLog.scrollHeight-thoughtLog.scrollTop-thoughtLog.clientHeight<36
      row.followThought=near
@@ -1733,6 +1752,58 @@
    row.append(mainBtn,newThBtn,pin,threadList)
    return row
  }
+ let paintData=null,paintKey='',paintPin='',paintLast='',paintStripKey=''
+ function dock(open){
+   $('paintDock').hidden=!open
+   $('openPainter').setAttribute('aria-expanded',String(open))
+   document.body.classList.toggle('paintWatching',open)
+ }
+ $('openPainter').onclick=()=>{dock($('paintDock').hidden);localStorage.warpPainter=dockOpen()?'on':'off';if(paintData)paintPanel(paintData)}
+ $('closePainter').onclick=()=>{dock(false);localStorage.warpPainter='off'}
+ function dockOpen(){return !$('paintDock').hidden}
+ function paintPanel(data){
+   paintData=data
+   const turn=project?.turns?.at(-1)
+   const available=turn&&(turn.paintStudio||turn.artContest?.target?.endsWith('.png'))
+   $('openPainter').hidden=!available
+   const key=available?project.id+'/'+turn.id:''
+   if(key!==paintKey){
+     paintKey=key;paintPin='';paintLast='';paintStripKey=''
+     $('paintImage').removeAttribute('src');$('paintImage').hidden=true
+     $('paintBlank').hidden=false;$('paintStrip').replaceChildren()
+     dock(!!key&&localStorage.warpPainter!=='off')
+   }
+   if(!key){dock(false);return}
+   if(!dockOpen())return
+   const running=data.active===project.id,frame=running&&data.livePaint
+   const shots=(turn.shots||[]).filter(x=>x.url?.startsWith('/preview/'+project.id+'/.shot/')&&!x.file?.startsWith('study-'))
+   const last=shots.filter(x=>!x.file?.startsWith('pose-')).at(-1)
+   const saved=last&&!last.label?.startsWith('Composition')
+   const src=paintPin||(!saved&&frame&&frame.data)||last?.url||(frame&&frame.data)
+   if(src&&src!==paintLast){
+     $('paintImage').src=src;$('paintImage').hidden=false;$('paintBlank').hidden=true;paintLast=src
+   }
+   $('paintCaption').textContent=paintPin?shots.find(x=>x.url===paintPin)?.label||'Pinned view':
+      !saved&&frame&&frame.data?frame.layer+' · '+frame.marks+(frame.marks===1?' mark':' marks')+' · live draft'+(frame.skipped?' · '+frame.skipped+' invalid lines omitted':''):last?.label||'Planning composition'
+   $('paintStatus').textContent=running?(paintPin?'Pinned':'Live'):turn.state
+   const strip=JSON.stringify([shots.map(s=>s.url),paintPin])
+   if(strip!==paintStripKey){
+      paintStripKey=strip
+      const buttons=shots.map(shot=>{
+         const b=document.createElement('button'),img=document.createElement('img')
+         b.type='button';img.src=shot.url;img.alt=b.title=shot.label||'Capture';b.append(img)
+         b.setAttribute('aria-pressed',String(shot.url===paintPin))
+         b.onclick=()=>{paintPin=shot.url===paintPin?'':shot.url;paintPanel(paintData)}
+         return b
+      })
+      const follow=document.createElement('button')
+      follow.type='button';follow.textContent='Latest';follow.onclick=()=>{paintPin='';paintPanel(paintData)}
+      $('paintStrip').replaceChildren(follow,...buttons)
+   }
+   const pre=$('paintThought'),bottom=pre.scrollHeight-pre.clientHeight-pre.scrollTop<30
+   const text=(running&&liveThought)||turn.thoughts?.at(-1)?.text||'Waiting for Qwen…'
+   if(pre.textContent!==text){pre.textContent=text;if(bottom)pre.scrollTop=pre.scrollHeight}
+ }
  function show(data){
    if(data.cancelled)return
    pendingSelectId=''
@@ -1753,6 +1824,7 @@
    if(data.nativeVision!==undefined)workNativeVision=!!data.nativeVision
    if(was&&!active)health().then(controls)
    project=data.project
+   paintPanel(data)
    updateArtifacts()
    selected=project?.id||''
    if(selected&&!expandedProjects.has(selected)){expandedProjects.add(selected);saveExpanded()}

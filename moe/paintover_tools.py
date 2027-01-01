@@ -532,7 +532,11 @@ def run_paintover(
 
         out_abs, out_rel = _fresh_out_dir(draft_root, payload.get("out_dir"), "pass")
         out_abs.parent.mkdir(parents=True, exist_ok=True)
-        report = _run_paint_cjs(["render", str(src), str(job_file), str(out_abs)], draft_root, env)
+        if any(path.endswith(".paint.txt") for path in ref_files):
+            from paint_patch import brush_job
+            report = brush_job(draft_root,src,job_file,job_data,out_abs,env)
+        else:
+            report = _run_paint_cjs(["render", str(src), str(job_file), str(out_abs)], draft_root, env)
 
         warnings: list[str] = []
         if int(report.get("border") or 0) > 0:
@@ -627,6 +631,7 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     mode = args[0] if args else "--run"
     try:
+        sys.path.insert(0,str(HERE))
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
         if mode != "--run":

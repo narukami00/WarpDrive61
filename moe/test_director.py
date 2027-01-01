@@ -319,6 +319,39 @@ class GuidedWorkflowIntegrationTests(unittest.TestCase):
         )
         self.p = self.w.add(self.root)
 
+    def test_painting_review_repair_and_noop_stop(self):
+        self.w.server.worker.native_vision = True
+        self.w.server.server_port = 12345
+        self.w.active = self.p.meta["id"]
+        self.w.run_id = "test_paint"
+        self.w.cancel = threading.Event()
+        prompt = "Paint a watercolor illustration and deliver a PNG"
+        opt = options(self.p, dict(prompt=prompt, mode="build", steps=24, tokens=4096, budget="512",
+            minutes=5, repair=True, dynamicTest=True, visionReview=True, guidedMode="always", polishPasses=3))
+        t = dict(id="z"*16,prompt=prompt,settings=opt,state="running",events=[],thoughts=[],shots=[],searches=[],
+                 answer="", started=time.time(), seconds=0,tools=0,attempt=1)
+        self.p.meta["turns"]=[t]
+        calls=[]
+        def attempt(p,t,prompt,ctx,**kw):
+            calls.append((prompt,kw.get("references",[])))
+            t["tools"]+=1
+            if len(calls)==1:
+                (p.draft/"a.paint.txt").write_text("canvas 100 100 #ffffff\nbrush #222222 12 5 8 90 90")
+            elif len(calls)==2:
+                (p.draft/"a.paint.txt").write_text("canvas 100 100 #ffffff\nbrush #222222 30 5 8 90 90")
+            return ""
+        with (patch.object(self.w,"attempt",side_effect=attempt),
+              patch("director.request_blueprint",return_value={"text":"plan","seconds":1}),
+              patch("director.request_visual_critique",return_value={"text":"Check stroke width."})):
+            self.w.run(self.p,t,32768)
+        self.assertFalse(t.get("error"),str(t["events"]))
+        self.assertEqual(len(calls),3)
+        self.assertIn("Check stroke width.",calls[1][0])
+        self.assertEqual(len(calls[1][1]),2)
+        self.assertNotEqual(calls[1][1][0].read_bytes(),calls[2][1][0].read_bytes())
+        self.assertEqual((self.p.draft/"a.png").read_bytes(),calls[2][1][0].read_bytes())
+        self.assertFalse((self.root/"a.png").exists())
+
     def test_guided_blueprint_inspect_polish_end_to_end(self):
         # Local mock server for Blueprint SSE response
         bp_requests = []

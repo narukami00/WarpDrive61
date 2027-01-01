@@ -6,6 +6,8 @@ import json
 import os
 import re
 import time
+
+import art_study
 from pathlib import Path
 
 VENDOR_IGNORE = re.compile(
@@ -14,7 +16,7 @@ VENDOR_IGNORE = re.compile(
 )
 
 CREATE_INTENT = re.compile(
-    r"\b(?:create|build|design|generate|make|implement|overhaul|redesign|draw|render|craft|compose|visualize|from scratch)\b",
+    r"\b(?:create|build|design|generate|make|implement|overhaul|redesign|draw|paint|render|craft|compose|visualize|from scratch)\b",
     re.IGNORECASE,
 )
 
@@ -88,9 +90,16 @@ DOMAIN_PATTERNS = [
 def classify_prompt(prompt):
     """Classify craft domain purely from prompt text (None if generic/unspecified)."""
     text = str(prompt or "")
+    # A requested output format outranks ambiguous words like "illustration".
+    if (re.search(r"\b(?:png|gouache|watercolou?r|oil painting|raster painting|digital painting)\b", text, re.I)
+            and re.search(r"\b(?:paint|painting|gouache|watercolou?r|illustration|painterly|sketch|draw)\b", text, re.I)
+            and not re.search(r"\b(?:svg|vector|paintover|paint over|repaint|game|webgl|html|python|canvas app|website|3d)\b", text, re.I)):
+        return "painting"
     for domain, pat in DOMAIN_PATTERNS:
         if pat.search(text):
             return domain
+    if re.search(r"\b(?:painting|painterly|gouache|watercolou?r|ink wash|line art|paint (?:an?|the)|draw (?:an?|the))\b", text, re.I):
+        return "svg"
     return None
 
 
@@ -109,6 +118,8 @@ def classify_task(prompt, files=None):
         return "3d"
     if "manifest.json" in lower_names:
         return "extension"
+    if lower_names and any(n.endswith(".paint.txt") for n in lower_names) and all(n.endswith((".paint.txt", ".png")) for n in lower_names):
+        return "painting"
     if lower_names and all(n.endswith(".svg") for n in lower_names):
         return "svg"
     if any(n.endswith(".pptx") for n in lower_names):
@@ -130,6 +141,18 @@ def is_greenfield(files):
     return len(meaningful) == 0
 
 
+def single_art_target(prompt, domain, files=()):
+    """Only hand off an unambiguous new, named deliverable to the polish stage."""
+    if domain not in ("svg", "painting") or not is_greenfield(files):
+        return ""
+    names = set(re.findall(r"(?<![\w./\\-])([\w-]+\.(?:svg|png|html|jpg|jpeg|webp|gif|pdf|js|py|zip))\b",
+                           prompt, re.I))
+    if len(names) != 1:
+        return ""
+    target = names.pop()
+    return target if target.endswith(".svg" if domain == "svg" else ".png") else ""
+
+
 def should_guide(opt, prompt, files=None):
     """Decide whether the Director (Blueprint + Inspect/Polish) runs for this Build turn."""
     if opt.get("mode") != "build" or opt.get("critic"):
@@ -146,7 +169,7 @@ def should_guide(opt, prompt, files=None):
         return True
     prompt_domain = classify_prompt(prompt)
     text = str(prompt or "").strip()
-    if prompt_domain in ("paintover", "svg", "3d", "game", "extension", "web_ui") and (
+    if prompt_domain in ("paintover", "painting", "svg", "3d", "game", "extension", "web_ui") and (
         prompt_domain == "paintover" or CREATE_INTENT.search(text)
     ):
         return True
@@ -225,19 +248,18 @@ def visual_craft_rubric(domain="3d"):
             "Adversarial 2D Paintover Art-Director Rubric (inspect compare.png 4x dark+light mattes, changes.png, AND 1x result.png ruthlessly):\n"
             "Score each pillar 1-10:\n"
             "  1. Registration & Scope Discipline — Did ONLY the intended region change (border=0, outsideRect=0, zero leaks onto protected foreground/face/hand/adjacent limbs)?\n"
-            "  2. Form & Cylindrical Wrapping — Do cuffs, straps, hems, and folds curve around the limb/body cross-section along its actual centerline & taper? REJECT flat pasted horizontal bars, crooked buckles, or boxy sharp corners.\n"
+            "  2. Form & Surface Continuity — Do contours flow through the join and match the local perspective, curvature and occlusion?\n"
             "  3. Observed Palette & Light Direction — Are EVERY base, shadow, highlight, and ink hex sampled from the source image and shaded for the ACTUAL light direction visible in the crop (NOT a guessed light side)?\n"
-            "  4. Lineweight, Contact Shadows & Layering — Does outer silhouette ink match the source stroke width (~3-4px dark espresso/charcoal) with finer interior seams, clean cast shadow on skin/cloth underneath overhanging rims, and zero doubled outlines or matte halos?\n"
+            "  4. Lineweight, Contact Shadows & Layering — Does outer silhouette ink match the source stroke width (measure a nearby unedited contour) with finer interior seams, clean cast shadow on skin/cloth underneath overhanging rims, and zero doubled outlines or matte halos?\n"
             "  5. Display-Scale Believability (1x Check) — At 1x full canvas, does the addition look hand-drawn by the original artist rather than pasted on?\n"
             "AUTOMATIC REJECT / MUST FIX if ANY pillar < 7 or ANY border cutoff, wrong shadow side, mismatched hue/ink weight, floating gap, or boxy silhouette is visible."
         )
     if domain == "svg":
         return (
-            "Adversarial Visual Rubric (inspect the actual rendered PNG(s) ruthlessly — assume defects exist until disproved):\n"
-            "Score each pillar 1-10: (1) Silhouette & Proportions, (2) Layered Gradients/Depth/Lighting, "
-            "(3) Fine Ornamental/Structural Detail, (4) Label Legibility & Zero Overlap, (5) Framing & Margins (8-14%).\n"
-            "AUTOMATIC REJECT / MUST FIX if ANY pillar < 7 OR you see: flat unstyled solid fills with zero depth, "
-            "overlapping text/ticks, clipped edges, awkward/crude geometric stick figures, or misaligned connectors."
+            "Judge the rendered artwork against the requested style and reference. "
+            "Check silhouette and gesture, focal hierarchy at thumbnail size, light and value grouping, "
+            "edge quality and negative space, and intentional framing. Check labels only where present. "
+            "Flat ink, asymmetry and full bleed can be deliberate. Name the location and visible effect of each defect."
         )
     if domain in ("3d", "game"):
         return (
@@ -264,26 +286,46 @@ def visual_craft_rubric(domain="3d"):
     )
 
 
-def domain_build_guidance(domain):
+def hybrid_edit(prompt):
+    return not re.search(r"\b(?:only svg|svg[- ]only|use svg layers|svg layers only)\b", str(prompt), re.I) or bool(re.search(r"hybrid|finish|painter", str(prompt), re.I))
+
+
+def brush_edit(prompt):
+    if re.search(r"\b(?:hybrid|svg)\b", str(prompt), re.I):
+        return False
+    return bool(re.search(r"\b(?:brush layers?|brush paintover|native painter|painter route|paint scores?|raster layers?)\b|\.paint\.txt\b",str(prompt),re.I))
+
+
+def domain_build_guidance(domain, prompt=""):
     """Compact domain-specific craftsmanship and testability standards."""
+    if domain == "painting":
+        from paint_engine import GUIDE
+        return GUIDE + "\n" + art_study.brief(prompt + " painting")
+    if domain == "paintover" and brush_edit(prompt):
+        import paint_patch
+        import paint_engine
+        return ("Inspect original with paintover(action='inspect',input=original) then inspect the target rect at native scale. "
+                "Match edge quality and sampling to the original. "+paint_patch.GUIDE+"\nGrammar:\n"+
+                paint_engine.GUIDE.partition("Grammar:")[2].partition("For a focal figure")[0])
     if domain == "paintover":
+        import paint_patch
         return (
             "2D Paintover Craft Standards (use the native `paintover` tool — NEVER guess pixel coordinates blind):\n"
-            "- Step 1: Call `paintover(action='inspect', input='source.png')` (no rect) ONCE to see the full-canvas interior-labeled grid AND auto-detected source material swatches + alpha/background note.\n"
-            "- Step 2: Call `paintover(action='inspect', input='source.png', rect=[x,y,w,h])` ONCE on the target region with generous margin (e.g. 30-50px extra on all 4 sides so border=0 is guaranteed), plus one `paintover(action='palette', ...)` call ONLY for any extra exact material swatches not already listed. Read the ACTUAL light & shadow side directly from the zoomed grid (e.g. compare left vs right contour shading on the limb — NEVER assume light direction!).\n"
-            "- Step 3: Write `job.json` (`canvas: [W,H]`, `rect: [x,y,w,h]`, optional `protect` SVG, ordered `layers` using `lock`/`over`/`erase`) and clean self-contained layer SVG(s) with exact `width`/`height` matching `rect[2],rect[3]` and `viewBox=\"x y w h\"`. On opaque-background images, keep cast-shadow paths strictly inside the skin/subject contour (never spilling onto the backdrop). Use `<clipPath>` for crisp cel-shadow bands matching the observed shadow side, subtle highlights, cast shadows, and matched outer ink strokes.\n"
-            "- Step 4: Call `paintover(action='render', input='source.png', job='job.json')` to render `result.png`, `compare.png` (dark+light 4x matte comparison), and `changes.png` directly into Native Vision. Critically inspect every contour tangent, buckle/trim angle, ACTUAL light/shadow side, and cast shadow — iterate on the narrowest SVG layer and re-render until it genuinely matches the original artist at 1x.\n"
+            "- Step 1: Call `paintover(action='inspect', input='<clean original path>')` (no rect) ONCE to see the full-canvas interior-labeled grid AND auto-detected source material swatches + alpha/background note.\n"
+            "- Step 2: Call `paintover(action='inspect', input='<clean original path>', rect=[x,y,w,h])` ONCE on the target region with generous margin (e.g. 30-50px extra on all 4 sides so border=0 is guaranteed), plus one `paintover(action='palette', ...)` call ONLY for any extra exact material swatches not already listed. Read the ACTUAL light & shadow side directly from the zoomed grid (e.g. compare both sides of nearby forms — NEVER assume light direction!).\n"
+            "- Step 3: Write `job.json` (`canvas: [W,H]`, `rect: [x,y,w,h]`, optional `protect` SVG, ordered `layers` using `lock`/`over`/`erase`) and clean self-contained layer SVG(s) with exact `width`/`height` matching `rect[2],rect[3]` and `viewBox=\"x y w h\"`. Protect untouched contours and backdrop with masks or `<clipPath>`. Match the source edge transitions and mark scale. Use crisp bands and tapered ink for cel work only when present. For soft paint, sample neighboring midtones and continue the direction and texture of existing strokes without outlining the patch.\n"
+            "- Step 4: Call `paintover(action='render', input='<clean original path>', job='job.json')` to render `result.png`, `compare.png` (dark+light 4x matte comparison), and `changes.png` directly into Native Vision. Critically inspect every contour tangent, edge transition, ACTUAL light/shadow side, and cast shadow — iterate on the narrowest SVG layer and re-render until it genuinely matches the original artist at 1x.\n"
             "- NEVER overwrite or replace the clean original source image file during Build (keep the original untouched; deliver final results in `paintover/pass-NN/result.png` or a separate output filename so every subsequent critique/polish pass always renders cleanly from the untouched original)."
+            + ("\n" + paint_patch.FINISH if hybrid_edit(prompt) else "")
         )
     if domain == "svg":
         return (
-            "SVG Craft Standards:\n"
-            "- Use an explicit square or balanced viewBox (e.g. '0 0 800 800') and keep the main subject centered with 8-14% breathing margin on all four sides (zero viewBox clipping).\n"
-            "- Organize geometry into 6-10 named semantic <g id='...'> layers (backdrop-shadow, outer-bezel, graduated-scales, inner-mechanics, pointers/hands, rivets-highlights, labels).\n"
-            "- Keep markup concise and exact: for dense radial ticks or repeated ornaments, use <defs> + <use transform='rotate(...)'> templates (e.g. one 10-deg tick group rotated 36x) OR a brief generator script executed via run_test (and deleted afterward) rather than hand-writing 360 literal lines.\n"
-            "- Define rich <defs> (directional linearGradient/radialGradient metallics or shading, subtle feDropShadow, clipPath) and cohesive multi-stop color tones; never leave raw unstyled #000 fallback fills.\n"
-            "- Keep ALL text labels, numerals, and inscriptions inside clean dedicated bands with clear contrast — NEVER sitting on top of tick marks, compass blades, rings, or moving bars; orient ring text tangentially around circles (not radially across rings).\n"
-            "- Verify via browser_check(entry='your.svg') directly — it automatically audits viewBox coverage, margins, layers, gradients, and exact overlapping text pairs (no manual eval needed)."
+            "SVG Craft Standards. Honor the requested medium, aspect, palette, reference and output format. "
+            "For new art with an open brief, choose between two distinct compositions before detailing one. "
+            + art_study.brief(prompt)
+            + " Work back to front in editable semantic groups with an explicit viewBox. "
+            "When browser_check is available, check the actual file with mode='deep', art_proof=true. "
+            "Use the small and blurred views to decide what needs simplifying. Verify fine details on the original."
         )
     if domain == "3d":
         return (
@@ -355,10 +397,18 @@ def blueprint_messages(prompt, domain, files=None, apis=None):
         "2. Visual & Spatial Spec\n"
         "3. Inspection & Verification Plan"
     )
+    if domain in ("painting", "svg"):
+        system = (
+            "You are the visual development artist for an autonomous illustrator. Do not use tools. "
+            "Consider two genuinely different staging ideas and select one based on the requested mood. "
+            "Give a compact production plan (under 240 words) with a spatial map of major masses, "
+            "focal contrast, contact points, palette, file format and two visual checks. "
+            "Leave small details to the artist. Respect the requested medium. Do not write code."
+        )
     user_parts = [
         f"Domain: {domain}",
         f"User Task:\n{prompt}",
-        domain_build_guidance(domain),
+        domain_build_guidance(domain, prompt),
     ]
     if files:
         user_parts.append(
@@ -495,9 +545,9 @@ def request_visual_critique(
         return {"text": "", "seconds": 0.0, "error": "No readable screenshots"}
 
     domain_checks = {
+        "painting": art_study.brief(original_prompt + " painting") + " Judge the main render. The small studies show value grouping only.",
         "svg": (
-            "Check text legibility/truncation, overlapping labels or ticks, pointer/hand crossing numbers, "
-            "symmetry/alignment, stroke/fill contrast, and framing margins."
+            art_study.brief(original_prompt) + " Identify only visible failures relative to the brief."
         ),
         "3d": (
             "Check framing/clipping at all edges, object orientation & proportions (e.g. upside-down or floating parts), "
@@ -517,6 +567,9 @@ def request_visual_critique(
             "text": (
                 f"Task goal: {original_prompt[:500]}\n\n"
                 f"Inspect the rendered image(s) carefully. {domain_checks}\n"
+                "Only if present, check anatomy in the actual render. Trace visible joints to their attachments, "
+                "inspect hand or paw contact, support and occlusion. Respect intentional flight, perspective and clothing. "
+                "A joint diagram is intended geometry, not part of the picture. Do not count hidden limbs as missing.\n"
                 "List ONLY concrete, directly visible visual or geometric defects as short numbered bullets "
                 "(1-6 bullets, <= 220 words total), with exact element names and positions. "
                 "If a part looks inverted, clipped, floating, overlapping, or overly crude/geometric, call it out bluntly. "
@@ -603,15 +656,13 @@ def audit_visual_report(report, domain="web_ui"):
             f"layers={layers}, grad={defs.get('gradients', 0)}, filters={defs.get('filters', 0)}"
         )
         if s.get("clipped"):
-            issues.append(f"SVG#{sid} extends outside its viewBox; adjust coordinates/viewBox so all elements have 6-12% margin.")
+            issues.append(f"SVG#{sid} extends outside its viewBox; check whether the crop is intentional.")
         elif cov is not None and shapes >= 4:
             if cov < 25:
-                issues.append(f"SVG#{sid} subject is small ({cov}% of viewBox); scale composition to fill 55-82% cleanly.")
-            elif cov > 95 and m and min(m.values()) < 2.0:
-                issues.append(f"SVG#{sid} sits too close to viewBox edges (min margin {min(m.values())}%).")
+                issues.append(f"SVG#{sid} subject is small ({cov}% of viewBox); check legibility at the intended display size.")
         if domain == "svg" and shapes >= 6:
-            if defs.get("gradients", 0) == 0 and defs.get("filters", 0) == 0:
-                issues.append(f"SVG#{sid} has 0 gradients/filters; add directional gradients and subtle depth/bevel lighting.")
+            if ublk >= 3 and not defs.get("gradients") and not defs.get("filters"):
+                issues.append(f"SVG#{sid} has default black fills without gradients or filters. Verify the ink is intentional.")
             if layers < 3 and shapes >= 12:
                 issues.append(f"SVG#{sid} has only {layers} named <g id> layer(s); structure into clean semantic layers.")
         if ublk >= 3:
@@ -672,18 +723,29 @@ def build_polish_prompt(original_prompt, blueprint, domain, reports, pass_num=1)
             + "\n".join(critiques[:3])
         )
 
+    if domain == "painting":
+        parts.extend([domain_build_guidance(domain, original_prompt),
+            "Inspect the current painting at display size and in the value study. "
+            "Identify a visible shortfall relative to the brief. If there is none, stop. "
+            "For local corrections, append a new layer with region x y width height feather before the marks. Preserve unrelated areas. For global failures revise the responsible paint layers, re-render using paintover(action='paint') "
+            "and compare to the initial frame. Keep successful areas intact. Report any remaining weakness."])
+        return "\n\n".join(parts)
+    if domain in ("svg", "paintover"):
+        if domain == "svg":
+            focus = art_study.brief(original_prompt)
+            check = "Use browser_check on the edited file with art_proof=true and mode='deep' if available."
+        else:
+            focus = ("Compare the source, registered result, both mattes and difference map. "
+                     "Preserve the original silhouette outside the edit, alpha, stroke weight and local light direction.")
+            check = "Re-run paintover(action='render') with the original source after editing."
+        parts.extend([visual_craft_rubric(domain), focus, (
+            "Use only supplied views as evidence. State the strongest visible problem and where it occurs. "
+            "If none is visible, stop without speculative edits. Otherwise repair the smallest responsible layer. "
+            + check + " Compare against the previous render. Report any unverified details."
+        )])
+        return "\n\n".join(parts)
+
     craft_focus = {
-        "paintover": (
-            "Upgrade 2D paintover craft: scrutinize the zoomed compare.png (both dark & light mattes) and 1x result.png — "
-            "fix any boxy corners, misaligned tangents/buckles, wrong light/shadow side, overly dark/harsh cast shadow, "
-            "mismatched ink thickness, or leaked pixels. Edit the narrowest SVG layer(s), re-render via paintover(action='render') "
-            "into a fresh pass folder, and confirm border=0 and seamless 1x integration."
-        ),
-        "svg": (
-            "Upgrade visual craft to publication quality: refine silhouette proportions and fine mechanical/ornamental detail, "
-            "add layered highlights/engraving/bevels via gradients and subtle filters, verify all labels are legible with zero overlap, "
-            "and confirm clean 8-12% margins inside viewBox."
-        ),
         "3d": (
             "Upgrade 3D visual craft: verify hero silhouette richness across all angles (no bare sticks, flat blobs, or floating seams), "
             "ensure bright balanced lighting with readable midtones and ground surface detail, refine secondary foliage/details/materials, "
@@ -703,12 +765,9 @@ def build_polish_prompt(original_prompt, blueprint, domain, reports, pass_num=1)
 
     parts.append(visual_craft_rubric(domain))
 
-    verify_tool = "paintover(action='render')" if domain == "paintover" else "browser_check"
-    edit_line = (
-        "2. Use targeted edit calls on the existing paintover SVG layer(s) or job.json — fix every silhouette kink, tangent/angle mismatch, lighting-side error, lineweight mismatch, and cast-shadow seam."
-        if domain == "paintover"
-        else "2. Use targeted edit calls on the existing draft files — upgrade flat surfaces to procedural Canvas/SVG PBR textures, sculpt crude primitive geometry into layered silhouettes, and fix every seam/grounding/lighting defect."
-    )
+    verify_tool = "browser_check"
+    edit_line = ("2. Use targeted edits and preserve working interactions. "
+                 "Fix the most consequential visible defects first.")
     parts.append(
         "Polish Instructions:\n"
         "1. First state honest 1-10 scores for each rubric pillar and list every concrete visual/structural weakness you see in the rendered screenshot(s) — be brutally critical, NOT lenient.\n"

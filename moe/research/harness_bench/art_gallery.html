@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
+<title>Pi · Art selection</title>
+<style>
+:root {color-scheme:dark;font:16px/1.5 system-ui;color:#ede8de;background:#121414;--mint:#b3e5c7;--line:#373b38;--muted:#b9b9b1}
+*{box-sizing:border-box}body{padding:0 min(5vw,60px);max-width:1360px;margin:auto}p{max-width:78ch;color:var(--muted);white-space:pre-wrap}
+header,nav,h3,figcaption,.toolbar{display:flex;gap:12px;flex-wrap:wrap;justify-content:space-between;align-items:center}
+.mast{padding:45px 0 0}h1,h2{font:400 clamp(34px,5vw,62px)/1.1 Georgia;margin:10px 0}h2{font-size:clamp(30px,4vw,46px)}h3{margin-top:34px}
+.eyebrow{font:700 12px/1.4 system-ui;letter-spacing:.16em;text-transform:uppercase;color:var(--mint)}
+small,aside,figcaption,nav{font-size:14px;color:var(--muted);font-weight:400}aside{text-align:right}
+article{margin:38px 0 52px;padding-top:36px;border-top:1px solid var(--line)}
+button,a{font:inherit;color:inherit;cursor:pointer;text-decoration:none;border:1px solid var(--line);border-radius:22px;padding:7px 15px;background:#1b1e1e}
+button:hover,a:hover,button:focus-visible,button[aria-pressed="true"]{background:var(--mint);color:#13281d}
+figure{margin:0;min-width:0}figcaption{padding:8px 0}
+button.view{background:#1a1d1c;display:grid;width:100%;aspect-ratio:3/2;border-radius:8px;padding:0;overflow:hidden;cursor:zoom-in;place-items:center}
+img{display:block;min-height:0;min-width:0;width:100%;height:100%;object-fit:contain}
+.hero{max-width:960px;margin:28px auto 8px}.hero figcaption{display:none}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px}.selected button{border-color:var(--mint)}b{color:var(--mint)}
+.index{font-size:14px}.index a{overflow-wrap:anywhere}p,aside,h3{overflow-wrap:anywhere}article{scroll-margin-top:24px}nav{justify-content:center;gap:8px;margin-top:14px}details{border-top:1px solid var(--line);padding:14px 0}summary{cursor:pointer;color:var(--mint)}details figure{max-width:720px;margin:14px auto}details .view{aspect-ratio:auto}
+.notice{font-size:14px;color:#dda}dialog{background:#121414;border:1px solid var(--line);max-width:96vw;max-height:96vh;border-radius:8px}dialog img{width:auto;max-width:88vw;max-height:80vh}dialog button{display:block;margin:8px auto 0}dialog::backdrop{background:#050606de}
+.values img{filter:grayscale(1)}.small .view{aspect-ratio:auto;height:176px}.small .view img{width:130px;height:130px}
+@media(max-width:650px){.pair{grid-template-columns:1fr}aside{text-align:left}.toolbar{gap:5px;font-size:14px}.mast{padding-top:24px}}
+.replay{max-width:760px;margin:22px auto}.replay input{flex:1;min-width:70px;accent-color:var(--mint)}.replay output{min-width:82px}
+</style>
+<header class="mast"><div><div class="eyebrow">WarpDrive61 &nbsp; / &nbsp; Pi + Qwen4</div><h1>Art selection</h1></div>
+<div class="toolbar"><button data-mode="" aria-pressed="true">Color</button><button data-mode="values">Values</button><button data-mode="small">Small</button></div></header>
+<p>Each commission starts in a blank project. For each comparison the local model sees the same pair twice, with the order reversed. A revision needs both votes to replace the first draft.</p>
+<main><!--CASES--></main>
+<dialog><img alt="Enlarged render"><button>Close</button></dialog>
+<script>
+const dialog=document.querySelector("dialog"),modes=document.querySelectorAll("[data-mode]")
+document.querySelectorAll(".view").forEach(btn=>btn.onclick=()=>{dialog.querySelector("img").src=btn.dataset.image;dialog.showModal()})
+modes.forEach(btn=>btn.onclick=()=>{document.body.className=btn.dataset.mode;modes.forEach(b=>b.setAttribute("aria-pressed",String(b===btn)))})
+dialog.querySelector("button").onclick=()=>dialog.close()
+for (const nav of document.querySelectorAll('.replay')){
+ const frames=JSON.parse(nav.dataset.frames),hero=nav.closest('article').querySelector('.hero .view')
+ const play=nav.querySelector('button'),range=nav.querySelector('input'),out=nav.querySelector('output')
+ let timer
+ function set(i){
+   range.value=i
+   hero.querySelector('img').src=hero.dataset.image=frames[i]
+   out.textContent=i===frames.length-1?'Final':(i+1)+' / '+(frames.length-1)
+ }
+ function stop(){clearInterval(timer);timer=null;play.textContent='Replay'}
+ range.oninput=()=>{stop();set(+range.value)}
+ play.onclick=()=>{
+   if(timer){stop();return}
+   if(+range.value===frames.length-1)set(0)
+   play.textContent='Pause'
+   timer=setInterval(()=>{set(+range.value+1);if(+range.value===frames.length-1)stop()},420)
+ }
+}
+</script>
+</html>
