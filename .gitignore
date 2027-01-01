@@ -54,3 +54,6 @@ paper/bench/fetch_refs.py
 paper/data/s2_*.json
 paper/data/test_code_*.txt
 **/*.bak
+paper/jsa_stage2/contract/package.py
+moe/warp-inspect-*/
+moe/warp-pose-*/

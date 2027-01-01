@@ -16,6 +16,10 @@ WarpDrive61 runs **Qwen4-35B-A3B** (plus **Cyber-Tiel-Coder 35B A3B** and dense 
 
 > **Systems Preprint & Reproducibility Artifact:** *WarpDrive61: Sharing KV Memory with MoE Experts and Fast Recurrent Rollback on an 8 GiB Pascal Laptop* — **DOI:** [`10.5281/zenodo.25839284`](https://doi.org/10.5281/zenodo.25839284) · read [`paper/main.pdf`](paper/main.pdf), browse [`paper/README.md`](paper/README.md), or cite via [`CITATION.cff`](CITATION.cff). Reproduce figures and PDF non-destructively with `.\paper\reproduce.ps1 -Stage paper`.
 
+**Stage 2 research snapshot** | [Frozen implementation](https://github.com/narukami00/WarpDrive61/tree/v1.1-jsa) | [Data and code](https://doi.org/10.5281/zenodo.25868539) | [Verification instructions](paper/jsa_stage2/README.md)
+
+For development, see [Pi painting](moe/ART_PIPELINE.md), [anatomy tools](moe/ANATOMY.md) and [December inference experiments](moe/INFERENCE_PUSH_HANDOVER.md). Use the tagged checkout for study replication.
+
 ![WarpDrive61 Supernova Mint Dark Hero with Qwen4 80K, Native Vision, 43-Ribbon Wave, and Quadro P4000 Telemetry](moe/docs/screenshots/chat.png)
 
 ---
