@@ -1,0 +1,13 @@
+--- analyze_stage2_orig_341077e1.py
++++ analyze_stage2.py
+@@ -249,8 +249,8 @@
+     val_ord_s = 0.0
+     val_spec_s = 0.0
+     val_cell_regrets: dict[str, list[float]] = defaultdict(list)
+-    for blk, arms in sorted(b_pairs.items(), key=lambda kv: int(kv[0])):
+-        ro = arms.get("ord")
++    for blk, arms in sorted(b_pairs.items(), key=lambda kv: kv[0]):
++        ro = arms.get("ordinary") or arms.get("ord")
+         rs = arms.get("spec")
+         if not ro or not rs or ro["process"] not in data or rs["process"] not in data:
+             continue

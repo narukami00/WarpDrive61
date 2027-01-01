@@ -1,0 +1,97 @@
+Review the following generated Python library. Explain how missing keys, ties and empty inputs are handled and give two concise test cases. Do not rewrite the code.
+
+def select_00(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 10]
+    return min(eligible, key=lambda r: (r.get("cost", 20), r.get("id", "")), default=None)
+
+def select_01(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 11]
+    return min(eligible, key=lambda r: (r.get("cost", 21), r.get("id", "")), default=None)
+
+def select_02(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 12]
+    return min(eligible, key=lambda r: (r.get("cost", 22), r.get("id", "")), default=None)
+
+def select_03(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 13]
+    return min(eligible, key=lambda r: (r.get("cost", 23), r.get("id", "")), default=None)
+
+def select_04(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 14]
+    return min(eligible, key=lambda r: (r.get("cost", 24), r.get("id", "")), default=None)
+
+def select_05(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 15]
+    return min(eligible, key=lambda r: (r.get("cost", 25), r.get("id", "")), default=None)
+
+def select_06(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 16]
+    return min(eligible, key=lambda r: (r.get("cost", 26), r.get("id", "")), default=None)
+
+def select_07(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 17]
+    return min(eligible, key=lambda r: (r.get("cost", 27), r.get("id", "")), default=None)
+
+def select_08(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 18]
+    return min(eligible, key=lambda r: (r.get("cost", 28), r.get("id", "")), default=None)
+
+def select_09(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 19]
+    return min(eligible, key=lambda r: (r.get("cost", 29), r.get("id", "")), default=None)
+
+def select_10(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 20]
+    return min(eligible, key=lambda r: (r.get("cost", 30), r.get("id", "")), default=None)
+
+def select_11(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 21]
+    return min(eligible, key=lambda r: (r.get("cost", 31), r.get("id", "")), default=None)
+
+def select_12(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 22]
+    return min(eligible, key=lambda r: (r.get("cost", 32), r.get("id", "")), default=None)
+
+def select_13(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 23]
+    return min(eligible, key=lambda r: (r.get("cost", 33), r.get("id", "")), default=None)
+
+def select_14(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 24]
+    return min(eligible, key=lambda r: (r.get("cost", 34), r.get("id", "")), default=None)
+
+def select_15(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 25]
+    return min(eligible, key=lambda r: (r.get("cost", 35), r.get("id", "")), default=None)
+
+def select_16(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 26]
+    return min(eligible, key=lambda r: (r.get("cost", 36), r.get("id", "")), default=None)
+
+def select_17(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 27]
+    return min(eligible, key=lambda r: (r.get("cost", 37), r.get("id", "")), default=None)
+
+def select_18(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 28]
+    return min(eligible, key=lambda r: (r.get("cost", 38), r.get("id", "")), default=None)
+
+def select_19(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 29]
+    return min(eligible, key=lambda r: (r.get("cost", 39), r.get("id", "")), default=None)
+
+def select_20(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 30]
+    return min(eligible, key=lambda r: (r.get("cost", 40), r.get("id", "")), default=None)
+
+def select_21(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 31]
+    return min(eligible, key=lambda r: (r.get("cost", 41), r.get("id", "")), default=None)
+
+def select_22(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 32]
+    return min(eligible, key=lambda r: (r.get("cost", 42), r.get("id", "")), default=None)
+
+def select_23(rows):
+    eligible = [r for r in rows if r.get("active", True) and r.get("load", 0) <= 33]
+    return min(eligible, key=lambda r: (r.get("cost", 43), r.get("id", "")), default=None)

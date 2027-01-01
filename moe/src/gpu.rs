@@ -152,10 +152,13 @@ impl Gpu {
         }
     }
     pub fn free(&self) -> usize {
+        self.mem_info().0
+    }
+    pub fn mem_info(&self) -> (usize, usize) {
         unsafe {
             let (mut f, mut t) = (0, 0);
             check(cuMemGetInfo_v2(&mut f, &mut t));
-            f
+            (f, t)
         }
     }
     pub fn alloc(&self, n: usize) -> Ptr {

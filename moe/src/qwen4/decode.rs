@@ -6,6 +6,7 @@ mod prefill;
 mod probe;
 mod profile;
 mod sparse;
+mod study;
 mod sweep;
 mod vgraph;
 use super::*;
@@ -73,6 +74,7 @@ struct Runner {
     mtp_k: usize,
     skip_mtp_warm: bool,
     vgraphs: BTreeMap<(usize, usize, bool), vgraph::VerifyGraph>,
+    study: Option<study::StudyContext>,
 }
 
 fn resident(name: &str, cpu: usize) -> bool {
@@ -92,8 +94,26 @@ fn build(
     enable_profile: bool,
     sweep: bool,
     worker: bool,
+    mut study: Option<study::StudyContext>,
 ) -> Runner {
     let mut g = Gpu::from_cubin(include_bytes!("../../target/qwen4.cubin"));
+    if let Some(st) = study.as_mut() {
+        st.init_cuda_events(&g);
+        let (free_b, total_b) = g.mem_info();
+        st.emit_memory(
+            "init",
+            "after_context",
+            "cuda_context",
+            "init",
+            free_b as u64,
+            total_b as u64,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+    }
     let free = g.free();
     let device_bytes = |cpu| {
         model
@@ -295,8 +315,26 @@ fn build(
         model.body.warm_experts(warm_list);
     }
     let log_mem = std::env::var_os("WARP_Q4_MEM_LOG").is_some();
-    if log_mem {
-        eprintln!("mem_log event=after_dense free_mib={}", g.free() >> 20);
+    if log_mem || study.is_some() {
+        let (free_b, total_b) = g.mem_info();
+        if log_mem {
+            eprintln!("mem_log event=after_dense free_mib={}", free_b >> 20);
+        }
+        if let Some(st) = study.as_mut() {
+            st.emit_memory(
+                "init",
+                "after_dense",
+                "device_weights",
+                "alloc",
+                free_b as u64,
+                total_b as u64,
+                Some(size as u64),
+                None,
+                None,
+                None,
+                None,
+            );
+        }
     }
     let pool = Pool::new(model.body.clone(), threads);
     let recurrent = g.alloc(STATE * 4);
@@ -309,8 +347,31 @@ fn build(
     }
     let ple_state = g.alloc(10 * 8192 * 4);
     let arena = g.alloc(8 << 20);
-    if log_mem {
-        eprintln!("mem_log event=after_kv_sparse_state free_mib={}", g.free() >> 20);
+    if log_mem || study.is_some() {
+        let (free_b, total_b) = g.mem_info();
+        if log_mem {
+            eprintln!("mem_log event=after_kv_sparse_state free_mib={}", free_b >> 20);
+        }
+        if let Some(st) = study.as_mut() {
+            let kv_state_bytes = (STATE * 4)
+                + (ctx * 20480)
+                + Sparse::bytes(ctx, stage_rows)
+                + (10 * 8192 * 4)
+                + (8 << 20);
+            st.emit_memory(
+                "init",
+                "after_kv_sparse_state",
+                "kv_sparse_state",
+                "alloc",
+                free_b as u64,
+                total_b as u64,
+                Some(kv_state_bytes as u64),
+                None,
+                None,
+                None,
+                None,
+            );
+        }
     }
     let mut next = arena;
     let mut alloc = |n: u64| {
@@ -358,16 +419,52 @@ fn build(
     let hot_h = alloc(1280);
     let cpu_ex = alloc(16384);
     let workspace = prefill::Workspace::new(&g, max_batch);
-    if log_mem {
-        eprintln!("mem_log event=after_workspace free_mib={}", g.free() >> 20);
+    if log_mem || study.is_some() {
+        let (free_b, total_b) = g.mem_info();
+        if log_mem {
+            eprintln!("mem_log event=after_workspace free_mib={}", free_b >> 20);
+        }
+        if let Some(st) = study.as_mut() {
+            st.emit_memory(
+                "init",
+                "after_workspace",
+                "prefill_workspace",
+                "alloc",
+                free_b as u64,
+                total_b as u64,
+                Some(workspace.bytes as u64),
+                None,
+                None,
+                None,
+                None,
+            );
+        }
     }
     let mtp = if load_mtp {
         mtp::MtpDrafter::new(&g, &model, false)
     } else {
         None
     };
-    if log_mem {
-        eprintln!("mem_log event=after_mtp free_mib={}", g.free() >> 20);
+    if log_mem || study.is_some() {
+        let (free_b, total_b) = g.mem_info();
+        if log_mem {
+            eprintln!("mem_log event=after_mtp free_mib={}", free_b >> 20);
+        }
+        if let Some(st) = study.as_mut() {
+            st.emit_memory(
+                "init",
+                "after_mtp",
+                "mtp_drafter",
+                if mtp.is_some() { "alloc" } else { "skip" },
+                free_b as u64,
+                total_b as u64,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+        }
     }
     let default_reserve_mib: usize = if mtp.is_some() { 256 } else { 112 };
     let reserve_bytes: usize = std::env::var("WARP_Q4_HOT_RESERVE_MIB")
@@ -383,13 +480,33 @@ fn build(
         0
     };
     let mut hot = HotCache::new(&g, model.body.clone(), cpu, hot_budget, kv, ctx);
-    if log_mem {
-        eprintln!("mem_log event=after_hotcache free_mib={}", g.free() >> 20);
+    if log_mem || study.is_some() {
+        let (free_b, total_b) = g.mem_info();
+        if log_mem {
+            eprintln!("mem_log event=after_hotcache free_mib={}", free_b >> 20);
+        }
+        if let Some(st) = study.as_mut() {
+            let alloc_b = hot
+                .as_ref()
+                .map(|h| (h.fixed_cap() * hot::SLOT_BYTES + 40 * 256 * 8) as u64);
+            st.emit_memory(
+                "init",
+                "after_hotcache",
+                "hot_cache",
+                if hot.is_some() { "alloc" } else { "skip" },
+                free_b as u64,
+                total_b as u64,
+                alloc_b,
+                Some(reserve_bytes as u64),
+                None,
+                None,
+                None,
+            );
+        }
     }
     if let Some(h) = hot.as_mut() {
-        if !(hot_auto || hot_leftover) && std::env::var_os("WARP_Q4_ELASTIC").is_none() {
-            h.elastic = false;
-        }
+        let env_elastic = std::env::var("WARP_Q4_ELASTIC").ok();
+        h.elastic = study::resolve_hot_elastic(hot_auto, hot_leftover, env_elastic.as_deref());
         if sweep {
             h.elastic = std::env::var("WARP_Q4_ELASTIC").as_deref() == Ok("1");
             h.adaptive = std::env::var("WARP_Q4_ADAPTIVE").as_deref() == Ok("1");
@@ -978,8 +1095,26 @@ fn build(
     let trace =
         std::env::var_os("WARP_Q4_ROUTE_TRACE").map(|p| RouteTrace::create(Path::new(&p), cpu));
     let ple_prefetch = std::env::var_os("WARP_Q4_NO_PLE_PREFETCH").is_none();
-    if log_mem {
-        eprintln!("mem_log event=after_graphs free_mib={}", g.free() >> 20);
+    if log_mem || study.is_some() {
+        let (free_b, total_b) = g.mem_info();
+        if log_mem {
+            eprintln!("mem_log event=after_graphs free_mib={}", free_b >> 20);
+        }
+        if let Some(st) = study.as_mut() {
+            st.emit_memory(
+                "init",
+                "after_graphs",
+                "cuda_graph",
+                "capture",
+                free_b as u64,
+                total_b as u64,
+                None,
+                None,
+                Some(1),
+                None,
+                None,
+            );
+        }
     }
     Runner {
         workspace,
@@ -1039,10 +1174,341 @@ fn build(
         mtp_k: want_mtp.min(8),
         skip_mtp_warm: false,
         vgraphs: BTreeMap::new(),
+        study,
     }
 }
 
 impl Runner {
+    pub(super) fn flush_stripe_events(&mut self) {
+        let Some(hot) = self.hot.as_mut() else {
+            return;
+        };
+        if hot.stripe_events.is_empty() {
+            return;
+        }
+        let events: Vec<_> = hot.stripe_events.drain(..).collect();
+        let Some(st) = self.study.as_mut() else {
+            return;
+        };
+        use study::JsonField;
+        for ev in events {
+            st.emit(
+                "stripe",
+                ev.phase,
+                &[],
+                &[
+                    ("L", JsonField::U64(ev.live_l)),
+                    ("H", JsonField::U64(ev.high_water)),
+                    ("H_prev", JsonField::U64(ev.high_water_prev)),
+                    ("C", JsonField::U64(ev.ctx)),
+                    ("old_cap", JsonField::U64(ev.old_cap)),
+                    ("new_cap", JsonField::U64(ev.new_cap)),
+                    ("fixed_slots", JsonField::U64(ev.fixed_slots)),
+                    ("borrow_limit", JsonField::U64(ev.borrow_limit)),
+                    ("occupied_before", JsonField::U64(ev.occupied_before)),
+                    ("occupied_after", JsonField::U64(ev.occupied_after)),
+                    ("retired_slots", JsonField::U64(ev.retired_slots)),
+                    ("retire_ns", JsonField::U64(ev.retire_ns)),
+                    ("compute_fence_ns", JsonField::U64(ev.compute_fence_ns)),
+                    ("drain_ns", JsonField::U64(ev.drain_ns)),
+                    ("republish_ns", JsonField::U64(ev.republish_ns)),
+                    ("zeroed_keys", JsonField::U64(ev.zeroed_keys)),
+                    ("occupied_shrink", JsonField::Bool(ev.occupied_shrink)),
+                    ("pointer_safe", JsonField::Bool(ev.pointer_safe)),
+                ],
+            );
+        }
+    }
+
+    pub(super) fn emit_pp_chunk_routing_delta(&mut self, prev: &hot::PhaseRoutingStats) {
+        let (Some(hot), Some(st)) = (self.hot.as_ref(), self.study.as_mut()) else {
+            return;
+        };
+        let cur = &hot.phase_stats[study::RoutePhase::Prefill as usize];
+        let (fixed_occ, borrowed_occ) = hot.fixed_and_borrowed_occupied();
+        let pending = hot.pending_count();
+        let chunk_idx = st.req_pp_chunk_index;
+        st.req_pp_chunk_index += 1;
+        use study::JsonField;
+        st.emit(
+            "routing",
+            "pp_chunk",
+            &[("gpu_busy_ns", "no_per_layer_gpu_sync_in_timed_run")],
+            &[
+                ("chunk_index", JsonField::U64(chunk_idx)),
+                ("layers", JsonField::U64(cur.layers.saturating_sub(prev.layers))),
+                ("token_rows", JsonField::U64(cur.token_rows.saturating_sub(prev.token_rows))),
+                ("routes", JsonField::U64(cur.routes.saturating_sub(prev.routes))),
+                ("fixed_hits", JsonField::U64(cur.fixed_hits.saturating_sub(prev.fixed_hits))),
+                ("borrowed_hits", JsonField::U64(cur.borrowed_hits.saturating_sub(prev.borrowed_hits))),
+                ("misses", JsonField::U64(cur.misses.saturating_sub(prev.misses))),
+                ("cpu_routes", JsonField::U64(cur.cpu_routes.saturating_sub(prev.cpu_routes))),
+                ("streamed_routes", JsonField::U64(cur.streamed_routes.saturating_sub(prev.streamed_routes))),
+                ("padded_routes", JsonField::U64(cur.padded_routes.saturating_sub(prev.padded_routes))),
+                ("uploads_queued", JsonField::U64(cur.uploads_queued.saturating_sub(prev.uploads_queued))),
+                ("uploads_completed", JsonField::U64(cur.uploads_completed.saturating_sub(prev.uploads_completed))),
+                ("uploads_abandoned", JsonField::U64(cur.uploads_abandoned.saturating_sub(prev.uploads_abandoned))),
+                ("evict_replacement", JsonField::U64(cur.evict_replacement.saturating_sub(prev.evict_replacement))),
+                ("evict_retirement", JsonField::U64(cur.evict_retirement.saturating_sub(prev.evict_retirement))),
+                ("upload_payload_bytes", JsonField::U64(cur.upload_payload_bytes.saturating_sub(prev.upload_payload_bytes))),
+                ("h2d_bytes", JsonField::U64(cur.h2d_bytes.saturating_sub(prev.h2d_bytes))),
+                ("d2h_bytes", JsonField::U64(cur.d2h_bytes.saturating_sub(prev.d2h_bytes))),
+                ("d2d_bytes", JsonField::U64(cur.d2d_bytes.saturating_sub(prev.d2d_bytes))),
+                ("weight_bytes_cpu_logical", JsonField::U64(cur.weight_bytes_cpu_logical.saturating_sub(prev.weight_bytes_cpu_logical))),
+                ("fixed_occupied", JsonField::U64(fixed_occ)),
+                ("borrowed_occupied", JsonField::U64(borrowed_occ)),
+                ("pending", JsonField::U64(pending)),
+                ("upload_wait_ns", JsonField::U64(cur.upload_wait_ns.saturating_sub(prev.upload_wait_ns))),
+                ("gpu_busy_ns", JsonField::Null),
+                ("cpu_miss_ns", JsonField::U64(cur.cpu_miss_ns.saturating_sub(prev.cpu_miss_ns))),
+                ("gpu_target_pct", JsonField::U64(cur.gpu_target_pct)),
+                ("gpu_deficit_rows", JsonField::U64(cur.gpu_deficit_rows.saturating_sub(prev.gpu_deficit_rows))),
+            ],
+        );
+    }
+
+    pub(super) fn emit_phase_routing_totals(&mut self) {
+        let (Some(hot), Some(st)) = (self.hot.as_ref(), self.study.as_mut()) else {
+            return;
+        };
+        let (fixed_occ, borrowed_occ) = hot.fixed_and_borrowed_occupied();
+        let pending = hot.pending_count();
+        use study::JsonField;
+        for (idx, label) in [
+            (study::RoutePhase::Prefill as usize, "pp_total"),
+            (study::RoutePhase::Decode as usize, "decode_total"),
+            (study::RoutePhase::Verify as usize, "verify_total"),
+            (study::RoutePhase::Replay as usize, "replay_total"),
+        ] {
+            let cur = &hot.phase_stats[idx];
+            st.emit(
+                "routing",
+                label,
+                &[
+                    ("chunk_index", "phase_total_summary"),
+                    ("gpu_busy_ns", "no_per_layer_gpu_sync_in_timed_run"),
+                ],
+                &[
+                    ("chunk_index", JsonField::Null),
+                    ("layers", JsonField::U64(cur.layers)),
+                    ("token_rows", JsonField::U64(cur.token_rows)),
+                    ("routes", JsonField::U64(cur.routes)),
+                    ("fixed_hits", JsonField::U64(cur.fixed_hits)),
+                    ("borrowed_hits", JsonField::U64(cur.borrowed_hits)),
+                    ("misses", JsonField::U64(cur.misses)),
+                    ("cpu_routes", JsonField::U64(cur.cpu_routes)),
+                    ("streamed_routes", JsonField::U64(cur.streamed_routes)),
+                    ("padded_routes", JsonField::U64(cur.padded_routes)),
+                    ("uploads_queued", JsonField::U64(cur.uploads_queued)),
+                    ("uploads_completed", JsonField::U64(cur.uploads_completed)),
+                    ("uploads_abandoned", JsonField::U64(cur.uploads_abandoned)),
+                    ("evict_replacement", JsonField::U64(cur.evict_replacement)),
+                    ("evict_retirement", JsonField::U64(cur.evict_retirement)),
+                    ("upload_payload_bytes", JsonField::U64(cur.upload_payload_bytes)),
+                    ("h2d_bytes", JsonField::U64(cur.h2d_bytes)),
+                    ("d2h_bytes", JsonField::U64(cur.d2h_bytes)),
+                    ("d2d_bytes", JsonField::U64(cur.d2d_bytes)),
+                    ("weight_bytes_cpu_logical", JsonField::U64(cur.weight_bytes_cpu_logical)),
+                    ("fixed_occupied", JsonField::U64(fixed_occ)),
+                    ("borrowed_occupied", JsonField::U64(borrowed_occ)),
+                    ("pending", JsonField::U64(pending)),
+                    ("upload_wait_ns", JsonField::U64(cur.upload_wait_ns)),
+                    ("gpu_busy_ns", JsonField::Null),
+                    ("cpu_miss_ns", JsonField::U64(cur.cpu_miss_ns)),
+                    ("gpu_target_pct", JsonField::U64(cur.gpu_target_pct)),
+                    ("gpu_deficit_rows", JsonField::U64(cur.gpu_deficit_rows)),
+                ],
+            );
+        }
+    }
+
+    /// Untimed diagnostic twin helper: hash committed recurrent, PLE, sparse tail,
+    /// active streams, logits, and metadata state. Never invoked in timed trials.
+    pub(super) fn compute_state_digest(&self) -> String {
+        self.g.sync();
+        let mut h = study::Sha256::new();
+        h.update(&(self.at as u64).to_le_bytes());
+        h.update(&(self.mpos as u64).to_le_bytes());
+        for row in self.tail_pos3 {
+            for v in row {
+                h.update(&v.to_le_bytes());
+            }
+        }
+        for v in self.history.0 {
+            h.update(&v.unwrap_or(u32::MAX).to_le_bytes());
+        }
+        let mtp_kv = self.mtp.as_ref().map_or(u64::MAX, |m| m.kv_len() as u64);
+        h.update(&mtp_kv.to_le_bytes());
+        let mut hash_buf = |ptr: u64, floats: usize| {
+            let mut buf = vec![0f32; floats];
+            self.g.read(ptr, &mut buf);
+            let bytes = unsafe {
+                std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len() * 4)
+            };
+            h.update(bytes);
+        };
+        hash_buf(self.recurrent, STATE);
+        hash_buf(self.ple_state, 10 * 8192);
+        if let Some(s) = &self.sparse {
+            hash_buf(s.tail, 10 * 384);
+        }
+        hash_buf(self.streams, 8192);
+        hash_buf(self.logits, 248320);
+        h.finish_hex()
+    }
+
+    /// Controlled 1-token 40-layer replay for Experiment C (`used == 1`):
+    /// identical 40-layer single-token forward + head, NO internal `pump_uploads`,
+    /// read-only `HotCache` miss lookup, zero incidental MTP warming.
+    pub(super) fn replay_single_token(&mut self, id: u32) -> u32 {
+        assert!(self.at < self.ctx && id < 248320);
+        let mut row = [0.; 2048];
+        if self.ple_prefetch {
+            self.weights
+                .table
+                .gather_prefetch(&mut self.history, &[id], &mut row)
+                .expect("replay token lookup");
+        } else {
+            self.weights
+                .table
+                .gather(&mut self.history, &[id], &mut row)
+                .expect("replay token lookup");
+        }
+        if let Some(hot) = &mut self.hot {
+            hot.set_phase(study::RoutePhase::Replay);
+            hot.reserve_kv(&self.g, self.at + 1);
+        }
+        self.flush_stripe_events();
+        let mut input = [0f32; 2052];
+        let mut routed = [0f32; 2064];
+        self.g.floats(self.ple_input, &row);
+        self.embedding(id, &mut input[..2048]);
+        input[2048] = self.at as f32;
+        input[2049] = self.mpos as f32;
+        for (i, &graph) in self.plan.segments.iter().enumerate() {
+            let prev_hot = i > 0 && i - 1 >= self.plan.hot_min;
+            if i < self.cpu_layers {
+                if self.plan.merged_shared {
+                    if prev_hot {
+                        self.g.run_until_ex(graph, &self.plan.ready[i], &mut routed);
+                    } else {
+                        self.g
+                            .run_until(graph, &self.plan.ready[i], &input, &mut routed);
+                    }
+                } else {
+                    if prev_hot {
+                        self.g.run_ex(graph, &mut routed);
+                    } else {
+                        self.g.run(graph, &input, &mut routed);
+                    }
+                    self.g.replay(self.plan.shared[i]);
+                }
+                if i >= self.plan.hot_min {
+                    let miss_mask = self
+                        .hot
+                        .as_mut()
+                        .unwrap()
+                        .observe_decode_layer_replay(i, &routed);
+                    self.pool.eval_masked(
+                        self.weights.experts[i],
+                        &routed,
+                        miss_mask,
+                        self.g.staging_cpu_ex_mut(),
+                    );
+                    if let Some(ptr) = self.plan.rank_copy {
+                        self.g.upload_ranks(ptr, miss_mask);
+                    }
+                } else {
+                    self.pool.eval(self.weights.experts[i], &routed, &mut input);
+                }
+            } else if prev_hot {
+                self.g.run_ex(graph, &mut routed);
+            } else {
+                self.g.run(graph, &input, &mut routed);
+            }
+        }
+        self.tail_pos3 = [
+            self.tail_pos3[1],
+            self.tail_pos3[2],
+            [self.mpos as i32; 3],
+        ];
+        self.at += 1;
+        self.mpos += 1;
+        let next = self.predict_inner(true);
+        self.trim_table(1);
+        next
+    }
+
+    /// Controlled multi-token 40-layer replay for Experiment C (`used > 1`):
+    /// executes `ids` through all 40 layers with NO internal `pump_uploads`,
+    /// read-only `HotCache` lookup, and zero incidental MTP warming.
+    pub(super) fn replay_multi_token(&mut self, ids: &[u32]) -> u32 {
+        assert!(!ids.is_empty());
+        let mut rows = vec![0.; ids.len() * 2048];
+        if self.ple_prefetch {
+            self.weights
+                .table
+                .gather_prefetch(&mut self.history, ids, &mut rows)
+                .expect("replay multi lookup");
+        } else {
+            self.weights
+                .table
+                .gather(&mut self.history, ids, &mut rows)
+                .expect("replay multi lookup");
+        }
+        self.prompt_replay(ids, &rows);
+        self.trim_table(ids.len());
+        self.predict_inner(false)
+    }
+
+    /// Full per-request clean reset for Stage 2 study mode (KV, sparse pooled/tail,
+    /// recurrent, PLE state, history, MTP KV & counters, HotCache owners/freqs/clocks/cap).
+    pub(super) fn reset_full_study(&mut self) -> String {
+        self.g.sync();
+        if let Some(hot) = self.hot.as_mut() {
+            let burst = hot.burst_uploads;
+            hot.reset_for_sweep(&self.g, burst);
+            hot.reset_stats();
+        }
+        self.at = 0;
+        self.mpos = 0;
+        self.tail_pos3 = [[0; 3]; 3];
+        self.history = History::default();
+        self.g.clear(self.kv, self.ctx * 5120);
+        if let Some(s) = &self.sparse {
+            self.g.clear(s.pooled, 10 * s.groups * 128);
+            self.g.clear(s.tail, 10 * 384);
+        }
+        self.g.clear(self.recurrent, STATE);
+        self.g.clear(self.ple_state, 10 * 8192);
+        if let Some(m) = self.mtp.as_mut() {
+            m.hard_reset(&self.g);
+        }
+        self.g.sync();
+        let mut h = study::Sha256::new();
+        h.update(b"warp_study_reset_v1");
+        h.update(&(self.at as u64).to_le_bytes());
+        h.update(&(self.mpos as u64).to_le_bytes());
+        let (hot_res, hot_cap, hot_fixed, owner_dig) = match self.hot.as_ref() {
+            Some(hc) => {
+                assert_eq!(hc.resident(), 0, "HotCache not empty after reset");
+                assert_eq!(hc.cap, hc.fixed_cap(), "HotCache cap not reset to F");
+                (hc.resident() as u64, hc.cap as u64, hc.fixed_cap() as u64, hc.owner_digest())
+            }
+            None => (0, 0, 0, String::new()),
+        };
+        let mtp_kv = self.mtp.as_ref().map_or(0u64, |m| {
+            assert_eq!(m.kv_len(), 0, "MTP KV cursor not zero after reset");
+            m.kv_len() as u64
+        });
+        h.update(&hot_res.to_le_bytes());
+        h.update(&hot_cap.to_le_bytes());
+        h.update(&hot_fixed.to_le_bytes());
+        h.update(&mtp_kv.to_le_bytes());
+        h.update(owner_dig.as_bytes());
+        h.finish_hex()
+    }
+
     fn reset(&mut self) {
         if let Some(hot) = self.hot.as_mut() {
             hot.drain(&self.g);
@@ -1057,7 +1523,7 @@ impl Runner {
         self.g.clear(self.recurrent, STATE);
         self.g.clear(self.ple_state, 10 * 8192);
         if let Some(m) = self.mtp.as_mut() {
-            m.reset();
+            m.hard_reset(&self.g);
         }
         self.g.sync();
     }
@@ -1085,8 +1551,10 @@ impl Runner {
     fn step(&mut self, id: u32, ple: &[f32], predict: bool) -> Option<u32> {
         assert!(self.at < self.ctx && id < 248320);
         if let Some(hot) = &mut self.hot {
+            hot.set_phase(study::RoutePhase::Decode);
             hot.reserve_kv(&self.g, self.at + 1);
         }
+        self.flush_stripe_events();
         if self.profile.is_none() && self.trace.is_none() {
             let mut input = [0f32; 2052];
             let mut routed = [0f32; 2064];
@@ -1744,19 +2212,34 @@ pub fn run(
         "--worker cannot be combined with prompts or probes"
     );
     let start = Instant::now();
+    let study_ctx = study::StudyContext::from_env().unwrap_or_else(|e| {
+        eprintln!("STUDY_ABORT: {e}");
+        std::process::exit(2);
+    });
+    let in_study = study_ctx.is_some();
+    if in_study {
+        assert!(
+            !worker && !compare && !profile && probes.is_empty() && sweep.is_none(),
+            "WARP_STUDY_PLAN requires offline CLI mode (no worker/compare/profile/probe/sweep)"
+        );
+    }
     let model = Weights::open(body, table).expect("Qwen4 weights");
-    let sequences: Vec<_> = prompts
-        .iter()
-        .map(|prompt| {
-            let ids = model.vocab.single_turn(prompt, Effort::Off);
-            assert!(
-                n <= ctx && ids.len() <= ctx + 1 - n,
-                "prompt + generation exceeds --ctx"
-            );
-            eprintln!("Qwen4 greedy Ã‚Â· {} prompt tokens", ids.len());
-            ids
-        })
-        .collect();
+    let sequences: Vec<_> = if in_study {
+        Vec::new()
+    } else {
+        prompts
+            .iter()
+            .map(|prompt| {
+                let ids = model.vocab.single_turn(prompt, Effort::Off);
+                assert!(
+                    n <= ctx && ids.len() <= ctx + 1 - n,
+                    "prompt + generation exceeds --ctx"
+                );
+                eprintln!("Qwen4 greedy · {} prompt tokens", ids.len());
+                ids
+            })
+            .collect()
+    };
     let checking = std::env::var_os("WARP_Q4_VERIFY").is_some();
     let verify = checking && (batches.len() > 1 || compare);
     let probe_mv = std::env::var_os("WARP_Q4_PROBE_MV").is_some();
@@ -1778,7 +2261,12 @@ pub fn run(
         profile,
         sweep.is_some() || probe_mv,
         worker,
+        study_ctx,
     );
+    if in_study {
+        run_study(&mut runner, start, batches[0], ctx, threads);
+        return;
+    }
     if fast_worker {
         let enabled = |key: &str| std::env::var(key).as_deref() != Ok("0");
         runner.pipeline = runner.workspace.capacity >= 256 && enabled("WARP_Q4_PIPE_PP");
@@ -2080,6 +2568,572 @@ fn generate(
         tr.flush();
     }
     tokens
+}
+
+fn run_study(
+    runner: &mut Runner,
+    load_start: Instant,
+    batch: usize,
+    ctx_requested: usize,
+    threads: usize,
+) {
+    use study::JsonField;
+    let load_ns = load_start.elapsed().as_nanos() as u64;
+    let freq = study::qpc_freq();
+    let start_utc = study::utc_now_iso();
+    let pid = study::current_pid();
+
+    let plan = runner.study.as_ref().unwrap().plan.clone();
+    let recovery_mode = runner.study.as_ref().unwrap().recovery;
+    let empty_ev_ns = runner.study.as_ref().unwrap().empty_event_cal_ns;
+
+    let fixed_actual = runner.hot.as_ref().map_or(0, HotCache::fixed_cap);
+    let elastic_actual = runner.hot.as_ref().is_some_and(|h| h.elastic);
+    let adaptive_actual = runner.hot.as_ref().is_some_and(|h| h.adaptive);
+    let spec_env = std::env::var("WARP_Q4_SPEC").as_deref() == Ok("1");
+    let mtp_loaded = runner.mtp.is_some();
+    let mtp_k_actual = if mtp_loaded { runner.mtp_k } else { 0 };
+    let warm_actual = runner.mtp.as_ref().map_or(0, |m| m.warm_n);
+    let no_vgraph = std::env::var_os("WARP_Q4_NO_VGRAPH").is_some()
+        || matches!(recovery_mode, study::RecoveryMode::Trace | study::RecoveryMode::Replay);
+    let vgraph_enabled = spec_env && !no_vgraph;
+    let copy_enabled = spec_env;
+    let gpu_layers_actual = 40usize.saturating_sub(runner.cpu_layers);
+    let reserve_mib_actual = std::env::var("WARP_Q4_HOT_RESERVE_MIB")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(if mtp_loaded { 256 } else { 112 });
+    let hot_ceiling_actual = std::env::var("WARP_Q4_HOT_MIB")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+
+    // Fail-closed configuration verification against signed plan.
+    let mut mismatch: Option<(&str, String)> = None;
+    if runner.ctx != plan.ctx_requested {
+        mismatch = Some((
+            "ctx_mismatch",
+            format!("ctx_actual={} != ctx_requested={}", runner.ctx, plan.ctx_requested),
+        ));
+    } else if runner.cpu_layers != 40 {
+        mismatch = Some((
+            "cpu_layers_mismatch",
+            format!("cpu_layers={} != 40", runner.cpu_layers),
+        ));
+    } else if plan.fixed_target > 0 && fixed_actual != plan.fixed_target {
+        mismatch = Some((
+            "fixed_f_mismatch",
+            format!("fixed_actual={fixed_actual} != fixed_target={}", plan.fixed_target),
+        ));
+    } else if elastic_actual != plan.elastic_expected {
+        mismatch = Some((
+            "elastic_mismatch",
+            format!("elastic_actual={elastic_actual} != elastic_expected={}", plan.elastic_expected),
+        ));
+    } else if spec_env != plan.spec_expected {
+        mismatch = Some((
+            "spec_mismatch",
+            format!("spec_actual={spec_env} != spec_expected={}", plan.spec_expected),
+        ));
+    } else if mtp_k_actual != plan.mtp_expected {
+        mismatch = Some((
+            "mtp_mismatch",
+            format!("mtp_k_actual={mtp_k_actual} != mtp_expected={}", plan.mtp_expected),
+        ));
+    } else if warm_actual != plan.warm_expected {
+        mismatch = Some((
+            "warm_mismatch",
+            format!("warm_actual={warm_actual} != warm_expected={}", plan.warm_expected),
+        ));
+    } else if vgraph_enabled != plan.vgraph_expected {
+        mismatch = Some((
+            "vgraph_mismatch",
+            format!("vgraph_enabled={vgraph_enabled} != vgraph_expected={}", plan.vgraph_expected),
+        ));
+    } else if plan.reserve_mib > 0 && reserve_mib_actual != plan.reserve_mib {
+        mismatch = Some((
+            "reserve_mib_mismatch",
+            format!("reserve_mib_actual={reserve_mib_actual} != reserve_mib={}", plan.reserve_mib),
+        ));
+    } else if plan.hot_ceiling_mib > 0 && hot_ceiling_actual != plan.hot_ceiling_mib {
+        mismatch = Some((
+            "hot_ceiling_mismatch",
+            format!("hot_ceiling_actual={hot_ceiling_actual} != hot_ceiling_mib={}", plan.hot_ceiling_mib),
+        ));
+    }
+
+    let resolved_cfg = format!(
+        "{{\"study_build\":true,\"schema_version\":{},\"plan_sha256\":{},\"recovery_mode\":{},\"ctx_actual\":{},\"cpu_layers\":{},\"gpu_layers\":{},\"batch\":{},\"fixed_actual\":{},\"elastic\":{},\"adaptive\":{},\"spec\":{},\"mtp_loaded\":{},\"mtp_k\":{},\"warm_n\":{},\"vgraph_enabled\":{},\"copy_enabled\":{},\"stdout_during_tg\":false,\"empty_event_cal_ns\":{},\"audit_state_digest\":{}}}",
+        study::json_escape(&plan.schema_version),
+        study::json_escape(&plan.plan_sha256),
+        study::json_escape(recovery_mode.as_str()),
+        runner.ctx,
+        runner.cpu_layers,
+        gpu_layers_actual,
+        batch.min(runner.workspace.capacity),
+        fixed_actual,
+        elastic_actual,
+        adaptive_actual,
+        spec_env,
+        mtp_loaded,
+        mtp_k_actual,
+        warm_actual,
+        vgraph_enabled,
+        copy_enabled,
+        empty_ev_ns.map_or_else(|| "null".to_string(), |v| v.to_string()),
+        plan.audit_state_digest,
+    );
+
+    if let Some(st) = runner.study.as_mut() {
+        let mut ack_reasons: Vec<(&str, &str)> = vec![
+            ("host_boot_id", "populated_by_parent_harness"),
+            ("argv_json", "populated_by_parent_harness"),
+            ("env_json", "populated_by_parent_harness"),
+            ("gpu_uuid", "populated_by_parent_harness"),
+            ("paths_json", "populated_by_parent_harness"),
+            ("parent_pid", "populated_by_parent_harness"),
+            ("n_ubatch", "not_applicable_to_warp"),
+            ("health_ready_ns", "offline_cli_no_http_server"),
+            ("process_wall_ns", "populated_by_parent_harness"),
+            ("process_exit_qpc", "populated_by_parent_harness"),
+            ("flash_requested", "not_applicable_to_warp"),
+            ("flash_effective", "not_applicable_to_warp"),
+            ("idle_ok", "populated_by_parent_harness"),
+            ("exit_code", "process_running"),
+            ("stderr_sha256", "populated_by_parent_harness"),
+            ("stdout_sha256", "populated_by_parent_harness"),
+        ];
+        if mismatch.is_none() {
+            ack_reasons.push(("failure_code", "startup_ok_no_failure"));
+        }
+        st.emit(
+            "process",
+            "startup_ack",
+            &ack_reasons,
+            &[
+                ("experiment", JsonField::Str(plan.experiment.clone())),
+                ("block_id", JsonField::Str(plan.block_id.clone())),
+                ("arm", JsonField::Str(plan.arm.clone())),
+                ("cohort", JsonField::Str(plan.cohort.clone())),
+                ("host_boot_id", JsonField::Null),
+                ("argv_json", JsonField::Null),
+                ("env_json", JsonField::Null),
+                ("resolved_config_json", JsonField::Str(resolved_cfg)),
+                ("gpu_uuid", JsonField::Null),
+                ("backend_version", JsonField::Str("warp-qwen4-jsa-s2-v1".to_string())),
+                ("start_utc", JsonField::Str(start_utc)),
+                ("paths_json", JsonField::Null),
+                ("init_warnings_json", JsonField::Str("[]".to_string())),
+                ("pid", JsonField::U64(pid)),
+                ("parent_pid", JsonField::Null),
+                ("period", JsonField::U64(plan.period)),
+                ("ctx_requested", JsonField::U64(ctx_requested as u64)),
+                ("ctx_actual", JsonField::U64(runner.ctx as u64)),
+                ("slots", JsonField::U64(1)),
+                ("n_batch", JsonField::U64(batch.min(runner.workspace.capacity) as u64)),
+                ("n_ubatch", JsonField::Null),
+                ("cpu_threads", JsonField::U64(threads as u64)),
+                ("reserve_mib", JsonField::U64(reserve_mib_actual as u64)),
+                ("hot_ceiling_mib", JsonField::U64(hot_ceiling_actual as u64)),
+                ("fixed_target", JsonField::U64(plan.fixed_target as u64)),
+                ("fixed_actual", JsonField::U64(fixed_actual as u64)),
+                ("gpu_layers", JsonField::U64(gpu_layers_actual as u64)),
+                ("expert_cpu_layers", JsonField::U64(runner.cpu_layers as u64)),
+                ("load_ns", JsonField::U64(load_ns)),
+                ("health_ready_ns", JsonField::Null),
+                ("process_wall_ns", JsonField::Null),
+                ("process_exit_qpc", JsonField::Null),
+                ("flash_requested", JsonField::Null),
+                ("flash_effective", JsonField::Null),
+                ("elastic_enabled", JsonField::Bool(elastic_actual)),
+                ("adaptive_enabled", JsonField::Bool(adaptive_actual)),
+                ("spec_enabled", JsonField::Bool(spec_env)),
+                ("mtp_loaded", JsonField::Bool(mtp_loaded)),
+                ("copy_enabled", JsonField::Bool(copy_enabled)),
+                ("vgraph_enabled", JsonField::Bool(vgraph_enabled)),
+                ("idle_ok", JsonField::Null),
+                (
+                    "status",
+                    JsonField::Str(if mismatch.is_some() { "aborted_config" } else { "ready" }.to_string()),
+                ),
+                (
+                    "failure_code",
+                    mismatch.as_ref().map_or(JsonField::Null, |(c, _)| JsonField::Str((*c).to_string())),
+                ),
+                ("exit_code", JsonField::Null),
+                ("stderr_sha256", JsonField::Null),
+                ("stdout_sha256", JsonField::Null),
+            ],
+        );
+        let _ = st.flush();
+    }
+
+    eprintln!(
+        "STUDY_ACK plan_sha256={} fixed_actual={} elastic={} spec={} mtp_k={} warm={} vgraph={} recovery={} load_ms={:.2}",
+        plan.plan_sha256,
+        fixed_actual,
+        elastic_actual,
+        spec_env,
+        mtp_k_actual,
+        warm_actual,
+        vgraph_enabled,
+        recovery_mode.as_str(),
+        load_ns as f64 / 1e6
+    );
+
+    if let Some((code, msg)) = mismatch {
+        if let Some(st) = runner.study.as_mut() {
+            st.emit_exception(code, &msg, "abort_process");
+        }
+        eprintln!("STUDY_ABORT: {code}: {msg}");
+        std::process::exit(3);
+    }
+
+    let copy_rows = if spec_env {
+        Some(24.min(batch))
+    } else {
+        None
+    };
+
+    for req in &plan.requests {
+        if let Some(st) = runner.study.as_mut() {
+            st.begin_request(&req.request_id);
+        }
+        let start_qpc = study::qpc_now();
+        let body_bytes = std::fs::read(&req.body_path).unwrap_or_else(|e| {
+            let msg = format!("failed reading input '{}': {e}", req.body_path.display());
+            if let Some(st) = runner.study.as_mut() {
+                st.emit_exception("input_read_error", &msg, "abort_process");
+            }
+            eprintln!("STUDY_ABORT: {msg}");
+            std::process::exit(4);
+        });
+        let actual_body_sha = study::sha256_bytes(&body_bytes);
+        if actual_body_sha != req.body_sha256 {
+            let msg = format!(
+                "input '{}' sha256 mismatch: got {actual_body_sha} expected {}",
+                req.input_name, req.body_sha256
+            );
+            if let Some(st) = runner.study.as_mut() {
+                st.emit_exception("input_sha256_mismatch", &msg, "abort_process");
+            }
+            eprintln!("STUDY_ABORT: {msg}");
+            std::process::exit(4);
+        }
+        let body_text = String::from_utf8(body_bytes).unwrap_or_else(|_| {
+            let msg = format!("input '{}' is not valid UTF-8", req.input_name);
+            if let Some(st) = runner.study.as_mut() {
+                st.emit_exception("input_utf8_error", &msg, "abort_process");
+            }
+            eprintln!("STUDY_ABORT: {msg}");
+            std::process::exit(4);
+        });
+        let framed_str = study::format_qwen4_off_str(&body_text);
+        let frame_sha256 = study::sha256_bytes(framed_str.as_bytes());
+        let ids = runner.weights.vocab.single_turn(&body_text, Effort::Off);
+        let tokenized_qpc = study::qpc_now();
+
+        if req.budget == 0 || req.budget > runner.ctx || ids.len() > runner.ctx + 1 - req.budget {
+            let msg = format!(
+                "prompt {} + budget {} exceeds ctx {}",
+                ids.len(),
+                req.budget,
+                runner.ctx
+            );
+            if let Some(st) = runner.study.as_mut() {
+                st.emit_exception("ctx_overflow", &msg, "abort_process");
+            }
+            eprintln!("STUDY_ABORT: {msg}");
+            std::process::exit(5);
+        }
+
+        let input_ids_sha256 = study::sha256_u32_le(&ids);
+        let input_ids_path = plan
+            .output_dir
+            .join(format!("req{:02}_{}_input_ids.bin", req.ordinal, req.input_name));
+        let output_ids_path = plan
+            .output_dir
+            .join(format!("req{:02}_{}_output_ids.bin", req.ordinal, req.input_name));
+        let output_text_path = plan
+            .output_dir
+            .join(format!("req{:02}_{}_output.txt", req.ordinal, req.input_name));
+        study::write_u32_le_file(&input_ids_path, &ids).expect("write input_ids.bin");
+
+        // Full clean per-request reset BEFORE timed PP.
+        let cache_reset_digest = runner.reset_full_study();
+        let (free_pp0, total_pp0) = runner.g.mem_info();
+        if let Some(st) = runner.study.as_mut() {
+            st.current_phase = "pp".to_string();
+            st.emit_memory(
+                "pp",
+                "pp_start",
+                "snapshot",
+                "query",
+                free_pp0 as u64,
+                total_pp0 as u64,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+        }
+
+        // Timed Prompt Processing (PP): includes first predicted ID and end-of-PP upload pump.
+        let pp_start_qpc = study::qpc_now();
+        let (mut id, _bytes) = runner.extend(&ids, batch);
+        let first_ready_qpc = study::qpc_now();
+        let pp_ns = study::qpc_delta_ns(pp_start_qpc, first_ready_qpc, freq);
+
+        let (free_pp1, total_pp1) = runner.g.mem_info();
+        if let Some(st) = runner.study.as_mut() {
+            st.emit_memory(
+                "pp",
+                "pp_end",
+                "snapshot",
+                "query",
+                free_pp1 as u64,
+                total_pp1 as u64,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            st.current_phase = "tg".to_string();
+        }
+
+        // Timed Token Generation (TG): starts with first ID available, zero console I/O inside TG.
+        let tg_start_qpc = study::qpc_now();
+        let unified = runner.mtp.is_some() && runner.mtp_k > 0;
+        let mut copier = copy_rows.map(|rows| {
+            if unified {
+                copy::Copier::with_min(&ids, rows, 8)
+            } else {
+                copy::Copier::new(&ids, rows)
+            }
+        });
+        let mut verified = Vec::new().into_iter();
+        let mut tokens: Vec<u32> = Vec::with_capacity(req.budget);
+        let mut out_bytes: Vec<u8> = Vec::with_capacity(req.budget * 8);
+        let mut hit_eos = false;
+        loop {
+            tokens.push(id);
+            if matches!(id, 248044 | 248046) {
+                hit_eos = true;
+                break;
+            }
+            out_bytes.extend_from_slice(runner.weights.vocab.0.bytes(id));
+            if tokens.len() == req.budget {
+                break;
+            }
+            id = if verified.len() > 0 {
+                verified.next().unwrap()
+            } else if let Some(pred) = copier
+                .as_mut()
+                .and_then(|c| c.try_next(runner, &tokens, req.budget - tokens.len()))
+            {
+                verified = pred.into_iter();
+                verified.next().unwrap()
+            } else if runner.mtp.is_some() && runner.mtp_k > 0 {
+                verified = runner.mtp_next(id, req.budget - tokens.len()).into_iter();
+                verified.next().unwrap()
+            } else {
+                runner.advance(id)
+            };
+        }
+        let last_ready_qpc = study::qpc_now();
+        let tg_end_qpc = last_ready_qpc;
+        let tg_ns = study::qpc_delta_ns(tg_start_qpc, tg_end_qpc, freq);
+
+        // Post-TG untimed persistence & telemetry flush.
+        let (free_tg1, total_tg1) = runner.g.mem_info();
+        if let Some(st) = runner.study.as_mut() {
+            st.emit_memory(
+                "tg",
+                "tg_end",
+                "snapshot",
+                "query",
+                free_tg1 as u64,
+                total_tg1 as u64,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+        }
+        runner.flush_stripe_events();
+        runner.emit_phase_routing_totals();
+
+        let output_ids_sha256 = study::sha256_u32_le(&tokens);
+        study::write_u32_le_file(&output_ids_path, &tokens).expect("write output_ids.bin");
+        let output_text = String::from_utf8_lossy(&out_bytes).into_owned();
+        std::fs::write(&output_text_path, output_text.as_bytes()).expect("write output.txt");
+
+        let first_line = output_text.lines().next().unwrap_or("").trim().to_string();
+        let retrieval_score = if req.input_name == "needle50k" || req.input_name == "juniper1917" {
+            Some(if first_line.to_ascii_lowercase() == "amber falcon" {
+                "exact".to_string()
+            } else {
+                "miss".to_string()
+            })
+        } else {
+            None
+        };
+        let emitted_n = tokens.len() as u64;
+        let transitions_n = tokens.len().saturating_sub(1) as u64;
+        let internal_ns = pp_ns + tg_ns;
+        let pp_tok_s = if pp_ns > 0 {
+            Some(ids.len() as f64 / (pp_ns as f64 / 1e9))
+        } else {
+            None
+        };
+        let tg_transition_s = if transitions_n > 0 && tg_ns > 0 {
+            Some(transitions_n as f64 / (tg_ns as f64 / 1e9))
+        } else {
+            None
+        };
+        let stop_reason = if hit_eos { "eos" } else { "limit" };
+        let high_water_rows = runner.hot.as_ref().map_or(runner.at as u64, |h| h.high_water as u64);
+        let response_complete_qpc = study::qpc_now();
+
+        let raw_timings = format!(
+            "{{\"pp_ns\":{pp_ns},\"tg_ns\":{tg_ns},\"internal_ns\":{internal_ns},\"prompt_n\":{},\"emitted_n\":{emitted_n},\"transitions_n\":{transitions_n}}}",
+            ids.len()
+        );
+
+        let mut req_reasons: Vec<(&str, &str)> = vec![
+            ("client_send_qpc", "offline_cli_no_http_client"),
+            ("client_first_byte_qpc", "offline_cli_no_http_client"),
+            ("client_end_qpc", "offline_cli_no_http_client"),
+            ("client_first_token_qpc", "offline_cli_no_http_client"),
+            ("ready_to_send_ns", "offline_cli_no_http_client"),
+            ("client_wall_ns", "offline_cli_no_http_client"),
+            ("launch_to_response_ns", "computed_by_parent_harness"),
+        ];
+        if retrieval_score.is_none() {
+            req_reasons.push(("retrieval_score", "not_a_retrieval_workload"));
+        }
+        if pp_tok_s.is_none() {
+            req_reasons.push(("pp_tok_s", "pp_duration_zero"));
+        }
+        if tg_transition_s.is_none() {
+            req_reasons.push(("tg_transition_s", "transitions_zero_or_tg_duration_zero"));
+        }
+
+        if let Some(st) = runner.study.as_mut() {
+            let graph_captures = st.req_graph_captures;
+            let graph_capture_ns = st.req_graph_capture_ns;
+            let actual_warm_rows = st.req_warm_rows;
+            let warm_ns = st.req_warm_ns;
+            let warm_calls = st.req_warm_calls;
+            let mtp_proposed = st.req_mtp_proposed;
+            let mtp_accepted = st.req_mtp_accepted;
+            let mtp_attempts = st.req_mtp_attempts;
+            let copy_proposed = st.req_copy_proposed;
+            let copy_accepted = st.req_copy_accepted;
+            let copy_attempts = st.req_copy_attempts;
+            let rejections = st.req_rejections;
+            let draft_ns = st.req_draft_ns;
+            let verify_ns = st.req_verify_ns;
+            let rewind_ns = st.req_rewind_ns;
+            st.emit(
+                "request",
+                "request_complete",
+                &req_reasons,
+                &[
+                    ("input_name", JsonField::Str(req.input_name.clone())),
+                    ("body_sha256", JsonField::Str(actual_body_sha)),
+                    ("frame_sha256", JsonField::Str(frame_sha256)),
+                    ("input_ids_path", JsonField::Str(input_ids_path.to_string_lossy().into_owned())),
+                    ("input_ids_sha256", JsonField::Str(input_ids_sha256)),
+                    ("output_ids_path", JsonField::Str(output_ids_path.to_string_lossy().into_owned())),
+                    ("output_ids_sha256", JsonField::Str(output_ids_sha256)),
+                    ("output_text_path", JsonField::Str(output_text_path.to_string_lossy().into_owned())),
+                    ("stop_reason", JsonField::Str(stop_reason.to_string())),
+                    ("raw_timings_json", JsonField::Str(raw_timings)),
+                    ("cache_reset_digest", JsonField::Str(cache_reset_digest)),
+                    ("first_line", JsonField::Str(first_line)),
+                    (
+                        "retrieval_score",
+                        retrieval_score.map_or(JsonField::Null, JsonField::Str),
+                    ),
+                    ("ordinal", JsonField::U64(req.ordinal)),
+                    ("budget", JsonField::U64(req.budget as u64)),
+                    ("prompt_ids_n", JsonField::U64(ids.len() as u64)),
+                    ("prompt_evaluated_n", JsonField::U64(ids.len() as u64)),
+                    ("cached_n", JsonField::U64(0)),
+                    ("emitted_n", JsonField::U64(emitted_n)),
+                    ("transitions_n", JsonField::U64(transitions_n)),
+                    ("slot_id", JsonField::U64(0)),
+                    ("start_qpc", JsonField::U64(start_qpc)),
+                    ("tokenized_qpc", JsonField::U64(tokenized_qpc)),
+                    ("pp_start_qpc", JsonField::U64(pp_start_qpc)),
+                    ("first_ready_qpc", JsonField::U64(first_ready_qpc)),
+                    ("tg_start_qpc", JsonField::U64(tg_start_qpc)),
+                    ("last_ready_qpc", JsonField::U64(last_ready_qpc)),
+                    ("tg_end_qpc", JsonField::U64(tg_end_qpc)),
+                    ("response_complete_qpc", JsonField::U64(response_complete_qpc)),
+                    ("client_send_qpc", JsonField::Null),
+                    ("client_first_byte_qpc", JsonField::Null),
+                    ("client_end_qpc", JsonField::Null),
+                    ("client_first_token_qpc", JsonField::Null),
+                    ("ready_to_send_ns", JsonField::Null),
+                    ("pp_ns", JsonField::U64(pp_ns)),
+                    ("tg_ns", JsonField::U64(tg_ns)),
+                    ("internal_ns", JsonField::U64(internal_ns)),
+                    ("ttft_ns", JsonField::U64(pp_ns)),
+                    ("client_wall_ns", JsonField::Null),
+                    ("launch_to_response_ns", JsonField::Null),
+                    ("graph_captures", JsonField::U64(graph_captures)),
+                    ("graph_capture_ns", JsonField::U64(graph_capture_ns)),
+                    ("high_water_rows", JsonField::U64(high_water_rows)),
+                    ("effective_f", JsonField::U64(fixed_actual as u64)),
+                    ("actual_warm_rows", JsonField::U64(actual_warm_rows)),
+                    ("warm_ns", JsonField::U64(warm_ns)),
+                    ("warm_requested", JsonField::U64(warm_actual as u64)),
+                    ("warm_calls", JsonField::U64(warm_calls)),
+                    ("mtp_proposed", JsonField::U64(mtp_proposed)),
+                    ("mtp_accepted", JsonField::U64(mtp_accepted)),
+                    ("copy_proposed", JsonField::U64(copy_proposed)),
+                    ("copy_accepted", JsonField::U64(copy_accepted)),
+                    ("copy_attempts", JsonField::U64(copy_attempts)),
+                    ("mtp_attempts", JsonField::U64(mtp_attempts)),
+                    ("rejections", JsonField::U64(rejections)),
+                    ("draft_ns", JsonField::U64(draft_ns)),
+                    ("verify_ns", JsonField::U64(verify_ns)),
+                    ("rewind_ns", JsonField::U64(rewind_ns)),
+                    ("truncated", JsonField::Bool(false)),
+                    ("eos", JsonField::Bool(hit_eos)),
+                    ("empty_cache", JsonField::Bool(true)),
+                    ("prefix_reuse", JsonField::Bool(false)),
+                    ("output_valid", JsonField::Bool(emitted_n > 0)),
+                    ("telemetry_valid", JsonField::Bool(true)),
+                    ("pp_tok_s", pp_tok_s.map_or(JsonField::Null, JsonField::F64)),
+                    (
+                        "tg_transition_s",
+                        tg_transition_s.map_or(JsonField::Null, JsonField::F64),
+                    ),
+                ],
+            );
+            st.flush().expect("flush WARP_STUDY_LOG");
+        }
+        eprintln!(
+            "STUDY_REQ ordinal={} name={} prompt={} emitted={} transitions={} pp_ms={:.3} tg_ms={:.3} stop={}",
+            req.ordinal,
+            req.input_name,
+            ids.len(),
+            emitted_n,
+            transitions_n,
+            pp_ns as f64 / 1e6,
+            tg_ns as f64 / 1e6,
+            stop_reason
+        );
+    }
+    if let Some(st) = runner.study.as_mut() {
+        st.flush().expect("final flush WARP_STUDY_LOG");
+    }
 }
 #[test]
 #[ignore = "requires Pascal GPU"]

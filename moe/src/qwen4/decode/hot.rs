@@ -6,6 +6,7 @@ use crate::{
     gguf::{Map, Tensor},
     gpu::{Gpu, UploadStream},
 };
+use super::study::{self, RoutePhase};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -13,6 +14,56 @@ use std::{
     },
     thread::{self, JoinHandle},
 };
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct PhaseRoutingStats {
+    pub(super) layers: u64,
+    pub(super) token_rows: u64,
+    pub(super) routes: u64,
+    pub(super) fixed_hits: u64,
+    pub(super) borrowed_hits: u64,
+    pub(super) misses: u64,
+    pub(super) cpu_routes: u64,
+    pub(super) streamed_routes: u64,
+    pub(super) padded_routes: u64,
+    pub(super) uploads_queued: u64,
+    pub(super) uploads_completed: u64,
+    pub(super) uploads_abandoned: u64,
+    pub(super) evict_replacement: u64,
+    pub(super) evict_retirement: u64,
+    pub(super) upload_payload_bytes: u64,
+    pub(super) h2d_bytes: u64,
+    pub(super) d2h_bytes: u64,
+    pub(super) d2d_bytes: u64,
+    pub(super) weight_bytes_cpu_logical: u64,
+    pub(super) upload_wait_ns: u64,
+    pub(super) cpu_miss_ns: u64,
+    pub(super) gpu_target_pct: u64,
+    pub(super) gpu_deficit_rows: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct StripeCapEvent {
+    pub(super) phase: &'static str,
+    pub(super) live_l: u64,
+    pub(super) high_water: u64,
+    pub(super) high_water_prev: u64,
+    pub(super) ctx: u64,
+    pub(super) old_cap: u64,
+    pub(super) new_cap: u64,
+    pub(super) fixed_slots: u64,
+    pub(super) borrow_limit: u64,
+    pub(super) occupied_before: u64,
+    pub(super) occupied_after: u64,
+    pub(super) retired_slots: u64,
+    pub(super) retire_ns: u64,
+    pub(super) compute_fence_ns: u64,
+    pub(super) drain_ns: u64,
+    pub(super) republish_ns: u64,
+    pub(super) zeroed_keys: u64,
+    pub(super) occupied_shrink: bool,
+    pub(super) pointer_safe: bool,
+}
 
 pub(super) const SLOT_BYTES: usize = 1_900_544;
 const UP_OFF: u64 = 589_824;
@@ -85,6 +136,12 @@ pub(super) struct HotCache {
     pub(super) retire_calls: u64,
     pub(super) retire_slots: u64,
     pub(super) retire_us: u64,
+    // Stage 2 phase-separated routing & stripe telemetry
+    pub(super) current_phase: RoutePhase,
+    pub(super) high_water: usize,
+    pub(super) phase_stats: [PhaseRoutingStats; 4],
+    pub(super) stripe_events: Vec<StripeCapEvent>,
+    qpc_freq: u64,
 }
 
 impl HotCache {
@@ -214,7 +271,99 @@ impl HotCache {
             retire_calls: 0,
             retire_slots: 0,
             retire_us: 0,
+            current_phase: RoutePhase::Prefill,
+            high_water: 0,
+            phase_stats: std::array::from_fn(|_| PhaseRoutingStats::default()),
+            stripe_events: Vec::with_capacity(256),
+            qpc_freq: study::qpc_freq(),
         })
+    }
+
+    pub(super) fn set_phase(&mut self, phase: RoutePhase) {
+        self.current_phase = phase;
+    }
+
+    pub(super) fn fixed_and_borrowed_occupied(&self) -> (u64, u64) {
+        let fixed_occ = self.next_free.min(self.fixed) as u64;
+        let borrowed_occ = self.next_free.saturating_sub(self.fixed) as u64;
+        (fixed_occ, borrowed_occ)
+    }
+
+    pub(super) fn pending_count(&self) -> u64 {
+        self.pending.len() as u64
+    }
+
+    pub(super) fn owner_digest(&self) -> String {
+        let mut h = study::Sha256::new();
+        h.update(&(self.cap as u32).to_le_bytes());
+        h.update(&(self.next_free as u32).to_le_bytes());
+        for slot in 0..self.cap {
+            let v = match self.slot_owner[slot] {
+                Some(k) => k as u32,
+                None => u32::MAX,
+            };
+            h.update(&v.to_le_bytes());
+        }
+        h.finish_hex()
+    }
+
+    pub(super) fn is_fixed_ptr(&self, ptr: u64) -> bool {
+        let fixed_end = self.pool_base + (self.fixed * SLOT_BYTES) as u64;
+        ptr >= self.pool_base && ptr < fixed_end
+    }
+
+    pub(super) fn expert_payload_bytes(tensors: &[Tensor; 3]) -> u64 {
+        let gs = (tensors[0].len / 256) as u64;
+        let us = (tensors[1].len / 256) as u64;
+        let ds = (tensors[2].len / 256) as u64;
+        gs + us + ds
+    }
+
+    pub(super) fn record_direct_upload(&mut self, tensors: &[Tensor; 3]) {
+        let payload = Self::expert_payload_bytes(tensors);
+        let st = &mut self.phase_stats[self.current_phase as usize];
+        st.uploads_queued += 1;
+        st.uploads_completed += 1;
+        st.upload_payload_bytes += payload;
+        st.h2d_bytes += payload;
+    }
+
+    pub(super) fn record_ring_upload(&mut self, tensors: &[Tensor; 3]) {
+        let payload = Self::expert_payload_bytes(tensors);
+        let st = &mut self.phase_stats[self.current_phase as usize];
+        st.upload_payload_bytes += payload;
+        st.h2d_bytes += payload;
+    }
+
+    pub(super) fn record_prefill_layer_exec(
+        &mut self,
+        phase: RoutePhase,
+        rows: usize,
+        fixed_hits: u64,
+        borrowed_hits: u64,
+        cpu_routes: u64,
+        streamed_routes: u64,
+        weight_bytes_cpu_logical: u64,
+        cpu_miss_ns: u64,
+        gpu_target_pct: u64,
+        gpu_deficit_rows: u64,
+    ) {
+        let misses = cpu_routes + streamed_routes;
+        let routes = fixed_hits + borrowed_hits + misses;
+        debug_assert_eq!(routes, (rows * 8) as u64);
+        let st = &mut self.phase_stats[phase as usize];
+        st.layers += 1;
+        st.token_rows += rows as u64;
+        st.routes += routes;
+        st.fixed_hits += fixed_hits;
+        st.borrowed_hits += borrowed_hits;
+        st.misses += misses;
+        st.cpu_routes += cpu_routes;
+        st.streamed_routes += streamed_routes;
+        st.weight_bytes_cpu_logical += weight_bytes_cpu_logical;
+        st.cpu_miss_ns += cpu_miss_ns;
+        st.gpu_target_pct = gpu_target_pct;
+        st.gpu_deficit_rows += gpu_deficit_rows;
     }
 
     pub(super) fn min_layer(&self) -> usize {
@@ -264,39 +413,94 @@ impl HotCache {
     // rows and ordinary decode. Retire a complete stripe before handing bytes
     // back to attention. Never move live KV or change its original stride.
     pub(super) fn reserve_kv(&mut self, g: &Gpu, live: usize) {
-        let cap = self.fixed
-            + if self.elastic {
-                tail_count(self.ctx, live)
-            } else {
-                0
-            };
+        let h_prev = self.high_water;
+        self.high_water = self.high_water.max(live);
+        let borrow_limit = if self.elastic {
+            tail_count(self.ctx, live)
+        } else {
+            0
+        };
+        let cap = self.fixed + borrow_limit;
         if self.cap == cap {
             return;
         }
-        if self.next_free > cap {
-            let t0 = std::time::Instant::now();
+        let old_cap = self.cap;
+        let occupied_before = self.next_free;
+        let occupied_shrink = occupied_before > cap;
+        let mut retired = 0u64;
+        let mut zeroed_keys = 0u64;
+        let mut compute_fence_ns = 0u64;
+        let mut drain_ns = 0u64;
+        let mut republish_ns = 0u64;
+        let mut retire_ns = 0u64;
+        if occupied_shrink {
+            let t0 = study::qpc_now();
             g.sync();
+            let t1 = study::qpc_now();
+            compute_fence_ns = study::qpc_delta_ns(t0, t1, self.qpc_freq);
             self.drain(g);
-            let mut retired = 0u64;
+            let t2 = study::qpc_now();
+            drain_ns = study::qpc_delta_ns(t1, t2, self.qpc_freq);
             for slot in cap..self.next_free {
                 debug_assert!(!self.slot_in_flight[slot]);
                 if let Some(key) = self.slot_owner[slot].take() {
                     self.present[key] = 0;
                     self.evictions += 1;
+                    self.phase_stats[self.current_phase as usize].evict_retirement += 1;
                     retired += 1;
+                    zeroed_keys += 1;
                 }
             }
             self.next_free = cap;
             let bytes = unsafe {
                 std::slice::from_raw_parts(self.present.as_ptr().cast::<u8>(), TOTAL_KEYS * 8)
             };
+            let t3 = study::qpc_now();
             g.upload(self.device_table, bytes);
+            let t4 = study::qpc_now();
+            republish_ns = study::qpc_delta_ns(t3, t4, self.qpc_freq);
+            retire_ns = study::qpc_delta_ns(t0, t4, self.qpc_freq);
+            self.phase_stats[self.current_phase as usize].h2d_bytes += (TOTAL_KEYS * 8) as u64;
             self.retire_calls += 1;
             self.retire_slots += retired;
-            self.retire_us += t0.elapsed().as_micros() as u64;
+            self.retire_us += retire_ns / 1000;
         }
         self.clock %= cap;
         self.cap = cap;
+        // Verify no live borrowed slot overlaps [0, live * KV_STRIDE) in any KV layer.
+        let mut pointer_safe = true;
+        if self.next_free > self.fixed {
+            let live_bytes = live * KV_STRIDE;
+            for slot in self.fixed..self.next_free {
+                let off = tail_offset(self.ctx, slot - self.fixed);
+                let in_layer = off % (self.ctx * KV_STRIDE);
+                if in_layer < live_bytes {
+                    pointer_safe = false;
+                    break;
+                }
+            }
+        }
+        self.stripe_events.push(StripeCapEvent {
+            phase: self.current_phase.as_str(),
+            live_l: live as u64,
+            high_water: self.high_water as u64,
+            high_water_prev: h_prev as u64,
+            ctx: self.ctx as u64,
+            old_cap: old_cap as u64,
+            new_cap: cap as u64,
+            fixed_slots: self.fixed as u64,
+            borrow_limit: borrow_limit as u64,
+            occupied_before: occupied_before as u64,
+            occupied_after: self.next_free as u64,
+            retired_slots: retired,
+            retire_ns,
+            compute_fence_ns,
+            drain_ns,
+            republish_ns,
+            zeroed_keys,
+            occupied_shrink,
+            pointer_safe,
+        });
     }
 
     /// Offline sweep only. Test admission with empty slots, without re-reading
@@ -315,7 +519,10 @@ impl HotCache {
         self.step = 1;
         self.clock = 0;
         self.next_free = 0;
+        self.cap = self.fixed;
+        self.high_water = 0;
         self.step_misses.clear();
+        self.stripe_events.clear();
         self.burst_uploads = burst;
         g.clear(self.device_table, TOTAL_KEYS * 2);
         g.sync();
@@ -334,6 +541,8 @@ impl HotCache {
         self.retire_calls = 0;
         self.retire_slots = 0;
         self.retire_us = 0;
+        self.phase_stats = std::array::from_fn(|_| PhaseRoutingStats::default());
+        self.stripe_events.clear();
     }
 
     pub(super) fn fixed_cap(&self) -> usize {
@@ -358,6 +567,9 @@ impl HotCache {
         let step = self.step;
         let fixed_end = self.pool_base + (self.fixed * SLOT_BYTES) as u64;
         let mut miss_mask = 0u8;
+        let mut fh = 0u64;
+        let mut bh = 0u64;
+        let mut mi = 0u64;
         for h in 0..8 {
             let id = routed[2048 + h] as usize;
             let key = base + id;
@@ -369,11 +581,14 @@ impl HotCache {
                 self.hits += 1;
                 if ptr >= self.pool_base && ptr < fixed_end {
                     self.fixed_hits += 1;
+                    fh += 1;
                 } else {
                     self.borrowed_hits += 1;
+                    bh += 1;
                 }
             } else {
                 self.misses += 1;
+                mi += 1;
                 miss_mask |= 1 << h;
                 if self.freq[key] >= self.min_admit {
                     self.step_misses.push(key);
@@ -383,6 +598,52 @@ impl HotCache {
         if miss_mask == 0 {
             self.zero_miss_layers += 1;
         }
+        let st = &mut self.phase_stats[RoutePhase::Decode as usize];
+        st.layers += 1;
+        st.token_rows += 1;
+        st.routes += 8;
+        st.fixed_hits += fh;
+        st.borrowed_hits += bh;
+        st.misses += mi;
+        st.cpu_routes += mi;
+        miss_mask
+    }
+
+    /// Read-only miss mask query for Experiment C controlled 1-token replay:
+    /// uses exact current device residency without mutating frequencies, timestamps,
+    /// or admission queues, and logs execution stats exclusively under `RoutePhase::Replay`.
+    pub(super) fn observe_decode_layer_replay(&mut self, layer: usize, routed: &[f32; 2064]) -> u8 {
+        if layer < self.min_layer || layer >= self.cpu_layers {
+            return 0xff;
+        }
+        let base = layer * 256;
+        let fixed_end = self.pool_base + (self.fixed * SLOT_BYTES) as u64;
+        let mut miss_mask = 0u8;
+        let mut fh = 0u64;
+        let mut bh = 0u64;
+        let mut mi = 0u64;
+        for h in 0..8 {
+            let id = routed[2048 + h] as usize;
+            let ptr = self.present[base + id];
+            if ptr != 0 {
+                if ptr >= self.pool_base && ptr < fixed_end {
+                    fh += 1;
+                } else {
+                    bh += 1;
+                }
+            } else {
+                mi += 1;
+                miss_mask |= 1 << h;
+            }
+        }
+        let st = &mut self.phase_stats[RoutePhase::Replay as usize];
+        st.layers += 1;
+        st.token_rows += 1;
+        st.routes += 8;
+        st.fixed_hits += fh;
+        st.borrowed_hits += bh;
+        st.misses += mi;
+        st.cpu_routes += mi;
         miss_mask
     }
 
@@ -393,6 +654,10 @@ impl HotCache {
         let base = layer * 256;
         let step = self.step;
         let fixed_end = self.pool_base + (self.fixed * SLOT_BYTES) as u64;
+        let rows = selected.len() / 16;
+        let mut fh = 0u64;
+        let mut bh = 0u64;
+        let mut mi = 0u64;
         for row in selected.as_chunks::<16>().0 {
             for h in 0..8 {
                 let key = base + row[h] as usize;
@@ -404,17 +669,28 @@ impl HotCache {
                     self.hits += 1;
                     if ptr >= self.pool_base && ptr < fixed_end {
                         self.fixed_hits += 1;
+                        fh += 1;
                     } else {
                         self.borrowed_hits += 1;
+                        bh += 1;
                     }
                 } else {
                     self.misses += 1;
+                    mi += 1;
                     if self.freq[key] >= self.min_admit {
                         self.step_misses.push(key);
                     }
                 }
             }
         }
+        let st = &mut self.phase_stats[RoutePhase::Verify as usize];
+        st.layers += 1;
+        st.token_rows += rows as u64;
+        st.routes += (rows * 8) as u64;
+        st.fixed_hits += fh;
+        st.borrowed_hits += bh;
+        st.misses += mi;
+        st.cpu_routes += mi;
     }
 
     pub(super) fn observe_prefill_layer(&mut self, layer: usize, selected: &[f32]) {
@@ -500,11 +776,13 @@ impl HotCache {
         let scores = if track { &self.demand } else { &self.freq };
         let mut table_dirty = false;
         if !self.pending.is_empty() && self.upload_done.load(Ordering::Acquire) {
+            let completed = self.pending.len() as u64;
             for (key, slot, ptr) in self.pending.drain(..) {
                 self.present[key] = ptr;
                 self.slot_in_flight[slot] = false;
                 table_dirty = true;
             }
+            self.phase_stats[self.current_phase as usize].uploads_completed += completed;
         }
 
         let mut batch = Vec::new();
@@ -576,6 +854,7 @@ impl HotCache {
                     self.present[old] = 0;
                     table_dirty = true;
                     self.evictions += 1;
+                    self.phase_stats[self.current_phase as usize].evict_replacement += 1;
                     s
                 };
                 let ptr = if slot < self.fixed {
@@ -586,12 +865,17 @@ impl HotCache {
                 self.slot_owner[slot] = Some(key);
                 self.slot_in_flight[slot] = true;
                 self.pending.push((key, slot, ptr));
+                let payload = Self::expert_payload_bytes(&experts[key / 256]);
                 batch.push(UploadItem {
                     dst: ptr,
                     tensors: experts[key / 256],
                     expert_id: key % 256,
                 });
                 self.uploads += 1;
+                let st = &mut self.phase_stats[self.current_phase as usize];
+                st.uploads_queued += 1;
+                st.upload_payload_bytes += payload;
+                st.h2d_bytes += payload;
             }
         }
 
@@ -600,6 +884,7 @@ impl HotCache {
                 std::slice::from_raw_parts(self.present.as_ptr().cast::<u8>(), TOTAL_KEYS * 8)
             };
             g.upload(self.device_table, bytes);
+            self.phase_stats[self.current_phase as usize].h2d_bytes += (TOTAL_KEYS * 8) as u64;
         }
         if !batch.is_empty() {
             self.upload_done.store(false, Ordering::Release);
@@ -630,10 +915,13 @@ impl HotCache {
 
     /// Wait for any in-flight upload to complete and publish it.
     pub(super) fn drain(&mut self, g: &Gpu) {
+        let t0 = study::qpc_now();
         while !self.upload_done.load(Ordering::Acquire) {
             thread::yield_now();
         }
+        let wait_ns = study::qpc_delta_ns(t0, study::qpc_now(), self.qpc_freq);
         if !self.pending.is_empty() {
+            let completed = self.pending.len() as u64;
             for (key, slot, ptr) in self.pending.drain(..) {
                 self.present[key] = ptr;
                 self.slot_in_flight[slot] = false;
@@ -642,6 +930,10 @@ impl HotCache {
                 std::slice::from_raw_parts(self.present.as_ptr().cast::<u8>(), TOTAL_KEYS * 8)
             };
             g.upload(self.device_table, bytes);
+            let st = &mut self.phase_stats[self.current_phase as usize];
+            st.uploads_completed += completed;
+            st.upload_wait_ns += wait_ns;
+            st.h2d_bytes += (TOTAL_KEYS * 8) as u64;
         }
     }
 }
@@ -678,5 +970,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn analytical_borrowable_staircase_matches_contract() {
+        assert_eq!(ROWS, 928);
+        assert_eq!(tail_count(120_000, 0), 1_290);
+        assert_eq!(tail_count(120_000, 50_000), 750);
+        assert_eq!(tail_count(120_000, 100_000), 210);
+        assert_eq!(tail_count(120_000, 119_900), 0);
     }
 }

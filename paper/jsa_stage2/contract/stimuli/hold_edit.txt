@@ -1,0 +1,29 @@
+Rename the function rank to top_labels and update every call. Return the entire Python file with only these changes. Preserve formatting. No Markdown or explanation.
+
+from collections import Counter
+from pathlib import Path
+import sys
+
+
+def read_paths(paths):
+    for path in paths:
+        for line in Path(path).read_text(encoding="utf-8").splitlines():
+            name = line.strip()
+            if name and not name.startswith("#"):
+                yield name
+
+
+def rank(paths, limit=12):
+    counts = Counter(read_paths(paths))
+    return sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))[:limit]
+
+
+def main(args):
+    if not args:
+        raise SystemExit("Provide one or more input lists")
+    for label, count in rank(args):
+        print(f"{count} | {label}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

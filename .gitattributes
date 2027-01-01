@@ -8,7 +8,17 @@
 # Preserve exact bytes for all archived benchmark evidence, frozen prompts,
 # JSON manifests/ledgers, and logs across Windows (core.autocrlf=true) and Linux checkouts.
 paper/data/** -text
+paper/jsa_stage2/contract/** -text
 paper/figures/*.pdf binary
 paper/figures/*.png binary
 paper/main.pdf binary
 paper/warpdrive61_arxiv_src.zip binary
+
+paper/jsa_stage2/provenance/** -text
+paper/jsa_stage2/analyze_stage2.py -text
+paper/jsa_stage2/analysis/** -text
+
+# Preserve the deposited Stage 2 source bytes across native Windows and Unix.
+paper/jsa_stage2/** -text
+moe/Cargo.lock text eol=crlf
+moe/Cargo.toml text eol=crlf

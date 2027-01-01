@@ -169,7 +169,8 @@ pub(super) struct MtpDrafter {
     has_prev_stream: bool,
     warm_just_filled: bool,
     pub(super) warmed_tokens: usize,
-    warm_us: u128,
+    pub(super) warm_calls: u64,
+    pub(super) warm_us: u128,
     pub(super) proposed: usize,
     pub(super) accepted: usize,
     pub(super) attempts: usize,
@@ -329,6 +330,7 @@ impl MtpDrafter {
             has_prev_stream: false,
             warm_just_filled: false,
             warmed_tokens: 0,
+            warm_calls: 0,
             warm_us: 0,
             proposed: 0,
             accepted: 0,
@@ -340,6 +342,29 @@ impl MtpDrafter {
             cpu_us: 0,
             post_us: 0,
         })
+    }
+
+    pub(super) fn kv_len(&self) -> usize {
+        self.kv_len
+    }
+
+    pub(super) fn hard_reset(&mut self, g: &Gpu) {
+        g.clear(self.kv, (MTP_KV_CAP * 2048) / 4);
+        self.kv_len = 0;
+        self.warm_just_filled = false;
+        self.has_prev_stream = false;
+        self.proposed = 0;
+        self.accepted = 0;
+        self.attempts = 0;
+        self.rewinds = 0;
+        self.skips = 0;
+        self.draft_us = 0;
+        self.pre_us = 0;
+        self.cpu_us = 0;
+        self.post_us = 0;
+        self.warm_us = 0;
+        self.warmed_tokens = 0;
+        self.warm_calls = 0;
     }
 
     pub(super) fn reset(&mut self) {
@@ -363,12 +388,14 @@ impl MtpDrafter {
         self.post_us = 0;
         self.warm_us = 0;
         self.warmed_tokens = 0;
+        self.warm_calls = 0;
     }
 
-    fn ensure_warm_graph(&mut self, g: &mut Gpu) {
+    fn ensure_warm_graph(&mut self, g: &mut Gpu) -> Option<u64> {
         if self.warm_graph.is_some() {
-            return;
+            return None;
         }
+        let t_cap = study::qpc_now();
         let host_in = g.alloc_pinned(2050 * 4);
         let uploaded = g.event();
         let w = |key: &str| self.ptrs[&format!("blk.40.{key}")];
@@ -415,17 +442,20 @@ impl MtpDrafter {
             ],
         );
         let step = g.end();
+        let cap_ns = study::qpc_delta_ns(t_cap, study::qpc_now(), study::qpc_freq());
         self.warm_graph = Some(WarmGraph {
             step,
             uploaded,
             host_in,
         });
+        Some(cap_ns)
     }
 
     /// Populate blk.40's dense KV cache on the tail of a prefill chunk using only the
     /// attention K/V projections (skips attn_q, attention read, FFN, CPU experts, and
     /// 248K vocab head). Captured as a CUDA graph to eliminate WDDM launch overhead.
     /// No-op when `WARP_Q4_MTP_WARM` is 0 or unset.
+    /// Returns `(warmed_rows_this_call, optional_graph_capture_ns)`.
     pub(super) fn warm_kv_tail(
         &mut self,
         g: &mut Gpu,
@@ -434,10 +464,15 @@ impl MtpDrafter {
         tokens: &[u32],
         start_mpos: usize,
         is_prompt_start: bool,
-    ) {
+    ) -> (usize, Option<u64>) {
         if self.warm_n == 0 || tokens.is_empty() {
-            return;
+            return (0, None);
         }
+        assert!(
+            std::env::var("WARP_STUDY_RECOVERY")
+                .map_or(true, |v| matches!(v.trim().to_ascii_lowercase().as_str(), "" | "none" | "default")),
+            "Experiment C forbids incidental MTP KV warming"
+        );
         let t0 = Instant::now();
         let n = tokens.len();
         let (base_kv, start_r, use_prev) = warm_plan(
@@ -449,8 +484,11 @@ impl MtpDrafter {
             self.warm_n,
         );
         self.kv_len = base_kv;
+        let mut cap_ns = None;
+        let mut rows_this_call = 0usize;
         if start_r < n {
-            self.ensure_warm_graph(g);
+            self.warm_calls += 1;
+            cap_ns = self.ensure_warm_graph(g);
             let wg = self.warm_graph.as_ref().unwrap();
             let mut started = false;
             for r in start_r..n {
@@ -477,6 +515,7 @@ impl MtpDrafter {
                 started = true;
                 self.kv_len += 1;
                 self.warmed_tokens += 1;
+                rows_this_call += 1;
             }
             if started {
                 g.sync_event(&wg.uploaded);
@@ -487,6 +526,7 @@ impl MtpDrafter {
         self.has_prev_stream = true;
         self.warm_just_filled = self.kv_len > 0;
         self.warm_us += t0.elapsed().as_micros();
+        (rows_this_call, cap_ns)
     }
 
     pub(super) fn report(&self) {
@@ -539,12 +579,13 @@ impl MtpDrafter {
         }
     }
 
-    fn ensure_graphs(&mut self, g: &mut Gpu, target_streams: u64, vocab: u64) {
+    fn ensure_graphs(&mut self, g: &mut Gpu, target_streams: u64, vocab: u64) -> Option<u64> {
         if let Some(gr) = &self.graphs {
             if gr.target_streams == target_streams && gr.vocab == vocab {
-                return;
+                return None;
             }
         }
+        let t_cap = study::qpc_now();
         let host_in = g.alloc_pinned(2050 * 4);
         let host_routed = g.alloc_pinned(2064 * 4);
         let host_cpu_sum = g.alloc_pinned(2048 * 4);
@@ -648,6 +689,7 @@ impl MtpDrafter {
         g.capture_dtoh_ptr(host_res, self.res, 8);
         let post = g.end();
 
+        let cap_ns = study::qpc_delta_ns(t_cap, study::qpc_now(), study::qpc_freq());
         self.graphs = Some(MtpGraphs {
             target_streams,
             vocab,
@@ -660,6 +702,7 @@ impl MtpDrafter {
             host_cpu_sum,
             host_res,
         });
+        Some(cap_ns)
     }
 
     pub(super) fn draft_k(
@@ -672,8 +715,8 @@ impl MtpDrafter {
         current_tok: u32,
         start_pos: usize,
         k: usize,
-    ) -> (Vec<u32>, usize, usize, bool) {
-        self.ensure_graphs(g, target_streams, vocab);
+    ) -> (Vec<u32>, usize, usize, bool, Option<u64>) {
+        let cap_ns = self.ensure_graphs(g, target_streams, vocab);
         self.warm_just_filled = false;
         let t0 = Instant::now();
         let saved_kv = self.kv_len;
@@ -743,7 +786,7 @@ impl MtpDrafter {
             }
         }
         self.draft_us += t0.elapsed().as_micros();
-        (drafts, saved_kv, written, wrapped)
+        (drafts, saved_kv, written, wrapped, cap_ns)
     }
 
     pub(super) fn commit(
@@ -767,7 +810,9 @@ impl Runner {
         let vocab = self.device["output.weight"];
         let emb_off = self.weights.tensors["token_embd.weight"].offset as usize;
         let raw = self.weights.body.bytes();
-        let (drafts, saved_kv, written, wrapped) = mtp.draft_k(
+        let cursor_start = mtp.kv_len() as u64;
+        let t_draft = study::qpc_now();
+        let (drafts, saved_kv, written, wrapped, cap_ns) = mtp.draft_k(
             &mut self.g,
             &self.pool,
             vocab,
@@ -780,15 +825,49 @@ impl Runner {
             self.mpos,
             k,
         );
+        let draft_ns = study::qpc_delta_ns(t_draft, study::qpc_now(), study::qpc_freq());
         self.mtp = Some(mtp);
+        if let Some(cap) = cap_ns {
+            let (free_b, total_b) = self.g.mem_info();
+            if let Some(st) = self.study.as_mut() {
+                st.req_graph_captures += 1;
+                st.req_graph_capture_ns += cap;
+                st.emit_memory(
+                    "tg",
+                    "after_mtp_draft_graph_capture",
+                    "cuda_graph",
+                    "capture",
+                    free_b as u64,
+                    total_b as u64,
+                    None,
+                    None,
+                    Some(1),
+                    Some(cap),
+                    None,
+                );
+            }
+        }
+        if let Some(st) = self.study.as_mut() {
+            st.req_draft_ns += draft_ns;
+        }
         if drafts.is_empty() {
             return vec![self.advance(current)];
         }
         let mut inputs = Vec::with_capacity(drafts.len() + 1);
         inputs.push(current);
         inputs.extend_from_slice(&drafts);
+        if let Some(st) = self.study.as_mut() {
+            st.pending_source = "mtp";
+            st.pending_draft_ns = draft_ns;
+            st.pending_draft_cursor_start = Some(cursor_start);
+            st.pending_mtp_commit = Some((saved_kv, written, wrapped));
+        }
         let predictions = copy::verify(self, &inputs);
         let acc = predictions.len() - 1;
+        let already_committed = self
+            .study
+            .as_mut()
+            .is_some_and(|st| st.pending_mtp_commit.take().is_none());
         if let Some(m) = self.mtp.as_mut() {
             m.attempts += 1;
             m.proposed += drafts.len();
@@ -796,7 +875,9 @@ impl Runner {
             if predictions.len() < inputs.len() {
                 m.rewinds += 1;
             }
-            m.commit(saved_kv, written, wrapped, acc);
+            if !already_committed {
+                m.commit(saved_kv, written, wrapped, acc);
+            }
         }
         predictions
     }

@@ -1,0 +1,4 @@
+- A hybrid inference runtime gives unused attention memory to routed experts.
+- Synchronized retirement returns memory before attention writes reach it.
+- Recurrent rollback replays accepted rows without rerunning all expert layers.
+- Matched token traces separate prefill, decoding and recovery costs.

@@ -242,10 +242,10 @@ impl Runner {
                 let p3: Vec<[i32; 3]> = (0..tokens.len())
                     .map(|r| [(self.mpos + r) as i32; 3])
                     .collect();
-                bytes += self.prefill_ex(tokens, ple, Some(&p3), None, None);
+                bytes += self.prefill_ex(tokens, ple, Some(&p3), None, None, study::RoutePhase::Prefill);
                 self.mpos += tokens.len();
             } else {
-                bytes += self.prefill_ex(tokens, ple, None, None, None);
+                bytes += self.prefill_ex(tokens, ple, None, None, None, study::RoutePhase::Prefill);
                 self.mpos += tokens.len();
             }
             if idx + 1 < total_chunks {
@@ -281,6 +281,7 @@ impl Runner {
                 Some(&pos3[start..end]),
                 Some(&embds[start..end]),
                 None,
+                study::RoutePhase::Prefill,
             );
             if idx + 1 < total_chunks {
                 if let Some(hot) = self.hot.as_mut() {
@@ -295,8 +296,22 @@ impl Runner {
     pub(super) fn prompt_rewind(&mut self, ids: &[u32], rows: &[f32], trace: &RewindTrace) -> usize {
         assert_eq!(ids.len(), trace.n);
         assert_eq!(rows.len(), ids.len() * 2048);
-        let bytes = self.prefill_ex(ids, rows, None, None, Some(*trace));
+        let bytes = self.prefill_ex(ids, rows, None, None, Some(*trace), study::RoutePhase::Verify);
         self.mpos += ids.len();
+        bytes
+    }
+
+    /// Controlled 40-layer replay path for Experiment C (`WARP_STUDY_RECOVERY=replay`):
+    /// executes `ids` through all 40 layers with zero incidental MTP warming and read-only
+    /// `HotCache` lookup so `HotCache` owners/frequencies match the `trace` arm bit-for-bit.
+    pub(super) fn prompt_replay(&mut self, ids: &[u32], rows: &[f32]) -> usize {
+        assert!(!ids.is_empty());
+        assert_eq!(rows.len(), ids.len() * 2048);
+        let prev_skip = self.skip_mtp_warm;
+        self.skip_mtp_warm = true;
+        let bytes = self.prefill_ex(ids, rows, None, None, None, study::RoutePhase::Replay);
+        self.mpos += ids.len();
+        self.skip_mtp_warm = prev_skip;
         bytes
     }
 
@@ -354,12 +369,20 @@ impl Runner {
         pos3: Option<&[[i32; 3]]>,
         embds: Option<&[Option<&[f32]>]>,
         rewind: Option<RewindTrace>,
+        phase: study::RoutePhase,
     ) -> usize {
         let n = tokens.len();
         assert!(n > 0 && n <= self.workspace.capacity && self.at + n <= self.ctx);
+        let chunk_stats_before = self
+            .hot
+            .as_ref()
+            .filter(|_| phase == study::RoutePhase::Prefill && self.study.is_some())
+            .map(|h| h.phase_stats[study::RoutePhase::Prefill as usize].clone());
         if let Some(hot) = &mut self.hot {
+            hot.set_phase(phase);
             hot.reserve_kv(&self.g, self.at + n);
         }
+        self.flush_stripe_events();
         let b = n as u32;
         let timed = std::env::var_os("WARP_Q4_STAGE_TIMES").is_some();
         let begin = timed.then(Instant::now);
@@ -499,7 +522,10 @@ impl Runner {
         };
         g.launch("q4_expand_rows", 32, b, 256, &mut [sum, streams]);
         let fast_pp_gpu = self.fast_pp_gpu;
-        let stream_pp = self.stream_pp && self.workspace.stream_dma.is_some() && !prof;
+        let stream_pp = self.stream_pp
+            && self.workspace.stream_dma.is_some()
+            && !prof
+            && phase == study::RoutePhase::Prefill;
         if stream_pp {
             if let Some(hot) = self.hot.as_mut() {
                 if hot.free_slots() > 0 && hot.has_pending() {
@@ -893,6 +919,11 @@ impl Runner {
                 let mut stream_list: Vec<(usize, u16)> = Vec::new();
                 let mut cpu_present_buf = [0u64; 256];
                 let mut use_stream_this_layer = false;
+                let mut deficit_routes_layer = 0usize;
+                let mut pre_fixed_hits = 0u64;
+                let mut pre_borrowed_hits = 0u64;
+                let mut pre_cpu_routes = 0u64;
+                let mut pre_streamed_routes = 0u64;
                 if stream_pp && n >= 64 && std::env::var_os("WARP_Q4_NO_HOT_PREFILL").is_none() {
                     let base_pres: &[u64] = if let Some(hot) = self.hot.as_ref() {
                         if i >= hot.min_layer() {
@@ -921,6 +952,7 @@ impl Runner {
                     // (default 72%) so GPU and CPU finish together!
                     let target_gpu_routes = (total_routes * target_gpu_pct) / 100;
                     let deficit_routes = target_gpu_routes.saturating_sub(hot_routes);
+                    deficit_routes_layer = deficit_routes;
                     if deficit_routes >= 24 {
                         let min_routes = if n >= 200 { 3u16 } else { 2u16 };
                         let max_stream_exps = if n >= 200 { 96usize } else { 64usize };
@@ -944,6 +976,38 @@ impl Runner {
                         use_stream_this_layer = !stream_list.is_empty();
                     }
                 }
+                // Snapshot exact execution-time routing counts BEFORE any direct-slot mutation.
+                if phase == study::RoutePhase::Prefill || phase == study::RoutePhase::Replay {
+                    let use_hot_exec = hot_grid > 0;
+                    if let Some(hot) = self.hot.as_ref() {
+                        let pres = if i >= hot.min_layer() && use_hot_exec {
+                            Some(hot.present_layer(i))
+                        } else {
+                            None
+                        };
+                        for row in selected.as_chunks::<16>().0 {
+                            for &id in &row[..8] {
+                                let e = id as usize;
+                                let ptr = pres.map_or(0, |p| p[e]);
+                                if ptr != 0 {
+                                    if hot.is_fixed_ptr(ptr) {
+                                        pre_fixed_hits += 1;
+                                    } else {
+                                        pre_borrowed_hits += 1;
+                                    }
+                                } else if use_stream_this_layer && cpu_present_buf[e] != 0 {
+                                    pre_streamed_routes += 1;
+                                } else {
+                                    pre_cpu_routes += 1;
+                                }
+                            }
+                        }
+                    } else {
+                        pre_cpu_routes = (n * 8) as u64;
+                    }
+                }
+                let layer_cpu_bytes: u64;
+                let mut layer_cpu_ns = 0u64;
                 if hot_grid > 0 || use_stream_this_layer {
                     // Launch resident GPU experts before dispatching CPU misses.
                     let hot_q = expert;
@@ -1059,6 +1123,7 @@ impl Runner {
                                 for &(e, cnt) in &stream_list {
                                     if direct_list.len() < quota {
                                         if let Some(dst) = hot.claim_direct_slot(i, e) {
+                                            hot.record_direct_upload(&self.weights.experts[i]);
                                             direct_list.push((e, cnt, dst));
                                             continue;
                                         }
@@ -1070,6 +1135,11 @@ impl Runner {
                             }
                         } else {
                             ring_list = stream_list;
+                        }
+                        if let Some(hot) = self.hot.as_mut() {
+                            for _ in 0..ring_list.len() {
+                                hot.record_ring_upload(&self.weights.experts[i]);
+                            }
                         }
                         let dma = self.workspace.stream_dma.as_ref().unwrap();
                         let raw = self.weights.body.bytes();
@@ -1273,9 +1343,14 @@ impl Runner {
                         // while main thread joins the 7 workers to finish remaining CPU light misses!
                         enqueue_next(g);
                         let slot_map = self.pool.finish_masked_ranks_into(total_slots, dispatched);
-                        if let Some(t) = start { cpu += t.elapsed().as_micros(); }
+                        if let Some(t) = start {
+                            let us = t.elapsed().as_micros();
+                            cpu += us;
+                            layer_cpu_ns = (us * 1000) as u64;
+                        }
                         misses += miss_slots;
                         traffic += bytes;
+                        layer_cpu_bytes = bytes as u64;
                         let send_start = timed.then(Instant::now);
                         let map_bytes_len = slot_map.len() * 4;
                         unsafe {
@@ -1318,9 +1393,14 @@ impl Runner {
                             dst_miss,
                             sample_opt.as_mut(),
                         );
-                        if let Some(t) = start { cpu += t.elapsed().as_micros(); }
+                        if let Some(t) = start {
+                            let us = t.elapsed().as_micros();
+                            cpu += us;
+                            layer_cpu_ns = (us * 1000) as u64;
+                        }
                         misses += miss_slots;
                         traffic += bytes;
+                        layer_cpu_bytes = bytes as u64;
                         let send_start = timed.then(Instant::now);
                         let map_bytes_len = slot_map.len() * 4;
                         unsafe {
@@ -1352,9 +1432,14 @@ impl Runner {
                             pres,
                             sample_opt.as_mut(),
                         );
-                        if let Some(t) = start { cpu += t.elapsed().as_micros(); }
+                        if let Some(t) = start {
+                            let us = t.elapsed().as_micros();
+                            cpu += us;
+                            layer_cpu_ns = (us * 1000) as u64;
+                        }
                         misses += miss_slots;
                         traffic += bytes;
+                        layer_cpu_bytes = bytes as u64;
                         if let (Some(p), Some(s)) = (self.profile.as_mut(), sample_opt) {
                             p.add_batch(i, s);
                         }
@@ -1395,15 +1480,46 @@ impl Runner {
                         }
                     }
                     if let Some(hot) = self.hot.as_mut() {
-                        hot.observe_prefill_layer(i, selected);
+                        match phase {
+                            study::RoutePhase::Prefill => {
+                                hot.record_prefill_layer_exec(
+                                    phase,
+                                    n,
+                                    pre_fixed_hits,
+                                    pre_borrowed_hits,
+                                    pre_cpu_routes,
+                                    pre_streamed_routes,
+                                    layer_cpu_bytes,
+                                    layer_cpu_ns,
+                                    target_gpu_pct as u64,
+                                    deficit_routes_layer as u64,
+                                );
+                                hot.observe_prefill_layer(i, selected);
+                            }
+                            study::RoutePhase::Verify => {
+                                hot.observe_verify_layer(i, selected);
+                            }
+                            study::RoutePhase::Replay => {
+                                hot.record_prefill_layer_exec(
+                                    phase,
+                                    n,
+                                    pre_fixed_hits,
+                                    pre_borrowed_hits,
+                                    pre_cpu_routes,
+                                    0,
+                                    layer_cpu_bytes,
+                                    layer_cpu_ns,
+                                    0,
+                                    0,
+                                );
+                            }
+                            study::RoutePhase::Decode => {}
+                        }
                     }
                 } else {
                     if let (Some(p), Some(t)) = (self.profile.as_mut(), t_sh) {
                         g.record(&p.pp_d);
                         p.pp_shared_launch_ns += t.elapsed().as_nanos() as u64;
-                    }
-                    if let Some(hot) = self.hot.as_mut() {
-                        hot.observe_prefill_layer(i, selected);
                     }
                     enqueue_next(g);
                     if let Some(p) = self.profile.as_mut() {
@@ -1411,6 +1527,7 @@ impl Runner {
                             self.pool
                                 .batch_exact_profiled(self.weights.experts[i], x, selected);
                         traffic += bytes;
+                        layer_cpu_bytes = bytes as u64;
                         p.add_batch(i, sample);
                         let t_up = Instant::now();
                         g.record(&p.pp_a);
@@ -1423,8 +1540,47 @@ impl Runner {
                             t_pre = Some(Instant::now());
                         }
                     } else {
-                        traffic += self.pool.batch_exact(self.weights.experts[i], x, selected);
+                        let bytes = self.pool.batch_exact(self.weights.experts[i], x, selected);
+                        traffic += bytes;
+                        layer_cpu_bytes = bytes as u64;
                         g.floats(sum, x);
+                    }
+                    if let Some(hot) = self.hot.as_mut() {
+                        match phase {
+                            study::RoutePhase::Prefill => {
+                                hot.record_prefill_layer_exec(
+                                    phase,
+                                    n,
+                                    pre_fixed_hits,
+                                    pre_borrowed_hits,
+                                    pre_cpu_routes,
+                                    pre_streamed_routes,
+                                    layer_cpu_bytes,
+                                    layer_cpu_ns,
+                                    target_gpu_pct as u64,
+                                    deficit_routes_layer as u64,
+                                );
+                                hot.observe_prefill_layer(i, selected);
+                            }
+                            study::RoutePhase::Verify => {
+                                hot.observe_verify_layer(i, selected);
+                            }
+                            study::RoutePhase::Replay => {
+                                hot.record_prefill_layer_exec(
+                                    phase,
+                                    n,
+                                    pre_fixed_hits,
+                                    pre_borrowed_hits,
+                                    pre_cpu_routes,
+                                    0,
+                                    layer_cpu_bytes,
+                                    layer_cpu_ns,
+                                    0,
+                                    0,
+                                );
+                            }
+                            study::RoutePhase::Decode => {}
+                        }
                     }
                 }
             } else {
@@ -1524,12 +1680,25 @@ impl Runner {
                 p.pp_gpu_layers_pending = true;
             }
         }
-        if pos3.is_none() && rewind.is_none() && !prof && !self.skip_mtp_warm && self.mtp_k > 0 {
+        if phase == study::RoutePhase::Prefill
+            && pos3.is_none()
+            && rewind.is_none()
+            && !prof
+            && !self.skip_mtp_warm
+            && self.mtp_k > 0
+        {
+            if let Some(st) = self.study.as_ref() {
+                assert!(
+                    !st.in_verify && !st.in_replay,
+                    "MTP KV warm must never run during verification or replay"
+                );
+            }
             if let Some(mut mtp) = self.mtp.take() {
                 if mtp.warm_n > 0 {
                     let emb_off = self.weights.tensors["token_embd.weight"].offset as usize;
                     let raw = self.weights.body.bytes();
-                    mtp.warm_kv_tail(
+                    let t_warm = study::qpc_now();
+                    let (rows_warmed, cap_ns) = mtp.warm_kv_tail(
                         &mut self.g,
                         |tok, dst| {
                             let off = emb_off + tok as usize * 1152;
@@ -1540,9 +1709,40 @@ impl Runner {
                         self.mpos,
                         self.at == 0,
                     );
+                    let warm_ns = study::qpc_delta_ns(t_warm, study::qpc_now(), study::qpc_freq());
+                    if let Some(cap) = cap_ns {
+                        let (free_b, total_b) = self.g.mem_info();
+                        if let Some(st) = self.study.as_mut() {
+                            st.req_graph_captures += 1;
+                            st.req_graph_capture_ns += cap;
+                            st.emit_memory(
+                                "pp",
+                                "after_mtp_warm_graph_capture",
+                                "cuda_graph",
+                                "capture",
+                                free_b as u64,
+                                total_b as u64,
+                                None,
+                                None,
+                                Some(1),
+                                Some(cap),
+                                None,
+                            );
+                        }
+                    }
+                    if let Some(st) = self.study.as_mut() {
+                        if rows_warmed > 0 {
+                            st.req_warm_calls += 1;
+                            st.req_warm_rows += rows_warmed as u64;
+                            st.req_warm_ns += warm_ns;
+                        }
+                    }
                 }
                 self.mtp = Some(mtp);
             }
+        }
+        if let Some(prev) = chunk_stats_before {
+            self.emit_pp_chunk_routing_delta(&prev);
         }
         if let Some(p3) = pos3 {
             let old = self.tail_pos3;

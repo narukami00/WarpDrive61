@@ -701,9 +701,11 @@ impl VerifyGraph {
         let n = self.n;
         assert_eq!(inputs.len(), n);
         if let Some(hot) = &mut r.hot {
+            hot.set_phase(study::RoutePhase::Verify);
             hot.reserve_kv(&r.g, r.at + n);
             hot.publish_ready(&r.g);
         }
+        r.flush_stripe_events();
         let timed = std::env::var_os("WARP_Q4_STAGE_TIMES").is_some();
         let begin = timed.then(Instant::now);
         let (mut wait_us, mut cpu_us, mut send_us, mut misses) = (0u128, 0u128, 0u128, 0usize);

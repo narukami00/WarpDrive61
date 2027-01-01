@@ -1,0 +1,52 @@
+{
+  "code": {
+    "path": "paper/data/clean_v2/prompts/code.txt",
+    "sha256": "0bb171a0f151fe8a074c9be0ab8d16e79d001490e3c0ede2febbd080644c3f84",
+    "bytes": 101
+  },
+  "edit": {
+    "path": "paper/data/clean_v2/prompts/edit.txt",
+    "sha256": "29913cd743cf2d3a771ec1421889b1c502386b227531a66f7d29edfdf3c6dfb3",
+    "bytes": 898
+  },
+  "mixed": {
+    "path": "paper/data/clean_v2/prompts/mixed.txt",
+    "sha256": "3440cec91c67f78f3fd4cec6b1dda3a780fb637939a760dd89cd2b75e105a975",
+    "bytes": 11454
+  },
+  "needle50k": {
+    "path": "paper/data/clean_v2/prompts/needle50k.txt",
+    "sha256": "a7fce05e98f59ee88d33490e38d2a0df73f19b70714bc0f54360a707fa30a745",
+    "bytes": 217749
+  },
+  "novel": {
+    "path": "paper/data/clean_v2/prompts/novel.txt",
+    "sha256": "6c5d98ea8045f3b280aee37c312914f46f97d2ebd7b05298c5ba911b2413718e",
+    "bytes": 144
+  },
+  "source": {
+    "path": "paper/data/clean_v2/prompts/source.txt",
+    "sha256": "6a138c2cdbfddd95888274fad098b58995c3041d889facfc75d671ddc09024ae",
+    "bytes": 4855
+  },
+  "juniper1917": {
+    "path": "stimuli/juniper1917.txt",
+    "sha256": "5ad7a06f31ec1174d3576b8731cd392cc47da61ca9a98486b8cebd744b14e539",
+    "bytes": 150468
+  },
+  "hold_code": {
+    "path": "stimuli/hold_code.txt",
+    "sha256": "3b4fe5d598f660f0bf81efc82db263422c54227adb212986b2ead8e135953b78",
+    "bytes": 216
+  },
+  "hold_edit": {
+    "path": "stimuli/hold_edit.txt",
+    "sha256": "edc9aa9b45263b46e91bd6285c260fba6eed001002af48584b5b2d922d1d3738",
+    "bytes": 833
+  },
+  "hold_source": {
+    "path": "stimuli/hold_source.txt",
+    "sha256": "6de2cf9c417af0ee1736009d247caef845447b68740fbcec343f4fbced467bc4",
+    "bytes": 4917
+  }
+}

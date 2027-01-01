@@ -1,0 +1,1 @@
+Write a Python function that returns contiguous runs of equal values as (value, count) tuples. Include three assert tests covering an empty list, a singleton, and repeated nonadjacent values. Return only Python code.

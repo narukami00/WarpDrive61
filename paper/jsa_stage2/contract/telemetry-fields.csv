@@ -1,0 +1,319 @@
+record,grain,field,type
+common,all,study_id,string
+common,all,run_id,string
+common,all,attempt_id,string
+common,all,process_id,string
+common,all,request_id,string
+common,all,phase,string
+common,all,missing_reasons_json,string
+common,all,event_seq,uint64
+common,all,qpc,uint64
+common,all,qpc_frequency_hz,uint64
+manifest,campaign,schema_version,string
+manifest,campaign,contract_sha256,string
+manifest,campaign,schedule_sha256,string
+manifest,campaign,input_manifest_sha256,string
+manifest,campaign,analysis_sha256,string
+manifest,campaign,source_commit,string
+manifest,campaign,diff_sha256,string
+manifest,campaign,compiler_flags,string
+manifest,campaign,compiler_versions,string
+manifest,campaign,exe_sha256,string
+manifest,campaign,loaded_modules_sha256_json,string
+manifest,campaign,shard1_sha256,string
+manifest,campaign,shard2_sha256,string
+manifest,campaign,tokenizer_sha256,string
+manifest,campaign,chat_frame_sha256,string
+manifest,campaign,quant_tensor_layout_sha256,string
+manifest,campaign,hardware_json,string
+manifest,campaign,os_driver_cuda_json,string
+manifest,campaign,affinity_json,string
+manifest,campaign,power_plan,string
+manifest,campaign,sensor_capabilities_json,string
+manifest,campaign,registration_uri,string
+process,launch,experiment,string
+process,launch,block_id,string
+process,launch,arm,string
+process,launch,cohort,string
+process,launch,host_boot_id,string
+process,launch,argv_json,string
+process,launch,env_json,string
+process,launch,resolved_config_json,string
+process,launch,gpu_uuid,string
+process,launch,backend_version,string
+process,launch,start_utc,string
+process,launch,paths_json,string
+process,launch,init_warnings_json,string
+process,launch,pid,uint64
+process,launch,parent_pid,uint64
+process,launch,period,uint64
+process,launch,ctx_requested,uint64
+process,launch,ctx_actual,uint64
+process,launch,slots,uint64
+process,launch,n_batch,uint64
+process,launch,n_ubatch,uint64
+process,launch,cpu_threads,uint64
+process,launch,reserve_mib,uint64
+process,launch,hot_ceiling_mib,uint64
+process,launch,fixed_target,uint64
+process,launch,fixed_actual,uint64
+process,launch,gpu_layers,uint64
+process,launch,expert_cpu_layers,uint64
+process,launch,load_ns,uint64
+process,launch,health_ready_ns,uint64
+process,launch,process_wall_ns,uint64
+process,launch,process_exit_qpc,uint64
+process,launch,flash_requested,bool
+process,launch,flash_effective,bool
+process,launch,elastic_enabled,bool
+process,launch,adaptive_enabled,bool
+process,launch,spec_enabled,bool
+process,launch,mtp_loaded,bool
+process,launch,copy_enabled,bool
+process,launch,vgraph_enabled,bool
+process,launch,idle_ok,bool
+process,launch,status,string
+process,launch,failure_code,string
+process,launch,exit_code,string
+process,launch,stderr_sha256,string
+process,launch,stdout_sha256,string
+request,request,input_name,string
+request,request,body_sha256,string
+request,request,frame_sha256,string
+request,request,input_ids_path,string
+request,request,input_ids_sha256,string
+request,request,output_ids_path,string
+request,request,output_ids_sha256,string
+request,request,output_text_path,string
+request,request,stop_reason,string
+request,request,raw_timings_json,string
+request,request,cache_reset_digest,string
+request,request,first_line,string
+request,request,retrieval_score,string
+request,request,ordinal,uint64
+request,request,budget,uint64
+request,request,prompt_ids_n,uint64
+request,request,prompt_evaluated_n,uint64
+request,request,cached_n,uint64
+request,request,emitted_n,uint64
+request,request,transitions_n,uint64
+request,request,slot_id,uint64
+request,request,start_qpc,uint64
+request,request,tokenized_qpc,uint64
+request,request,pp_start_qpc,uint64
+request,request,first_ready_qpc,uint64
+request,request,tg_start_qpc,uint64
+request,request,last_ready_qpc,uint64
+request,request,tg_end_qpc,uint64
+request,request,response_complete_qpc,uint64
+request,request,client_send_qpc,uint64
+request,request,client_first_byte_qpc,uint64
+request,request,client_end_qpc,uint64
+request,request,client_first_token_qpc,uint64
+request,request,ready_to_send_ns,uint64
+request,request,pp_ns,uint64
+request,request,tg_ns,uint64
+request,request,internal_ns,uint64
+request,request,ttft_ns,uint64
+request,request,client_wall_ns,uint64
+request,request,launch_to_response_ns,uint64
+request,request,graph_captures,uint64
+request,request,graph_capture_ns,uint64
+request,request,high_water_rows,uint64
+request,request,effective_f,uint64
+request,request,actual_warm_rows,uint64
+request,request,warm_ns,uint64
+request,request,warm_requested,uint64
+request,request,warm_calls,uint64
+request,request,mtp_proposed,uint64
+request,request,mtp_accepted,uint64
+request,request,copy_proposed,uint64
+request,request,copy_accepted,uint64
+request,request,copy_attempts,uint64
+request,request,mtp_attempts,uint64
+request,request,rejections,uint64
+request,request,draft_ns,uint64
+request,request,verify_ns,uint64
+request,request,rewind_ns,uint64
+request,request,truncated,bool
+request,request,eos,bool
+request,request,empty_cache,bool
+request,request,prefix_reuse,bool
+request,request,output_valid,bool
+request,request,telemetry_valid,bool
+request,request,pp_tok_s,float64
+request,request,tg_transition_s,float64
+sample,200ms+boundaries,sample_seq,uint64
+sample,200ms+boundaries,working_set_bytes,uint64
+sample,200ms+boundaries,peak_working_set_bytes,uint64
+sample,200ms+boundaries,private_usage_bytes,uint64
+sample,200ms+boundaries,pagefile_usage_bytes,uint64
+sample,200ms+boundaries,peak_pagefile_usage_bytes,uint64
+sample,200ms+boundaries,fault_count_u32,uint64
+sample,200ms+boundaries,cpu_user_100ns,uint64
+sample,200ms+boundaries,cpu_kernel_100ns,uint64
+sample,200ms+boundaries,read_ops,uint64
+sample,200ms+boundaries,write_ops,uint64
+sample,200ms+boundaries,read_bytes,uint64
+sample,200ms+boundaries,write_bytes,uint64
+sample,200ms+boundaries,physical_available_bytes,uint64
+sample,200ms+boundaries,commit_total_bytes,uint64
+sample,200ms+boundaries,commit_limit_bytes,uint64
+sample,200ms+boundaries,file_cache_bytes,uint64
+sample,200ms+boundaries,gpu_pid_dedicated_bytes,uint64
+sample,200ms+boundaries,gpu_pid_shared_bytes,uint64
+sample,200ms+boundaries,host_cpu_pct,float64
+sample,200ms+boundaries,process_cpu_pct,float64
+sample,200ms+boundaries,host_page_reads_s,float64
+sample,200ms+boundaries,host_pages_input_s,float64
+sample,200ms+boundaries,host_pages_output_s,float64
+sample,200ms+boundaries,disk_read_Bps,float64
+sample,200ms+boundaries,disk_write_Bps,float64
+sample,200ms+boundaries,cpu_clock_mhz,float64
+gpu,1000ms+boundaries,graphics_mhz,float64
+gpu,1000ms+boundaries,sm_mhz,float64
+gpu,1000ms+boundaries,mem_mhz,float64
+gpu,1000ms+boundaries,temp_C,float64
+gpu,1000ms+boundaries,power_W,float64
+gpu,1000ms+boundaries,power_limit_W,float64
+gpu,1000ms+boundaries,gpu_busy_pct,float64
+gpu,1000ms+boundaries,mem_busy_pct,float64
+gpu,1000ms+boundaries,pcie_rx_kBps,float64
+gpu,1000ms+boundaries,pcie_tx_kBps,float64
+gpu,1000ms+boundaries,pstate,string
+gpu,1000ms+boundaries,clocks_event_reasons,string
+gpu,1000ms+boundaries,pcie_gen_width,string
+gpu,1000ms+boundaries,other_processes_json,string
+gpu,1000ms+boundaries,vram_used_bytes,uint64
+gpu,1000ms+boundaries,vram_free_bytes,uint64
+gpu,1000ms+boundaries,vram_total_bytes,uint64
+memory,allocation/phase,milestone,string
+memory,allocation/phase,allocation_class,string
+memory,allocation/phase,action,string
+memory,allocation/phase,cuda_free_bytes,uint64
+memory,allocation/phase,cuda_total_bytes,uint64
+memory,allocation/phase,alloc_request_bytes,uint64
+memory,allocation/phase,tracked_live_bytes,uint64
+memory,allocation/phase,tracked_peak_bytes,uint64
+memory,allocation/phase,reserve_bytes,uint64
+memory,allocation/phase,graph_width,uint64
+memory,allocation/phase,graph_capture_ns,uint64
+memory,allocation/phase,sync_wait_ns,uint64
+routing,phase/chunk,chunk_index,uint64
+routing,phase/chunk,layers,uint64
+routing,phase/chunk,token_rows,uint64
+routing,phase/chunk,routes,uint64
+routing,phase/chunk,fixed_hits,uint64
+routing,phase/chunk,borrowed_hits,uint64
+routing,phase/chunk,misses,uint64
+routing,phase/chunk,cpu_routes,uint64
+routing,phase/chunk,streamed_routes,uint64
+routing,phase/chunk,padded_routes,uint64
+routing,phase/chunk,uploads_queued,uint64
+routing,phase/chunk,uploads_completed,uint64
+routing,phase/chunk,uploads_abandoned,uint64
+routing,phase/chunk,evict_replacement,uint64
+routing,phase/chunk,evict_retirement,uint64
+routing,phase/chunk,upload_payload_bytes,uint64
+routing,phase/chunk,h2d_bytes,uint64
+routing,phase/chunk,d2h_bytes,uint64
+routing,phase/chunk,d2d_bytes,uint64
+routing,phase/chunk,weight_bytes_cpu_logical,uint64
+routing,phase/chunk,fixed_occupied,uint64
+routing,phase/chunk,borrowed_occupied,uint64
+routing,phase/chunk,pending,uint64
+routing,phase/chunk,upload_wait_ns,uint64
+routing,phase/chunk,gpu_busy_ns,uint64
+routing,phase/chunk,cpu_miss_ns,uint64
+routing,phase/chunk,gpu_target_pct,uint64
+routing,phase/chunk,gpu_deficit_rows,uint64
+stripe,cap change,L,uint64
+stripe,cap change,H,uint64
+stripe,cap change,H_prev,uint64
+stripe,cap change,C,uint64
+stripe,cap change,old_cap,uint64
+stripe,cap change,new_cap,uint64
+stripe,cap change,fixed_slots,uint64
+stripe,cap change,borrow_limit,uint64
+stripe,cap change,occupied_before,uint64
+stripe,cap change,occupied_after,uint64
+stripe,cap change,retired_slots,uint64
+stripe,cap change,retire_ns,uint64
+stripe,cap change,compute_fence_ns,uint64
+stripe,cap change,drain_ns,uint64
+stripe,cap change,republish_ns,uint64
+stripe,cap change,zeroed_keys,uint64
+stripe,cap change,occupied_shrink,bool
+stripe,cap change,pointer_safe,bool
+verify,attempt,proposal_source,string
+verify,attempt,candidate_sha256,string
+verify,attempt,committed_prefix_sha256,string
+verify,attempt,target_ids_sha256,string
+verify,attempt,recovery_path,string
+verify,attempt,state_digest_before,string
+verify,attempt,state_digest_after,string
+verify,attempt,owner_digest_before,string
+verify,attempt,owner_digest_after,string
+verify,attempt,attempt,uint64
+verify,attempt,occurrence,uint64
+verify,attempt,start_offset,uint64
+verify,attempt,draft_cursor_start,uint64
+verify,attempt,draft_cursor_end,uint64
+verify,attempt,n,uint64
+verify,attempt,m,uint64
+verify,attempt,accepted,uint64
+verify,attempt,candidate_n,uint64
+verify,attempt,pre_sync_wait_ns,uint64
+verify,attempt,checkpoint_bytes,uint64
+verify,attempt,checkpoint_enqueue_ns,uint64
+verify,attempt,checkpoint_device_ns,uint64
+verify,attempt,trace_bytes,uint64
+verify,attempt,draft_ns,uint64
+verify,attempt,verification_ns,uint64
+verify,attempt,recovery_ns,uint64
+verify,attempt,recovery_end_sync_ns,uint64
+verify,attempt,restore_device_ns,uint64
+verify,attempt,replay_layers,uint64
+verify,attempt,warm_rows_during_verify,uint64
+verify,attempt,warm_rows_during_replay,uint64
+verify,attempt,pump_ns,uint64
+verify,attempt,accepted_all,bool
+verify,attempt,graph_used,bool
+verify,attempt,trace_recorded,bool
+verify,attempt,timing_valid,bool
+etw,diagnostic window,thread_id,uint64
+etw,diagnostic window,hard_faults,uint64
+etw,diagnostic window,hard_fault_bytes,uint64
+etw,diagnostic window,disk_service_ns,uint64
+etw,diagnostic window,vidmm_pageins,uint64
+etw,diagnostic window,vidmm_evictions,uint64
+etw,diagnostic window,vidmm_transfer_bytes,uint64
+etw,diagnostic window,gpu_queue_wait_ns,uint64
+etw,diagnostic window,trace_lost_events,uint64
+etw,diagnostic window,attribution_method,string
+etw,diagnostic window,trace_path,string
+comparison,contrast,arm_left,string
+comparison,contrast,arm_right,string
+comparison,contrast,joined_keys_json,string
+comparison,contrast,id_match_reason,string
+comparison,contrast,first_divergent_index,uint64
+comparison,contrast,left_id,uint64
+comparison,contrast,right_id,uint64
+comparison,contrast,common_prefix_n,uint64
+comparison,contrast,input_equal,bool
+comparison,contrast,output_equal,bool
+comparison,contrast,pair_valid,bool
+audit,diagnostic,reference_sha256,string
+audit,diagnostic,candidate_sha256,string
+audit,diagnostic,suffix_logit_sha256,string
+audit,diagnostic,config_delta_json,string
+audit,diagnostic,suffix_start,uint64
+audit,diagnostic,suffix_n,uint64
+audit,diagnostic,id_mismatches,uint64
+audit,diagnostic,logit_bit_mismatches,uint64
+exception,on event,failure_code,string
+exception,on event,reason,string
+exception,on event,decision,string
+exception,on event,affected_keys_json,string
+exception,on event,trace_paths_json,string
+exception,on event,amendment_uri,string

@@ -20,6 +20,8 @@ paper/main.log
 paper/review_pages/
 paper/arxiv_bundle/
 paper/data/repro_runs/
+paper/jsa_stage2/pilots/
+paper/jsa_stage2/runs/
 **/.commandcode/
 **/.cache/
 **/.toolchain/
@@ -40,3 +42,15 @@ paper/data/repro_runs/
 **/results/**
 !**/results/**/
 !**/results/**/*.csv
+
+paper/jsa_stage2/diagnostics/
+paper/jsa_stage2/manuscript/
+paper/jsa_stage2/release/
+
+# Local editorial notes, scratch outputs and binary backups
+paper/jsa_stage2/HANDOVER.md
+paper/REVIEW_PROMPT_FOR_GPT_ASTRA.md
+paper/bench/fetch_refs.py
+paper/data/s2_*.json
+paper/data/test_code_*.txt
+**/*.bak
