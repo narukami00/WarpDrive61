@@ -1292,6 +1292,10 @@ class Workbench:
             import cache_admin
 
             return cache_admin.list_slots()
+        if action == "cache_budget":
+            import cache_admin
+
+            return cache_admin.set_budget(b.get("mib"))
         if action == "cache_pin":
             import cache_admin
 

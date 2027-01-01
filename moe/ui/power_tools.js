@@ -302,7 +302,7 @@
 
     const slots = Array.isArray(data?.slots) ? data.slots : [];
     const totalBytes = Number(data?.totalBytes || 0);
-    const limitMiB = Number(data?.limitMiB || 4096);
+    const limitMiB = Number(data?.limitMiB ?? 4096);
     const limitBytes = limitMiB * MIB;
 
     const metaText = document.createElement('span');
@@ -316,6 +316,38 @@
     refreshBtn.addEventListener('click', () => refreshCacheSlots());
 
     meta.append(metaText, refreshBtn);
+    if (data?.budgetsMiB?.length) {
+      const label = document.createElement('label');
+      label.className = 'ssdCacheBudget';
+      const select = document.createElement('select');
+      select.id = 'ssdCacheLimit';
+      select.className = 'ssdCacheRefresh';
+      for (const mib of data.budgetsMiB) {
+        const option = new Option(`${mib / 1024} GiB`, String(mib));
+        option.disabled = mib * MIB < totalBytes && mib !== limitMiB;
+        select.add(option);
+      }
+      select.value = String(limitMiB);
+      select.addEventListener('change', async () => {
+        select.disabled = true;
+        try {
+          renderCacheData(await callCacheApi('cache_budget', { mib: Number(select.value) }));
+        } catch (err) {
+          select.value = String(limitMiB);
+          select.disabled = false;
+          showCacheError(err?.message || 'Could not update the cache budget');
+        }
+      });
+      label.append('SSD limit ', select);
+      const hint = document.createElement('span');
+      hint.textContent = 'Applies on the next save. Allow about 2.2 GiB per 100K project.';
+      label.append(hint);
+      meta.append(label);
+    } else if (Array.isArray(data?.budgetsMiB)) {
+      const hint = document.createElement('span');
+      hint.textContent = 'Limit set by WARP_Q4_CACHE_MIB';
+      meta.append(hint);
+    }
 
     if (slots.length === 0) {
       const empty = document.createElement('div');

@@ -50,6 +50,19 @@
   border-bottom: 1px solid var(--theme-line, var(--line, #292e35));
 }
 
+.ssdCacheBudget {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 0 100%;
+  flex-wrap: wrap;
+  font: 12px 'Segoe UI', system-ui, sans-serif;
+}
+.ssdCacheBudget span {
+  flex: 1 1 175px;
+  line-height: 1.4;
+}
+
 .ssdCacheMetaText {
   overflow: hidden;
   text-overflow: ellipsis;

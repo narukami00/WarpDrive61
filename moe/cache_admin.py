@@ -19,6 +19,7 @@ SLOTS = 12
 HEADER_SIZE = 128
 MIB = 1 << 20
 DEFAULT_LIMIT_MIB = 4096
+BUDGETS = (4096, 6144, 8192, 12288, 16384)
 MAX_LIMIT_MIB = 65536
 SUBDIR = "prefix-v1"
 
@@ -38,10 +39,17 @@ def resolve_cache_dir(cache_dir: str | Path | None = None) -> Path:
     return base / SUBDIR
 
 
-def resolve_limit_mib() -> int:
+def resolve_limit_mib(cache_dir=None) -> int:
     """Return configured cache limit in MiB matching ``src/worker/cache.rs``."""
     raw = os.environ.get("WARP_Q4_CACHE_MIB", "").strip()
     if not raw:
+        try:
+            with (resolve_cache_dir(cache_dir) / "limit-mib").open("rb") as fp:
+                data = fp.read(17).strip()
+            if data.isdigit() and len(data) <= 16 and int(data) in BUDGETS:
+                return int(data)
+        except OSError:
+            pass
         return DEFAULT_LIMIT_MIB
     try:
         value = int(raw)
@@ -160,19 +168,33 @@ def list_slots(cache_dir: str | Path | None = None) -> dict[str, Any]:
     slots.sort(key=lambda item: (item["pinned"], item["modifiedAt"]), reverse=True)
     return {
         "dir": str(root),
-        "limitMiB": resolve_limit_mib(),
+        "limitMiB": resolve_limit_mib(root),
+        "budgetsMiB": [] if os.getenv("WARP_Q4_CACHE_MIB") else list(BUDGETS),
         "totalBytes": total_all,
         "slotCount": len(slots),
         "slots": slots,
     }
 
 
-def _atomic_write_pin(pin_path: Path) -> None:
+def set_budget(mib: int, cache_dir=None) -> dict[str, Any]:
+    """Update the cap for subsequent saves without clearing any slots."""
+    if os.getenv("WARP_Q4_CACHE_MIB"):
+        raise ValueError("WARP_Q4_CACHE_MIB overrides the saved budget.")
+    if type(mib) is not int or mib not in BUDGETS:
+        raise ValueError("Unsupported SSD cache budget")
+    root = resolve_cache_dir(cache_dir)
+    if list_slots(root)["totalBytes"] > mib * MIB:
+        raise ValueError("Clear unneeded slots before lowering the budget below current usage.")
+    _atomic_marker(root / "limit-mib", str(mib).encode("ascii"))
+    return list_slots(root)
+
+
+def _atomic_marker(pin_path: Path, payload: bytes) -> None:
     pin_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".pin-", dir=str(pin_path.parent))
     try:
         with os.fdopen(fd, "wb") as fh:
-            fh.write(b"1")
+            fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_name, pin_path)
@@ -199,7 +221,7 @@ def toggle_pin(
     pin_path = root / f"slot-{idx}.pin"
     target = (not pin_path.exists()) if pinned is None else bool(pinned)
     if target:
-        _atomic_write_pin(pin_path)
+        _atomic_marker(pin_path, b"1")
     else:
         pin_path.unlink(missing_ok=True)
     return list_slots(cache_dir=root)

@@ -105,6 +105,25 @@ class CacheAdminTests(unittest.TestCase):
             )
             self.assertEqual(cache_admin.resolve_limit_mib(), 65536)
 
+    def test_live_budget(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ):
+            os.environ.pop("WARP_Q4_CACHE_MIB", None)
+            root = Path(tmp) / "prefix-v1"
+            self.assertEqual(cache_admin.list_slots(root)["limitMiB"], 4096)
+            self.assertEqual(cache_admin.set_budget(8192, root)["limitMiB"], 8192)
+            for value in (True, "8192", -1, 0, 4097, 65000):
+                with self.assertRaises(ValueError):
+                    cache_admin.set_budget(value, root)
+            with mock.patch.object(cache_admin, "list_slots", return_value={"totalBytes": 5 << 30}):
+                with self.assertRaises(ValueError):
+                    cache_admin.set_budget(4096, root)
+            self.assertEqual((root / "limit-mib").read_bytes(), b"8192")
+            os.environ["WARP_Q4_CACHE_MIB"] = "0"
+            self.assertEqual(cache_admin.list_slots(root)["budgetsMiB"], [])
+            self.assertEqual(cache_admin.resolve_limit_mib(root), 0)
+            with self.assertRaises(ValueError):
+                cache_admin.set_budget(12288, root)
+
     def test_list_pin_and_evict_slots(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "prefix-v1"
@@ -193,12 +212,14 @@ FIXTURE_HTML = """<!doctype html>
   </dialog>
   <script>
     window.__mockCalls = [];
+    window.__limit = 4096;
     window.__mockSlots = [
       { slot: 0, tokens: 42100, kvBytes: 870 * 1048576, totalBytes: 870 * 1048576, shared: true, pinned: false, hasPrev: true, modifiedAt: 1000, tagPrefix: 'abcdef123456' },
       { slot: 2, tokens: 8192, kvBytes: 120 * 1048576, totalBytes: 120 * 1048576, shared: false, pinned: true, hasPrev: false, modifiedAt: 900, tagPrefix: '123456abcdef' }
     ];
     window.__warpAsk = async (action, body = {}) => {
       window.__mockCalls.push({ action, body });
+      if (action === 'cache_budget') window.__limit = body.mib;
       if (action === 'cache_pin') {
         const target = window.__mockSlots.find(s => s.slot === body.slot);
         if (target) target.pinned = Boolean(body.pinned);
@@ -208,7 +229,8 @@ FIXTURE_HTML = """<!doctype html>
       window.__mockSlots.sort((a, b) => (Number(b.pinned) - Number(a.pinned)) || (b.modifiedAt - a.modifiedAt));
       return {
         dir: 'C:/cache/prefix-v1',
-        limitMiB: 4096,
+        limitMiB: window.__limit,
+        budgetsMiB: [4096, 8192],
         totalBytes: window.__mockSlots.reduce((sum, s) => sum + s.totalBytes, 0),
         slotCount: window.__mockSlots.length,
         slots: structuredClone(window.__mockSlots)
@@ -310,6 +332,10 @@ class PowerToolsUITests(unittest.TestCase):
             self.assertIn("42,100 tok", rows.nth(1).inner_text())
             self.assertIn("870 MiB", rows.nth(1).inner_text())
             self.assertIn("Shared", rows.nth(1).inner_text())
+
+            page.select_option("#ssdCacheLimit", "8192")
+            page.wait_for_function("() => document.querySelector('.ssdCacheMetaText').textContent.includes('8.00 GiB')")
+            self.assertEqual(page.locator("#ssdCacheLimit").input_value(), "8192")
 
             # Pin slot 0
             rows.nth(1).locator(".ssdPinBtn").click()
