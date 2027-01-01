@@ -8,6 +8,8 @@ import re
 def report(root):
     rows = [json.loads(line) for line in (root/"metrics.jsonl").read_text(encoding="utf8").splitlines()]
     storage = [json.loads(line) for line in (root/"storage.jsonl").read_text().splitlines()]
+    rows, storage = ([r for r in data if not r["label"].startswith(("predict-", "reopen-"))]
+                     for data in (rows, storage))
     depths = [int(row["label"][5:]) for row in rows if re.fullmatch("seed-[0-9]+", row["label"])]
     phases = ["seed", "restart"]
     if any(row["label"].startswith("lazy-") for row in rows):
@@ -48,8 +50,62 @@ def report(root):
     return dict(worker_load_s=ready, turns=results)
 
 
+def prefetch_report(root):
+    """Validate both warmup schedules against the native diagnostics."""
+    phases = {"predict": [None, 7, 0, 7], "reopen": [3, 0, 7, None]}
+    def read(name):
+        return [json.loads(line) for line in (root / f"{name}.jsonl").read_text(encoding="utf8").splitlines()]
+
+    rows = read("metrics")
+    depths = [int(r["label"][5:]) for r in rows if re.fullmatch("seed-[0-9]+", r["label"])]
+    schedule = {f"{phase}-return{i}-{depth}": pause for phase, pauses in phases.items()
+                for i, pause in enumerate(pauses) for depth in depths}
+    rows = [r for r in rows if r["label"].partition("-")[0] in phases]
+    tickets = read("prefetch")
+    if (len(set(depths)) < 2 or [r["label"] for r in rows] != list(schedule)
+            or [t["label"] for t in tickets] != [k for k, v in schedule.items() if v is not None]):
+        raise ValueError("Incomplete or duplicate prediction rounds")
+    hints = {t["label"]: t for t in tickets}
+    load, sections = {}, {}
+    for phase in phases:
+        log = (root / f"{phase}.log").read_text(encoding="utf8")
+        load[phase] = float(re.search(r"Loaded in ([\d.]+)s", log)[1])
+        for turn in log.split("PI START ")[1:]:
+            sections[turn.splitlines()[0].strip()] = turn.partition("PI END ")[0]
+    results = []
+    for row in rows:
+        label = row["label"]
+        s = row["samples"][0]
+        fresh = s["prompt"] - s["cached"]
+        if (row["code"] or row["events"] != [["edit", False]] or not s["first_visible"]
+                or not 0 < fresh <= 512 or any(a.get("tool_error") for a in row["samples"])):
+            raise ValueError(f"Invalid edit at {label}")
+        demand = re.search(r"SSD prefix hit: (\d+) tokens in ([\d.]+)s", sections[label])
+        hint_ms = None
+        if schedule[label] is None:
+            if not demand or int(demand[1]) != s["cached"]:
+                raise ValueError(f"Missing demand restore at {label}")
+            seconds = float(demand[2])
+        else:
+            h = hints[label]
+            ticket, result = h["ticket"], h["result"]
+            if (demand or h["delay"] != schedule[label] or ticket["state"] != "loading"
+                    or ticket["seq"] != result["seq"] or result["state"] != "ready"
+                    or result["tokens"] != s["cached"]):
+                raise ValueError(f"Unconfirmed prediction at {label}")
+            hint_ms = round(h["issued_s"] * 1000, 3)
+            seconds = result["seconds"]
+        results.append(dict(label=label, pause_s=schedule[label], prompt=s["prompt"],
+                            cached=s["cached"], fresh=fresh, hint_ms=hint_ms, restore_s=seconds,
+                            first_visible_s=s["first_visible"], turn_s=row["elapsed"]))
+    return dict(worker_load_s=load, turns=results)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
+    parser.add_argument("--prefetch", action="store_true")
     args = parser.parse_args()
+    if args.prefetch:
+        report = prefetch_report
     print(json.dumps(report(args.root), indent=2))

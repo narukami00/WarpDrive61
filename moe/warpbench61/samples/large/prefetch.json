@@ -1,0 +1,184 @@
+{
+  "worker_load_s": {
+    "predict": 46.93,
+    "reopen": 16.4
+  },
+  "turns": [
+    {
+      "label": "predict-return0-50000",
+      "pause_s": null,
+      "prompt": 52012,
+      "cached": 51909,
+      "fresh": 103,
+      "hint_ms": null,
+      "restore_s": 2.751,
+      "first_visible_s": 5.563,
+      "turn_s": 8.948
+    },
+    {
+      "label": "predict-return0-100000",
+      "pause_s": null,
+      "prompt": 102005,
+      "cached": 101902,
+      "fresh": 103,
+      "hint_ms": null,
+      "restore_s": 5.288,
+      "first_visible_s": 6.989,
+      "turn_s": 9.982
+    },
+    {
+      "label": "predict-return1-50000",
+      "pause_s": 7,
+      "prompt": 52280,
+      "cached": 52177,
+      "fresh": 103,
+      "hint_ms": 2.65,
+      "restore_s": 2.79591,
+      "first_visible_s": 1.624,
+      "turn_s": 4.795
+    },
+    {
+      "label": "predict-return1-100000",
+      "pause_s": 7,
+      "prompt": 102272,
+      "cached": 102169,
+      "fresh": 103,
+      "hint_ms": 2.064,
+      "restore_s": 5.27878,
+      "first_visible_s": 1.655,
+      "turn_s": 4.558
+    },
+    {
+      "label": "predict-return2-50000",
+      "pause_s": 0,
+      "prompt": 52549,
+      "cached": 52446,
+      "fresh": 103,
+      "hint_ms": 1.924,
+      "restore_s": 2.84294,
+      "first_visible_s": 3.412,
+      "turn_s": 6.055
+    },
+    {
+      "label": "predict-return2-100000",
+      "pause_s": 0,
+      "prompt": 102540,
+      "cached": 102437,
+      "fresh": 103,
+      "hint_ms": 1.767,
+      "restore_s": 5.45982,
+      "first_visible_s": 6.144,
+      "turn_s": 8.941
+    },
+    {
+      "label": "predict-return3-50000",
+      "pause_s": 7,
+      "prompt": 52817,
+      "cached": 52714,
+      "fresh": 103,
+      "hint_ms": 2.094,
+      "restore_s": 3.22139,
+      "first_visible_s": 1.807,
+      "turn_s": 4.721
+    },
+    {
+      "label": "predict-return3-100000",
+      "pause_s": 7,
+      "prompt": 102807,
+      "cached": 102704,
+      "fresh": 103,
+      "hint_ms": 1.758,
+      "restore_s": 5.2184,
+      "first_visible_s": 1.582,
+      "turn_s": 5.024
+    },
+    {
+      "label": "reopen-return0-50000",
+      "pause_s": 3,
+      "prompt": 53086,
+      "cached": 52983,
+      "fresh": 103,
+      "hint_ms": 1.982,
+      "restore_s": 2.75925,
+      "first_visible_s": 2.67,
+      "turn_s": 6.494
+    },
+    {
+      "label": "reopen-return0-100000",
+      "pause_s": 3,
+      "prompt": 103075,
+      "cached": 102972,
+      "fresh": 103,
+      "hint_ms": 2.159,
+      "restore_s": 5.45566,
+      "first_visible_s": 3.174,
+      "turn_s": 6.329
+    },
+    {
+      "label": "reopen-return1-50000",
+      "pause_s": 0,
+      "prompt": 53354,
+      "cached": 53251,
+      "fresh": 103,
+      "hint_ms": 2.318,
+      "restore_s": 2.98794,
+      "first_visible_s": 3.632,
+      "turn_s": 6.942
+    },
+    {
+      "label": "reopen-return1-100000",
+      "pause_s": 0,
+      "prompt": 103342,
+      "cached": 103239,
+      "fresh": 103,
+      "hint_ms": 2.435,
+      "restore_s": 5.30237,
+      "first_visible_s": 5.892,
+      "turn_s": 9.685
+    },
+    {
+      "label": "reopen-return2-50000",
+      "pause_s": 7,
+      "prompt": 53623,
+      "cached": 53520,
+      "fresh": 103,
+      "hint_ms": 3.033,
+      "restore_s": 3.1916,
+      "first_visible_s": 1.705,
+      "turn_s": 4.817
+    },
+    {
+      "label": "reopen-return2-100000",
+      "pause_s": 7,
+      "prompt": 103610,
+      "cached": 103507,
+      "fresh": 103,
+      "hint_ms": 2.066,
+      "restore_s": 5.63161,
+      "first_visible_s": 1.674,
+      "turn_s": 5.415
+    },
+    {
+      "label": "reopen-return3-50000",
+      "pause_s": null,
+      "prompt": 53891,
+      "cached": 53788,
+      "fresh": 103,
+      "hint_ms": null,
+      "restore_s": 3.094,
+      "first_visible_s": 4.83,
+      "turn_s": 8.278
+    },
+    {
+      "label": "reopen-return3-100000",
+      "pause_s": null,
+      "prompt": 103877,
+      "cached": 103774,
+      "fresh": 103,
+      "hint_ms": null,
+      "restore_s": 5.552,
+      "first_visible_s": 7.331,
+      "turn_s": 10.745
+    }
+  ]
+}

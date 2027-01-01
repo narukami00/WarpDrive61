@@ -79,7 +79,7 @@ def main():
     ap.add_argument("--depths", default="30000,50000,100000")
     ap.add_argument("--batch", type=int, default=128)
     ap.add_argument("--gpu", type=int, default=1)
-    ap.add_argument("--multi", choices=("seed", "restart", "lazy"), help="Independent large Pi projects")
+    ap.add_argument("--multi", choices=("seed", "restart", "lazy", "predict", "reopen"), help="Independent large Pi projects")
     ap.add_argument("--mixed", action="store_true", help="One cold Build turn over real project sources")
     ap.add_argument("--exe", type=Path)
     ap.add_argument("--lazy", action="store_true", help="Skip CPU weight warmup (measure separately)")
@@ -97,7 +97,7 @@ def main():
             ap.error("Use --multi lazy with --lazy for the deferred restart")
         if args.revisit or args.mixed or (args.multi != "seed" and not (root / "metrics.jsonl").exists()):
             ap.error("Use a distinct --multi phase and seed before restart")
-    if (root / "metrics.jsonl").exists() and not args.revisit and args.multi not in ("restart", "lazy"):
+    if (root / "metrics.jsonl").exists() and not args.revisit and args.multi not in ("restart", "lazy", "predict", "reopen"):
         ap.error("Use a fresh root for a new run or --revisit for a completed depth.")
     root.mkdir(parents=True, exist_ok=True)
     assert os.getenv("WARP_Q4_CACHE_DIR"), "Use an isolated SSD directory"
@@ -165,8 +165,13 @@ def main():
             # Synthetic projects have no persistent project rules or save() hook.
             projectRules=False, askUser=False,
         )
+        run_id = None
+        if args.multi in ("predict", "reopen"):
+            run_id = httpd.work.run_id = secrets.token_hex(16)
+            httpd.work.active = p.meta["id"]
+            httpd.work.projects[httpd.work.active] = p
         cmd, env = workbench.command(
-            p, settings, task, httpd.server_port, args.ctx, 4, model="qwen4"
+            p, settings, task, httpd.server_port, args.ctx, 4, model="qwen4", run_id=run_id
         )
         if source:
             cmd.insert(-1, "@" + str(p.home / (label + ".py")))
@@ -197,6 +202,8 @@ def main():
                         agent.last.get("prompt"),
                         flush=True,
                     )
+        if run_id:
+            httpd.work.active = httpd.work.run_id = None
         events = []
         for line in log.read_text(encoding="utf8", errors="replace").splitlines():
             try:
@@ -230,7 +237,7 @@ def main():
         assert agent.status == "ready"
         if args.multi:
             from pi_multi import exercise
-            exercise(root, args, agent, run, samples, fixture, project)
+            exercise(root, args, agent, run, samples, fixture, project, httpd.work)
             return
         a, b = project(root, "registry"), project(root, "release")
         if args.mixed:

@@ -3,10 +3,11 @@ import ast
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
 
 
-def exercise(root, args, agent, run, samples, fixture, project):
+def exercise(root, args, agent, run, samples, fixture, project, work):
     depths = list(map(int, args.depths.split(",")))
     if len(set(depths)) != len(depths) or not all(8192 <= n <= args.ctx - 16384 for n in depths):
         raise ValueError("Use distinct depths with space for Pi tools and replies")
@@ -61,15 +62,36 @@ def exercise(root, args, agent, run, samples, fixture, project):
             if abs(samples[0]["prompt"] - n) > 1200:
                 raise RuntimeError("Pi attachment drift")
 
-    for i in range(2):
+    pauses = {"predict": [None, 7, 0, 7], "reopen": [3, 0, 7, None]}.get(args.multi, [None, None])
+    for i, pause in enumerate(pauses):
         for session in sessions:
             n, p = session
-            old, new = ("lookup", "find_route") if i == 0 else ("find_route", "lookup")
+            old, new = ("lookup", "find_route") if i % 2 == 0 else ("find_route", "lookup")
             before = (p.draft / "routes.py").read_text(encoding="utf8")
-            after = turn(session, f"{args.multi}-return{i}",
+            label = f"{args.multi}-return{i}"
+            ticket = None
+            if pause is not None:
+                p.meta["id"] = p.home.name
+                work.projects[p.home.name] = p
+                start = time.monotonic()
+                ticket = work.request("prefetch", {"id": p.home.name, "threadId": ""})
+                issued = time.monotonic() - start
+                print("PREDICT", n, ticket, pause, flush=True)
+                time.sleep(pause)
+            else:
+                p.meta["id"] = p.home.name
+            after = turn(session, label,
                          f"Edit routes.py to rename {old} to {new}. Keep its return tuple unchanged. Reply briefly.")
             if before == after or after != before.replace(f"def {old}(", f"def {new}("):
                 raise RuntimeError("Rename changed the registry answer")
+            if ticket is not None:
+                status = agent.last_prefetch
+                with (root / "prefetch.jsonl").open("a") as fp:
+                    print(json.dumps(dict(label=f"{label}-{n}", delay=pause, issued_s=issued,
+                                          ticket=ticket, result=status)), file=fp)
+                if (ticket["state"] != "loading" or status.get("seq") != ticket.get("seq")
+                        or status["state"] != "ready" or status["tokens"] != samples[0]["cached"]):
+                    raise RuntimeError(f"Prefetch missed {ticket}, {status}")
             print("SWITCH", n, samples[0]["cached"], samples[0]["first_visible"], flush=True)
             if samples[0]["prompt"] - samples[0]["cached"] > 512:
                 raise RuntimeError("More than 512 replayed tokens on a project return")
