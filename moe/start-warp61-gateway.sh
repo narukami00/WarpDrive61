@@ -182,7 +182,20 @@ wait_for_connected() {
   return 1
 }
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TTS_HELPER="${SCRIPT_DIR}/start-warp61-tts.sh"
+
+ensure_tts_daemon() {
+  if [[ "${WARP61_NO_TTS_DAEMON:-0}" == "1" ]]; then
+    return 0
+  fi
+  if [[ -f "${TTS_HELPER}" ]]; then
+    bash "${TTS_HELPER}" ensure || true
+  fi
+}
+
 cmd_ensure() {
+  ensure_tts_daemon
   read_state
 
   # Case 1: Live multiplexed gateway already running and serving warp61:telegram.

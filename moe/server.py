@@ -88,6 +88,17 @@ class QueueBusyError(Exception):
         self.retry_after = int(retry_after)
 
 
+DEFAULT_MAX_TOKENS = 16384
+
+
+def default_max_tokens():
+    try:
+        val = int(os.getenv("WARP_DEFAULT_MAX_TOKENS", str(DEFAULT_MAX_TOKENS)))
+        return val if 1 <= val <= 131072 else DEFAULT_MAX_TOKENS
+    except ValueError:
+        return DEFAULT_MAX_TOKENS
+
+
 def max_queue_size():
     try:
         return max(0, int(os.getenv("WARP_MAX_QUEUE", "6")))
@@ -165,6 +176,86 @@ def _apply_reasoning_effort(body):
     if spec is None:
         raise ValueError("Invalid reasoning_effort")
     body["enable_thinking"], body["reasoning_budget"] = spec
+
+
+def _response_format_instruction(rf):
+    if rf is None:
+        return None
+    if not isinstance(rf, dict):
+        raise ValueError("Invalid response_format")
+    rf_type = rf.get("type", "text")
+    if not isinstance(rf_type, str) or rf_type not in (
+        "text",
+        "json_object",
+        "json_schema",
+    ):
+        raise ValueError(
+            "Unsupported response_format type; expected text, json_object, or json_schema"
+        )
+    if rf_type == "text":
+        return None
+    if rf_type == "json_object":
+        return (
+            "Respond with a single valid JSON object only. "
+            "Do not include markdown code fences, prose, or extra text."
+        )
+    spec = rf.get("json_schema")
+    if spec is not None and not isinstance(spec, dict):
+        raise ValueError("Invalid response_format.json_schema")
+    spec = spec or {}
+    parts = [
+        "Respond with a single valid JSON value matching the required schema only. "
+        "Do not include markdown code fences, prose, or extra text."
+    ]
+    name = spec.get("name")
+    if isinstance(name, str) and name.strip():
+        parts.append(f"Schema name: {name.strip()}")
+    schema = spec.get("schema")
+    if schema is not None:
+        if not isinstance(schema, dict):
+            raise ValueError("Invalid response_format.json_schema.schema")
+        if schema:
+            schema_text = chat.compact(schema)
+            if len(schema_text) > 4000:
+                schema_text = schema_text[:4000] + "..."
+            parts.append(f"JSON Schema: {schema_text}")
+    return "\n".join(parts)
+
+
+def _apply_response_format(body):
+    if body.get("_rf_applied"):
+        return body
+    instruction = _response_format_instruction(body.get("response_format"))
+    if not instruction:
+        return body
+    raw_msgs = body.get("messages")
+    if not isinstance(raw_msgs, list) or not raw_msgs:
+        return body
+    first = raw_msgs[0]
+    if (
+        isinstance(first, dict)
+        and first.get("role") in ("system", "developer")
+        and (
+            first.get("content") is None
+            or isinstance(first.get("content"), (str, list))
+        )
+    ):
+        first_copy = dict(first)
+        cur = first_copy.get("content")
+        if isinstance(cur, list):
+            first_copy["content"] = [*cur, {"type": "text", "text": instruction}]
+        elif isinstance(cur, str) and cur:
+            first_copy["content"] = cur + "\n\n" + instruction
+        else:
+            first_copy["content"] = instruction
+        msgs = [first_copy, *raw_msgs[1:]]
+    else:
+        msgs = [{"role": "system", "content": instruction}, *raw_msgs]
+    updated = dict(body)
+    updated["messages"] = msgs
+    updated["_rf_applied"] = True
+    updated["_orig_msg_count"] = len(raw_msgs)
+    return updated
 
 
 @contextmanager
@@ -393,6 +484,7 @@ class Worker:
         return total
 
     def run(self, body, tools, emit, tick):
+        body = _apply_response_format(body)
         cancel = body.get("_work_cancel")
         n_images = self._count_request_images(body) if self.native_vision else 0
         enc = None
@@ -432,10 +524,29 @@ class Worker:
         self.encoding = None
         try:
             think_mode = chat.thinking(body)
+            orig_msg_count = body.get("_orig_msg_count")
+            msg_count = (
+                orig_msg_count
+                if isinstance(orig_msg_count, int)
+                else len(body.get("messages") or ())
+            )
+            is_aux_oneshot = (
+                not think_mode
+                and not body.get("_harness")
+                and msg_count <= 2
+            )
             history = getattr(self, "history", None)
-            native = history.extend(visible) if (think_mode and history is not None) else visible
+            native = (
+                history.extend(visible)
+                if (think_mode and not is_aux_oneshot and history is not None)
+                else visible
+            )
             data = native.encode()
-            n = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
+            n = int(
+                body.get("max_completion_tokens")
+                or body.get("max_tokens")
+                or default_max_tokens()
+            )
             if n < 1 or n > 131072:
                 raise ValueError("Invalid token limit")
             stops = body.get("stop") or []
@@ -473,7 +584,7 @@ class Worker:
                         raise ValueError(
                             f"Prompt uses {prompt_tok} tokens, which exceeds the context window of {self.ctx}"
                         )
-                    n = min(4096, room)
+                    n = min(default_max_tokens(), room)
                 else:
                     raise ValueError("Reasoning needs at least four reply tokens")
             self.seq += 1
@@ -539,6 +650,7 @@ class Worker:
                     total, cached, cap, available = map(int, args)
                     self.live_thought = ""
                     self.thought_run = body.get("_run_id")
+                    self.paint_stream = None
                     self.last = {
                         "prompt": total,
                         "cached": cached,
@@ -578,6 +690,8 @@ class Worker:
                                 emit({"reasoning_content": piece})
                         continue
                     raw += piece
+                    if body.get("_harness") and self.thought_run and "\n" in piece and "canvas " in raw:
+                        self.paint_stream = (self.thought_run, raw[-48000:])
                     stop = min((raw.index(s) for s in stops if s in raw), default=None)
                     if stop is not None:
                         raw = raw[:stop]
@@ -677,7 +791,8 @@ class Worker:
                     "prompt_tokens_details": {"cached_tokens": cached},
                 }
                 remembered = bool(
-                    think_mode
+                    not is_aux_oneshot
+                    and think_mode
                     and history is not None
                     and reason == "stop"
                     and not stopped
@@ -686,7 +801,7 @@ class Worker:
                 )
                 if remembered:
                     history.remember(visible, native, thought, raw)
-                if getattr(self, "resume", None):
+                if not is_aux_oneshot and getattr(self, "resume", None):
                     key = calls_key(calls) if calls else None
                     if key or remembered:
                         self.resume.save(
@@ -1143,11 +1258,9 @@ class Handler(BaseHTTPRequestHandler):
                     )
             if body.get("model", MODEL) != MODEL:
                 return self.error(404, "Use model " + MODEL)
-            rf = body.get("response_format")
-            if rf is not None and not isinstance(rf, dict):
-                raise ValueError("Invalid response_format")
-            if body.get("n", 1) != 1 or (rf or {}).get("type", "text") != "text":
-                raise ValueError("Only one text response supported")
+            if body.get("n", 1) != 1:
+                raise ValueError("Only one response supported")
+            body = _apply_response_format(body)
             tools = chat.tools_for(body)
             _single_call_only(body)
             if MODEL != "gemma4":

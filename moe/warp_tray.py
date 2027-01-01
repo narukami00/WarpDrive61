@@ -58,7 +58,8 @@ BALLOON_TEXT_MAX_LEN = 255
 
 HEALTH_INTERVAL_S = 3.5
 GPU_INTERVAL_S = 8.0
-WSL_INTERVAL_S = 12.0
+WSL_INTERVAL_S = 20.0
+SUNNA_GATEWAY_PID_FILE = "$HOME/.hermes/profiles/warp61/gateway.pid"
 
 MODEL_REL_DIR = Path("huihui-ai") / "Huihui-Qwen4-35B-A3B-abliterated-GGUF"
 MODEL_BODY_NAME = "Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
@@ -109,6 +110,7 @@ CMD_ENSURE_SUNNA = 1020
 CMD_RESTART_BRIDGE = 1021
 CMD_OPEN_SUNNA_CLI = 1022
 CMD_VIEW_GATEWAY_LOG = 1023
+CMD_RESTART_SUNNA_GATEWAY = 1024
 CMD_OPEN_FOLDER = 1030
 CMD_OPEN_LOG = 1031
 CMD_REFRESH_NOW = 1032
@@ -236,10 +238,27 @@ def _clamp_win_text(text: str, max_len: int) -> str:
     return cleaned[: max_len - 1].rstrip() + "\u2026"
 
 
+def format_sunna_gateway_status(snap: TraySnapshot) -> str:
+    """Format the Sunna (warp61) Telegram gateway status label for tray menus."""
+    if not snap.wsl_available:
+        return "Sunna Telegram: WSL Unavailable"
+    if snap.gateway_ok:
+        return "Sunna Telegram: Online"
+    return "Sunna Telegram: Offline"
+
+
+def _fmt_sunna_tooltip_tag(snap: TraySnapshot) -> str:
+    if snap.bridge_ok and snap.gateway_ok:
+        return "Sunna ON"
+    if snap.gateway_ok:
+        return "Sunna TG ON"
+    return "Sunna OFF"
+
+
 def format_tooltip(snap: TraySnapshot) -> str:
     """Build compact status tooltip strictly clamped to <= 127 chars."""
     state = classify_state(snap)
-    sunna = "ON" if (snap.bridge_ok and snap.gateway_ok) else "OFF"
+    sunna_tag = _fmt_sunna_tooltip_tag(snap)
 
     if state == "error":
         gpu = _fmt_gpu_segment(snap, include_idle_label=False)
@@ -281,7 +300,7 @@ def format_tooltip(snap: TraySnapshot) -> str:
         gpu = _fmt_gpu_segment(snap, include_idle_label=False)
         if gpu:
             parts.append(gpu)
-        parts.append(f"Sunna {sunna}")
+        parts.append(sunna_tag)
         return _clamp_win_text(" \u00b7 ".join(parts), TOOLTIP_MAX_LEN)
 
     # idle (stopped or unloaded)
@@ -292,8 +311,8 @@ def format_tooltip(snap: TraySnapshot) -> str:
         parts.append(gpu)
     else:
         parts.append("GPU Free")
-    if snap.bridge_ok and snap.gateway_ok:
-        parts.append("Sunna ON")
+    if snap.gateway_ok or snap.wsl_available:
+        parts.append(sunna_tag)
     return _clamp_win_text(" \u00b7 ".join(parts), TOOLTIP_MAX_LEN)
 
 
@@ -811,17 +830,115 @@ def query_gpu_stats(timeout: float = 2.5) -> dict | None:
         return None
 
 
+def build_sunna_gateway_check_cmd(gateway_script: Path | str = GATEWAY_SCRIPT) -> str:
+    """Build a lightweight WSL bash check scoped strictly to the warp61 (Sunna) gateway.
+
+    Checks ``start-warp61-gateway.sh check`` first, then falls back to
+    ``~/.hermes/profiles/warp61/gateway.pid``. Never reads or touches Lucy's
+    default ``~/.hermes/gateway.pid``.
+    """
+    g_sh = win_to_wsl_path(gateway_script)
+    return (
+        f"if bash {_sh_quote(g_sh)} check >/dev/null 2>&1; then "
+        "exit 0; "
+        f'elif [ -f "{SUNNA_GATEWAY_PID_FILE}" ]; then '
+        f'wpid=$(tr -d "[:space:]" < "{SUNNA_GATEWAY_PID_FILE}" 2>/dev/null); '
+        'case "$wpid" in ""|*[!0-9]*) exit 1 ;; esac; '
+        'if kill -0 "$wpid" 2>/dev/null; then '
+        'wcmd=$(ps -p "$wpid" -o args= 2>/dev/null || true); '
+        'case "$wcmd" in *hermes*|*gateway*) exit 0 ;; esac; '
+        "fi; "
+        "fi; "
+        "exit 1"
+    )
+
+
+def check_sunna_gateway_status(
+    timeout: float = 4.0,
+    gateway_script: Path | str = GATEWAY_SCRIPT,
+) -> tuple[bool, bool]:
+    """Return (wsl_available, gateway_ok) via a lightweight short-timeout WSL check."""
+    wsl_exe = shutil.which("wsl")
+    if not wsl_exe:
+        return False, False
+    cmd = build_sunna_gateway_check_cmd(gateway_script)
+    try:
+        res = subprocess.run(
+            [wsl_exe, "-e", "bash", "-lc", cmd],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        return True, (res.returncode == 0)
+    except (OSError, subprocess.SubprocessError):
+        return True, False
+
+
+def build_sunna_gateway_restart_cmd(gateway_script: Path | str = GATEWAY_SCRIPT) -> str:
+    """Build a WSL bash command that stops ONLY the warp61 gateway and starts it via launcher.
+
+    Strictly scoped to ``~/.hermes/profiles/warp61/gateway.pid`` and processes
+    explicitly bound to profile ``warp61``. Never touches Lucy's default
+    ``~/.hermes/gateway.pid`` or non-warp61 gateway processes.
+    """
+    g_sh = win_to_wsl_path(gateway_script)
+    awk_filter = (
+        "$1 != self && "
+        "($0 ~ /hermes_cli/ || $0 ~ /(^|[[:space:]\\/])hermes[[:space:]]/) && "
+        "$0 ~ /gateway/ && "
+        "$0 ~ /((-p[[:space:]]+warp61|--profile([[:space:]]+|=)warp61)($|[[:space:]])|profiles\\/warp61)/ && "
+        "$0 !~ /awk/ && $0 !~ /start-warp61-gateway/ && $0 !~ /bash[[:space:]]+-lc/ "
+        "{print $1}"
+    )
+    return (
+        f'pid_file="{SUNNA_GATEWAY_PID_FILE}"; '
+        'pids=""; '
+        'if [ -f "$pid_file" ]; then '
+        'p=$(tr -d "[:space:]" < "$pid_file" 2>/dev/null); '
+        'case "$p" in ""|*[!0-9]*) p="" ;; esac; '
+        'if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then '
+        'c=$(ps -p "$p" -o args= 2>/dev/null || true); '
+        'case "$c" in *hermes*|*gateway*) pids="$p" ;; esac; '
+        "fi; "
+        "fi; "
+        f"extra=$(ps -eo pid=,args= 2>/dev/null | awk -v self=\"$$\" '{awk_filter}'); "
+        'for p in $extra; do '
+        'case " $pids " in *" $p "*) ;; *) pids="$pids $p" ;; esac; '
+        "done; "
+        'for p in $pids; do kill -TERM "$p" 2>/dev/null || true; done; '
+        'if [ -n "$pids" ]; then '
+        'i=0; while [ "$i" -lt 30 ]; do '
+        'alive=0; for p in $pids; do kill -0 "$p" 2>/dev/null && alive=1; done; '
+        '[ "$alive" -eq 0 ] && break; sleep 0.1; i=$((i+1)); '
+        "done; "
+        'for p in $pids; do kill -0 "$p" 2>/dev/null && kill -KILL "$p" 2>/dev/null || true; done; '
+        "fi; "
+        '[ -f "$pid_file" ] && rm -f "$pid_file"; '
+        f"bash {_sh_quote(g_sh)} ensure"
+    )
+
+
+def restart_sunna_gateway(
+    timeout: float = 75.0,
+    gateway_script: Path | str = GATEWAY_SCRIPT,
+) -> tuple[bool, str]:
+    """Stop only the warp61 (Sunna) gateway if running and start it via the launcher script."""
+    cmd = build_sunna_gateway_restart_cmd(gateway_script)
+    return _run_wsl_script(cmd, timeout=timeout)
+
+
 def query_wsl_status(port: int = DEFAULT_PORT, timeout: float = 4.0) -> tuple[bool, bool, bool]:
     """Return (wsl_available, bridge_ok, gateway_ok) via non-blocking shell call."""
     wsl_exe = shutil.which("wsl")
     if not wsl_exe:
         return False, False, False
     bridge_sh = win_to_wsl_path(BRIDGE_SCRIPT)
-    gateway_sh = win_to_wsl_path(GATEWAY_SCRIPT)
+    gw_check = build_sunna_gateway_check_cmd(GATEWAY_SCRIPT)
     cmd = (
         f"WARP61_PORT={int(port)} WARP61_TARGET_PORT={int(port)} "
         f"bash {_sh_quote(bridge_sh)} status >/dev/null 2>&1; b=$?; "
-        f"bash {_sh_quote(gateway_sh)} check >/dev/null 2>&1; g=$?; "
+        f"( {gw_check} ); g=$?; "
         f'echo "B=$b G=$g"'
     )
     try:
@@ -877,7 +994,9 @@ def _notify_tuple(
     info_flags: int = 0,
 ):
     safe_tip = _clamp_win_text(tip, TOOLTIP_MAX_LEN)
-    if flags & win32con.NIF_INFO:
+    # NIF_INFO lives in win32gui on most pywin32 builds, not win32con.
+    nif_info = getattr(win32gui, "NIF_INFO", getattr(win32con, "NIF_INFO", 0x10))
+    if flags & nif_info:
         return (
             hwnd,
             1,
@@ -921,6 +1040,7 @@ def build_context_menu(snap: TraySnapshot, startup_on: bool):
     temp_s = f"{snap.gpu_temp_c}\u00b0C" if snap.gpu_temp_c is not None else "n/a"
     sunna_s = "ON" if (snap.bridge_ok and snap.gateway_ok) else "OFF"
     _append_item(menu, 0, f"GPU: {vram_s} \u00b7 {temp_s}  |  Sunna: {sunna_s}", enabled=False)
+    _append_item(menu, 0, format_sunna_gateway_status(snap), enabled=False)
     win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
 
     _append_item(menu, CMD_START_ALL, "Start Everything (Web + Bridge + Sunna)", enabled=not snap.starting_all)
@@ -932,6 +1052,7 @@ def build_context_menu(snap: TraySnapshot, startup_on: bool):
     )
     _append_item(menu, CMD_OPEN_UI, f"Open Web Harness (127.0.0.1:{snap.port})")
     _append_item(menu, CMD_OPEN_WORK, "Open Worker Activity")
+    _append_item(menu, CMD_RESTART_SUNNA_GATEWAY, "Restart Sunna Gateway", enabled=snap.wsl_available)
 
     default_cmd = CMD_OPEN_UI if state in ("ready", "ready_all") else CMD_START_ALL
     try:
@@ -966,6 +1087,7 @@ def build_context_menu(snap: TraySnapshot, startup_on: bool):
     # Hermes / Sunna (WSL2) submenu
     sunna_menu = win32gui.CreatePopupMenu()
     _append_item(sunna_menu, CMD_ENSURE_SUNNA, "Ensure Bridge + Sunna Gateway", enabled=snap.wsl_available)
+    _append_item(sunna_menu, CMD_RESTART_SUNNA_GATEWAY, "Restart Sunna Gateway", enabled=snap.wsl_available)
     _append_item(sunna_menu, CMD_RESTART_BRIDGE, "Restart WSL2 Bridge", enabled=snap.wsl_available)
     _append_item(sunna_menu, CMD_OPEN_SUNNA_CLI, "Open Sunna CLI (WSL2 Terminal)", enabled=snap.wsl_available)
     _append_item(sunna_menu, CMD_VIEW_GATEWAY_LOG, "View Gateway Log", enabled=snap.wsl_available)
@@ -1004,10 +1126,14 @@ class WarpTrayApp:
         self._hinstance: int = 0
         self._class_name = f"WarpDrive61TrayWindow_{os.getpid()}"
         self._class_atom = None
-        self._taskbar_created_msg = win32gui.RegisterWindowMessage("TaskbarCreated")
+        self._taskbar_created_msg = win32gui.RegisterWindowMessage("TaskbarCreated") if win32gui is not None else 0
         self._server_proc: subprocess.Popen | None = None
         self._last_left_click = 0.0
         self._busy_action = threading.Lock()
+        self._gateway_action_lock = threading.Lock()
+        self._next_health = 0.0
+        self._next_gpu = 0.0
+        self._next_wsl = 0.0
         self._mutex = None
 
     # -- Snapshot access --
@@ -1678,6 +1804,39 @@ class WarpTrayApp:
 
         self._run_bg(worker)
 
+    def _restart_sunna_gateway_sync(self) -> tuple[bool, str]:
+        ok, msg = restart_sunna_gateway(timeout=75.0)
+        if ok:
+            self._update_snapshot(wsl_available=True, gateway_ok=True)
+            self._request_ui_refresh()
+            self._queue_balloon(
+                "Sunna Gateway Restarted",
+                msg or "Sunna (warp61) Telegram gateway is online.",
+                level="info",
+            )
+        else:
+            self._update_snapshot(gateway_ok=False)
+            self._request_ui_refresh()
+            self._queue_balloon(
+                "Sunna Gateway Restart Failed",
+                msg or "Could not restart Sunna (warp61) Telegram gateway.",
+                level="warning",
+            )
+        self._wake_event.set()
+        return ok, msg
+
+    def _action_restart_sunna_gateway(self) -> None:
+        if not self._gateway_action_lock.acquire(blocking=False):
+            return
+
+        def worker():
+            try:
+                self._restart_sunna_gateway_sync()
+            finally:
+                self._gateway_action_lock.release()
+
+        self._run_bg(worker)
+
     def _action_restart_bridge(self) -> None:
         def worker():
             b_sh = win_to_wsl_path(BRIDGE_SCRIPT)
@@ -1737,6 +1896,8 @@ class WarpTrayApp:
             self._run_bg(lambda: self._stop_server_sync(notify=True))
         elif cmd == CMD_ENSURE_SUNNA:
             self._action_ensure_sunna()
+        elif cmd == CMD_RESTART_SUNNA_GATEWAY:
+            self._action_restart_sunna_gateway()
         elif cmd == CMD_RESTART_BRIDGE:
             self._action_restart_bridge()
         elif cmd == CMD_OPEN_SUNNA_CLI:

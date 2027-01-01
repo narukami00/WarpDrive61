@@ -789,6 +789,88 @@ class TestHarnessHistoryPlainV1(_BaseHermesHTTPTest):
         prompt2 = self.worker.requests[1]["prompt"]
         self.assertIn("\x01Tdeep internal plan\x01FAnswer 1\x01E\n", prompt2)
 
+    def test_aux_oneshot_no_thinking_does_not_pollute_resume_or_history(self):
+        saves: list[tuple[dict, dict, str | None]] = []
+
+        class _SpyResume:
+            def save(self, entries, prior, key):
+                saves.append((dict(entries), dict(prior), key))
+
+        self.worker.resume = _SpyResume()
+
+        # 1. Normal thinking turn seeds HarnessHistory and persists via resume.save.
+        self.worker.queue_turn(_standard_turn(["primary plan", "</think>", "Primary reply"]))
+        msgs = [{"role": "user", "content": "Start main task"}]
+        status, _, data1 = self._post_json(
+            "/v1/chat/completions",
+            {"model": "qwen4", "messages": msgs, "enable_thinking": True, "stream": False},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(data1["choices"][0]["message"]["content"], "Primary reply")
+        self.assertEqual(len(self.worker.history.entries), 1)
+        self.assertEqual(len(saves), 1)
+        snapshot_entries = list(self.worker.history.entries.items())
+
+        # 2. One-shot auxiliary call (no thinking, <= 2 messages, non-harness, JSON mode)
+        # must not touch resume.save or alter history.entries.
+        self.worker.queue_turn(_standard_turn(['{"title":"Short title"}']))
+        status, _, aux1 = self._post_json(
+            "/v1/chat/completions",
+            {
+                "model": "qwen4",
+                "messages": [
+                    {"role": "system", "content": "Generate a concise title."},
+                    {"role": "user", "content": "Conversation excerpt"},
+                ],
+                "enable_thinking": False,
+                "response_format": {"type": "json_object"},
+                "stream": False,
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(aux1["choices"][0]["message"]["content"], '{"title":"Short title"}')
+        self.assertEqual(list(self.worker.history.entries.items()), snapshot_entries)
+        self.assertEqual(len(saves), 1)
+
+        # 3. Even if a one-shot auxiliary call emits a tool call, resume.save must stay skipped.
+        call_xml = "<tool_call><function=lookup_ticket><parameter=ticket>AUX1</parameter></function></tool_call>"
+        self.worker.queue_turn(_standard_turn([call_xml]))
+        status, _, aux2 = self._post_json(
+            "/v1/chat/completions",
+            {
+                "model": "qwen4",
+                "messages": [
+                    {"role": "system", "content": "Classify."},
+                    {"role": "user", "content": "Ticket AUX1"},
+                ],
+                "tools": [LOOKUP_TOOL],
+                "enable_thinking": False,
+                "stream": False,
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(aux2["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(list(self.worker.history.entries.items()), snapshot_entries)
+        self.assertEqual(len(saves), 1)
+
+        # 4. Subsequent multi-turn thinking turn still reuses turn 1 history and triggers resume.save.
+        msgs.extend(
+            [
+                {"role": "assistant", "content": "Primary reply"},
+                {"role": "user", "content": "Continue main task"},
+            ]
+        )
+        self.worker.queue_turn(_standard_turn(["second plan", "</think>", "Second reply"]))
+        status, _, data2 = self._post_json(
+            "/v1/chat/completions",
+            {"model": "qwen4", "messages": msgs, "enable_thinking": True, "stream": False},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(data2["choices"][0]["message"]["content"], "Second reply")
+        self.assertIn("\x01Tprimary plan\x01FPrimary reply\x01E\n", self.worker.requests[-1]["prompt"])
+        self.assertEqual(len(self.worker.history.entries), 2)
+        self.assertEqual(len(saves), 2)
+
 
 class TestBudgetErrorsAuthSecurity(_BaseHermesHTTPTest):
     def test_max_tokens_and_max_completion_tokens_and_response_format(self):
@@ -808,7 +890,8 @@ class TestBudgetErrorsAuthSecurity(_BaseHermesHTTPTest):
         self.assertEqual(status, 200)
         self.assertEqual(self.worker.requests[-1]["max_tokens"], 444)
 
-        status, _, err = self._post_json(
+        self.worker.queue_turn(_standard_turn(['{"ok":true}']))
+        status, _, data = self._post_json(
             "/v1/chat/completions",
             {
                 "model": "qwen4",
@@ -816,8 +899,104 @@ class TestBudgetErrorsAuthSecurity(_BaseHermesHTTPTest):
                 "response_format": {"type": "json_object"},
             },
         )
+        self.assertEqual(status, 200)
+        self.assertEqual(data["choices"][0]["message"]["content"], '{"ok":true}')
+        json_prompt = self.worker.requests[-1]["prompt"]
+        self.assertIn("single valid JSON object only", json_prompt)
+
+        self.worker.queue_turn(_standard_turn(['{"pass":true}']))
+        status, _, data = self._post_json(
+            "/v1/chat/completions",
+            {
+                "model": "qwen4",
+                "messages": [
+                    {"role": "system", "content": "You are a strict judge."},
+                    {"role": "user", "content": "Grade this."},
+                ],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "verdict",
+                        "schema": {
+                            "type": "object",
+                            "properties": {"pass": {"type": "boolean"}},
+                            "required": ["pass"],
+                        },
+                    },
+                },
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(data["choices"][0]["message"]["content"], '{"pass":true}')
+        schema_prompt = self.worker.requests[-1]["prompt"]
+        self.assertIn("You are a strict judge.", schema_prompt)
+        self.assertIn("Schema name: verdict", schema_prompt)
+        self.assertIn('"required":["pass"]', schema_prompt)
+
+        # Gemma 4 light mode receives the injected instruction cleanly without mutating caller messages.
+        import gemma_worker
+
+        orig_body = {
+            "model": "gemma4",
+            "messages": [{"role": "user", "content": "Return JSON"}],
+            "response_format": {"type": "json_object"},
+        }
+        orig_snapshot = json.loads(json.dumps(orig_body))
+        applied = server._apply_response_format(orig_body)
+        self.assertEqual(orig_body, orig_snapshot)
+        gemma_prompt = gemma_worker._format_full_prompt(gemma_worker._extract_messages(applied))
+        self.assertIn("single valid JSON object only", gemma_prompt)
+        self.assertIn("Return JSON", gemma_prompt)
+
+        status, _, err = self._post_json(
+            "/v1/chat/completions",
+            {
+                "model": "qwen4",
+                "messages": [{"role": "user", "content": "4"}],
+                "response_format": {"type": "xml"},
+            },
+        )
         self.assertEqual(status, 400)
-        self.assertIn("text response", err["error"]["message"])
+        self.assertIn("response_format", err["error"]["message"])
+
+        status, _, err = self._post_json(
+            "/v1/chat/completions",
+            {
+                "model": "qwen4",
+                "messages": [{"role": "user", "content": "5"}],
+                "n": 2,
+            },
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("Only one response", err["error"]["message"])
+
+    def test_omitted_max_tokens_defaults_above_4096_and_honors_env(self):
+        # Hermes intentionally omits max_tokens on compression summary calls
+        # and rejects finish_reason="length". Default must not silently cap at 4096.
+        self.worker.queue_turn(_standard_turn(["summary ok"]))
+        status, _, _ = self._post_json(
+            "/v1/chat/completions",
+            {"model": "qwen4", "messages": [{"role": "user", "content": "summarize"}]},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(self.worker.requests[-1]["max_tokens"], server.DEFAULT_MAX_TOKENS)
+        self.assertGreaterEqual(self.worker.requests[-1]["max_tokens"], 16384)
+
+        old = os.environ.get("WARP_DEFAULT_MAX_TOKENS")
+        try:
+            os.environ["WARP_DEFAULT_MAX_TOKENS"] = "12000"
+            self.worker.queue_turn(_standard_turn(["custom default"]))
+            status, _, _ = self._post_json(
+                "/v1/chat/completions",
+                {"model": "qwen4", "messages": [{"role": "user", "content": "summarize 2"}]},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(self.worker.requests[-1]["max_tokens"], 12000)
+        finally:
+            if old is None:
+                os.environ.pop("WARP_DEFAULT_MAX_TOKENS", None)
+            else:
+                os.environ["WARP_DEFAULT_MAX_TOKENS"] = old
 
     def test_payload_over_24_mib_returns_413(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
