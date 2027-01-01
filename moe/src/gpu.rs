@@ -97,6 +97,73 @@ const CPU_EX_BYTES: usize = 8 * 2048 * 4;
 const STAGING: usize = CPU_EX_OFF + CPU_EX_BYTES;
 #[cfg(not(feature = "qwen4"))]
 const STAGING: usize = INPUT_BYTES + RESULT_BYTES + HOT * 4;
+// Alternating pinned buffers. Only one upload is in flight. The caller
+// may checksum its source while the GPU is reading it. The next read
+// fills a disjoint buffer before waiting to reuse the previous one.
+#[cfg(feature = "qwen4")]
+pub(crate) struct UploadPair<'g> {
+    gpu: &'g Gpu,
+    base: *mut u8,
+    block: usize,
+    offset: usize,
+    pending: bool,
+}
+
+#[cfg(feature = "qwen4")]
+impl<'g> UploadPair<'g> {
+    pub(crate) fn new(gpu: &'g Gpu, block: usize) -> Option<Self> {
+        let bytes = block.checked_mul(2)?;
+        let mut base = null_mut();
+        unsafe {
+            let status = cuMemHostAlloc(&mut base, bytes, 0);
+            if status == 2 {
+                // CUDA_ERROR_OUT_OF_MEMORY: use the pageable path.
+                return None;
+            }
+            check(status);
+            std::ptr::write_bytes(base, 0, bytes);
+        }
+        Some(Self {
+            gpu,
+            base,
+            block,
+            offset: 0,
+            pending: false,
+        })
+    }
+
+    pub(crate) fn read_upload(
+        &mut self,
+        source: &mut impl std::io::Read,
+        dst: Ptr,
+        n: usize,
+    ) -> std::io::Result<&[u8]> {
+        assert!(n <= self.block);
+        // The previous call either used the opposite half, or failed
+        // before enqueuing a copy. Never alias a pending DMA for writing.
+        let buf = unsafe { std::slice::from_raw_parts_mut(self.base.add(self.offset), n) };
+        source.read_exact(buf)?;
+        if self.pending {
+            self.gpu.sync();
+        }
+        self.gpu.upload_async_ptr(dst, buf.as_ptr(), n);
+        self.offset = self.block - self.offset;
+        self.pending = true;
+        Ok(buf)
+    }
+}
+
+#[cfg(feature = "qwen4")]
+impl Drop for UploadPair<'_> {
+    fn drop(&mut self) {
+        // Also drain on short reads and rejected segment boundaries.
+        if self.pending {
+            self.gpu.sync();
+        }
+        Gpu::free_pinned(self.base);
+    }
+}
+
 pub struct Gpu {
     context: Handle,
     staging: *mut u8,

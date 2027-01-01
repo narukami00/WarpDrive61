@@ -102,7 +102,57 @@ fn hash(_: &[u8]) -> io::Result<Digest> {
 }
 
 // For accidental corruption only. All supported CPUs have SSE4.2.
-fn crc(mut c: u32, data: &[u8]) -> u32 {
+fn crc(mut c: u32, mut data: &[u8]) -> u32 {
+    use std::arch::x86_64::_mm_crc32_u64;
+    // Three independent CRC32C streams hide the dependency latency of
+    // crc32q. Combine them in original byte order, with the same seed and
+    // no final XOR, so old checkpoints remain readable in both directions.
+    const N: usize = 8192;
+    type Shift = [[u32; 256]; 4];
+    static TABLE: std::sync::OnceLock<Shift> = std::sync::OnceLock::new();
+    if data.len() >= 3 * N {
+        let table = TABLE.get_or_init(|| {
+            // CRC(c, A || B) = CRC(CRC(c, A), zeros(len(B))) ^ CRC(0, B).
+            let mut shift = [[0; 256]; 4];
+            for (lane, values) in shift.iter_mut().enumerate() {
+                for bit in 0..8 {
+                    let mut v = 1u64 << (8 * lane + bit);
+                    for _ in 0..N / 8 {
+                        v = unsafe { _mm_crc32_u64(v, 0) };
+                    }
+                    for lo in 0..1 << bit {
+                        values[lo | (1 << bit)] = values[lo] ^ v as u32;
+                    }
+                }
+            }
+            shift
+        });
+        let advance = |x: u32| {
+            let [a, b, d, e] = x.to_le_bytes();
+            table[0][a as usize]
+                ^ table[1][b as usize]
+                ^ table[2][d as usize]
+                ^ table[3][e as usize]
+        };
+        while let Some((block, rest)) = data.split_at_checked(3 * N) {
+            let block: &[u8; 3 * N] = block.try_into().unwrap();
+            let (mut x, mut y, mut z) = (c as u64, 0u64, 0u64);
+            let word = |i: usize| u64::from_le_bytes(block[i..i + 8].try_into().unwrap());
+            for i in (0..N).step_by(8) {
+                unsafe {
+                    x = _mm_crc32_u64(x, word(i));
+                    y = _mm_crc32_u64(y, word(i + N));
+                    z = _mm_crc32_u64(z, word(i + 2 * N));
+                }
+            }
+            c = advance(advance(x as u32) ^ y as u32) ^ z as u32;
+            data = rest;
+        }
+    }
+    crc_serial(c, data)
+}
+
+fn crc_serial(mut c: u32, data: &[u8]) -> u32 {
     use std::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
     let mut chunks = data.chunks_exact(8);
     unsafe {
@@ -127,6 +177,33 @@ impl Stream {
     pub fn get(&mut self, b: &mut [u8]) -> io::Result<()> {
         self.file.read_exact(b)?;
         self.checksum = crc(self.checksum, b);
+        Ok(())
+    }
+    pub(crate) fn segments(
+        &mut self,
+        pos: usize,
+        mut load: impl FnMut(&mut Self, usize, usize) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut from = 0;
+        while from < pos {
+            let to = self.get32()? as usize;
+            if to <= from || to > pos {
+                return Err(invalid());
+            }
+            load(self, from, to)?;
+            from = to;
+        }
+        Ok(())
+    }
+    #[cfg(feature = "qwen4")]
+    pub(crate) fn upload(
+        &mut self,
+        pair: &mut crate::gpu::UploadPair<'_>,
+        dst: u64,
+        size: usize,
+    ) -> io::Result<()> {
+        let bytes = pair.read_upload(&mut self.file, dst, size)?;
+        self.checksum = crc(self.checksum, bytes);
         Ok(())
     }
     pub fn put32(&mut self, v: u32) -> io::Result<()> {
@@ -257,10 +334,22 @@ pub struct Store {
     dir: PathBuf,
     tag: Digest,
     limit: u64,
+    live_limit: bool,
     entries: Vec<Entry>,
     active: Option<usize>,
 }
 impl Store {
+    // A live operator preference may change between requests. Never use
+    // a torn or invalid value to shrink a running store.
+    fn preference(dir: &Path) -> Option<u64> {
+        let mut buf = [0; 16];
+        let mut f = File::open(dir.join("limit-mib")).ok()?;
+        let n = usize::try_from(f.metadata().ok()?.len()).ok()?;
+        let data = buf.get_mut(..n)?;
+        f.read_exact(data).ok()?;
+        let mib: u64 = std::str::from_utf8(data).ok()?.trim().parse().ok()?;
+        matches!(mib, 4096 | 6144 | 8192 | 12288 | 16384).then(|| mib * MIB)
+    }
     #[cfg(feature = "qwen4")]
     pub fn open(body: &Path, table: &Path, sparse: bool) -> Option<Self> {
         let limit = env::var("WARP_Q4_CACHE_MIB")
@@ -296,8 +385,16 @@ impl Store {
                 }
             }
         }
-        match Self::init(dir.join("prefix-v1"), hash(key.as_bytes()).ok()?, limit) {
-            Ok(s) => {
+        let dir = dir.join("prefix-v1");
+        let live_limit = env::var_os("WARP_Q4_CACHE_MIB").is_none_or(|v| v.is_empty());
+        let limit = if live_limit {
+            Self::preference(&dir).unwrap_or(limit)
+        } else {
+            limit
+        };
+        match Self::init(dir, hash(key.as_bytes()).ok()?, limit) {
+            Ok(mut s) => {
+                s.live_limit = live_limit;
                 eprintln!(
                     "Prefix SSD cache: {} slots ready, {} MiB limit",
                     s.entries.len(),
@@ -327,6 +424,7 @@ impl Store {
             dir,
             tag,
             limit,
+            live_limit: false,
             entries: vec![],
             active: None,
         };
@@ -415,7 +513,36 @@ impl Store {
             self.discard(slot);
         }
     }
+    // A sealed conversation is keyed by its full native bytes. On a switch
+    // we can prove a match and tokenize only the new suffix. Never prefer
+    // it over a possibly better RAM hit, or skip a longer token-based cut.
+    pub(super) fn sealed<E: Backend>(
+        &self,
+        e: &E,
+        prompt: &str,
+        ram_upper: usize,
+    ) -> Option<(Plan, Hit)> {
+        let mut p = Plan {
+            anchor: None,
+            base_len: 0,
+            pos: ram_upper,
+            skip: 0,
+            ids: vec![],
+            images: vec![],
+        };
+        let hit = self.find(e, prompt, &mut p, true)?;
+        Some((p, hit))
+    }
     pub(super) fn lookup<E: Backend>(&self, e: &E, prompt: &str, p: &mut Plan) -> Option<Hit> {
+        self.find(e, prompt, p, false)
+    }
+    fn find<E: Backend>(
+        &self,
+        e: &E,
+        prompt: &str,
+        p: &mut Plan,
+        sealed_only: bool,
+    ) -> Option<Hit> {
         if self.entries.is_empty() {
             return None;
         }
@@ -432,6 +559,9 @@ impl Store {
             };
             if hash(base.as_bytes()).ok()? != v.base {
                 continue;
+            }
+            if sealed_only && (v.len == 0 || v.skip != 0) {
+                return None;
             }
             // Reuse the tokenization already performed by the RAM planner.
             let enc = (v.len != p.base_len).then(|| encode_mm(e, &prompt[v.len..]));
@@ -507,15 +637,7 @@ impl Store {
             file: File::open(self.path(slot, "kv"))?,
             checksum: 0,
         };
-        let mut from = 0;
-        while from < v.pos {
-            let to = kv.get32()? as usize;
-            if to <= from || to > v.pos {
-                return Err(invalid());
-            }
-            e.transfer(&mut kv, from, to, true)?;
-            from = to;
-        }
+        e.load_kv(&mut kv, v.pos)?;
         if kv.checksum != v.sum || kv.file.stream_position()? != v.bytes {
             return Err(invalid());
         }
@@ -609,6 +731,11 @@ impl Store {
             })
         {
             return Ok(());
+        }
+        if self.live_limit {
+            if let Some(limit) = Self::preference(&self.dir) {
+                self.limit = limit;
+            }
         }
         let bytes = prev.as_ref().map_or(0, |v| v.bytes);
         let upper = bytes + 4 + (a.pos - from) as u64 * 21760 + 1280 + 65 * MIB;
@@ -780,6 +907,59 @@ mod tests {
     }
 
     #[test]
+    fn crc_matches_legacy_at_segment_and_upload_boundaries() {
+        let mut random = 987654321u32;
+        let bytes: Vec<_> = (0..(2 << 20) + 4)
+            .map(|_| {
+                random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+                (random >> 24) as u8
+            })
+            .collect();
+        for n in [0, 7, 8, 8192, 24575, 24576, 24577, 49152, 65539, 2 << 20] {
+            let data = &bytes[3..3 + n];
+            for seed in [0, 0xdeadbeef, u32::MAX] {
+                let expected = crc_serial(seed, data);
+                assert_eq!(crc(seed, data), expected);
+                assert_eq!(data.chunks(33333).fold(seed, crc), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn budget_updates_on_publish_without_reopening() {
+        let dir = std::env::temp_dir().join(format!("warp-budget-{}", std::process::id()));
+        let mut store = Store::init(dir.clone(), hash(b"limits").unwrap(), 4096 * MIB).unwrap();
+        let mut backend = DummyBackend::new();
+        for (pos, raw, live, expected) in [
+            (512, "8192", false, 4096),
+            (1024, "8192", true, 8192),
+            (1536, "0", true, 8192),
+            (2048, "999999999999999999999999", true, 8192),
+            (2560, "4096", true, 4096),
+        ] {
+            fs::write(dir.join("limit-mib"), raw).unwrap();
+            store.live_limit = live;
+            backend.mpos = pos;
+            store
+                .save(
+                    &backend,
+                    &Anchor {
+                        base: "x".repeat(pos),
+                        tail: vec![],
+                        tail_images: vec![],
+                        pos,
+                        state: backend.snapshot(),
+                    },
+                    false,
+                )
+                .unwrap();
+            assert_eq!(store.limit, expected * MIB);
+        }
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn pressure_preserves_primary_cuts_across_reopen() {
         let dir = std::env::temp_dir().join(format!("warp-trim-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -943,6 +1123,14 @@ mod tests {
             "sealed multimodal leave() slot should hit on next turn"
         );
         assert_eq!(p_leave.pos, full_pos);
+        let (p, _) = store3.sealed(&backend2, &next_prompt, 0).unwrap();
+        assert_eq!((p.pos, p.base_len, p.skip), (full_pos, full_hist.len(), 0));
+        assert_eq!(p.ids, p_leave.ids);
+        assert!(store3.sealed(&backend2, &next_prompt, full_pos).is_none());
+        assert!(store3.sealed(&backend2, &full_hist, 0).is_none());
+        let wrong = next_prompt.replace("0123456789abcdef", "fedcba9876543210");
+        assert!(store3.sealed(&backend2, &wrong, 0).is_none());
+        drop(store3);
         let _ = fs::remove_dir_all(&dir);
     }
 }

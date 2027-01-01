@@ -28,6 +28,9 @@ pub trait Backend {
     fn transfer(&self, _: &mut cache::Stream, _: usize, _: usize, _: bool) -> io::Result<()> {
         Err(cache::invalid())
     }
+    fn load_kv(&self, s: &mut cache::Stream, pos: usize) -> io::Result<()> {
+        s.segments(pos, |s, from, to| self.transfer(s, from, to, true))
+    }
     fn ctx(&self) -> usize;
     fn batch(&self) -> usize;
     fn vocab(&self) -> &crate::token::Tokenizer;
@@ -400,6 +403,19 @@ pub fn serve_cached(mut e: impl Backend, mut disk: Option<cache::Store>) {
         let (mut selected, slot) =
             if let Some((_, p, slot)) = counted.take().filter(|(s, _, _)| s == &prompt) {
                 (p, slot)
+            } else if let Some((p, hit)) = disk.as_ref().and_then(|s| {
+                if prompt.len() < 32768 || (pos > 0 && prompt.starts_with(&history)) {
+                    return None;
+                }
+                let upper = anchors
+                    .iter()
+                    .filter(|a: &&Anchor<_>| prompt.starts_with(&a.base))
+                    .map(|a| a.pos)
+                    .max()
+                    .unwrap_or(0);
+                s.sealed(&e, &prompt, upper)
+            }) {
+                (p, Some(hit))
             } else {
                 let mut p = plan(&anchors, &history, pos, &prompt, |text| encode_mm(&e, text));
                 let slot = disk.as_ref().and_then(|s| s.lookup(&e, &prompt, &mut p));

@@ -29,6 +29,34 @@ pub(super) fn transfer(
         }
         Ok(())
     };
+    spans(r, from, to, &mut copy)
+}
+
+pub(super) fn load_kv(r: &Runner, s: &mut Stream, pos: usize) -> std::io::Result<()> {
+    const BLOCK: usize = 2 << 20;
+    if pos >= 8192 && std::env::var("WARP_Q4_RESTORE_PIPE").as_deref() != Ok("0") {
+        if let Some(mut pipe) = crate::gpu::UploadPair::new(&r.g, BLOCK) {
+            return s.segments(pos, |s, from, to| {
+                spans(r, from, to, |addr, floats| {
+                    for offset in (0..floats * 4).step_by(BLOCK) {
+                        let size = BLOCK.min(floats * 4 - offset);
+                        s.upload(&mut pipe, addr + offset as u64, size)?;
+                    }
+                    Ok(())
+                })
+            });
+        }
+    }
+    s.segments(pos, |s, from, to| transfer(r, s, from, to, true))
+}
+
+// One layout for saves, serial restores and pipelined restores.
+fn spans(
+    r: &Runner,
+    from: usize,
+    to: usize,
+    mut copy: impl FnMut(u64, usize) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     for i in 0..10 {
         copy(r.kv + ((i * r.ctx + from) * 2048) as u64, (to - from) * 512)?;
         if let Some(sp) = &r.sparse {

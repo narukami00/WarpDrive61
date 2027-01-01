@@ -2055,6 +2055,9 @@ impl crate::worker::Backend for Runner {
     ) -> std::io::Result<()> {
         probe::transfer(self, s, from, to, load)
     }
+    fn load_kv(&self, s: &mut crate::worker::cache::Stream, pos: usize) -> std::io::Result<()> {
+        probe::load_kv(self, s, pos)
+    }
 
     fn ctx(&self) -> usize {
         self.ctx
