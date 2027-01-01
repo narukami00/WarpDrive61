@@ -1,0 +1,177 @@
+{
+  "worker_load_s": {
+    "seed": 65.54,
+    "restart": 66.54,
+    "lazy": 7.98
+  },
+  "turns": [
+    {
+      "label": "seed-50000",
+      "prompt": 50105,
+      "cached": 0,
+      "fresh": 50105,
+      "restore_s": null,
+      "prefill_s": 229.27534,
+      "first_visible_s": 231.604,
+      "turn_s": 236.162,
+      "tool_calls": 1,
+      "disk_bytes": 1374546492
+    },
+    {
+      "label": "seed-100000",
+      "prompt": 100109,
+      "cached": 3858,
+      "fresh": 96251,
+      "restore_s": 0.864,
+      "prefill_s": 380.91397,
+      "first_visible_s": 383.387,
+      "turn_s": 387.17,
+      "tool_calls": 1,
+      "disk_bytes": 3687573464
+    },
+    {
+      "label": "seed-return0-50000",
+      "prompt": 50397,
+      "cached": 50294,
+      "fresh": 103,
+      "restore_s": 2.967,
+      "prefill_s": 3.97041,
+      "first_visible_s": 5.646,
+      "turn_s": 9.027,
+      "tool_calls": 1,
+      "disk_bytes": 3691618268
+    },
+    {
+      "label": "seed-return0-100000",
+      "prompt": 100390,
+      "cached": 100287,
+      "fresh": 103,
+      "restore_s": 5.058,
+      "prefill_s": 6.09641,
+      "first_visible_s": 7.958,
+      "turn_s": 11.063,
+      "tool_calls": 1,
+      "disk_bytes": 3697449952
+    },
+    {
+      "label": "seed-return1-50000",
+      "prompt": 50665,
+      "cached": 50562,
+      "fresh": 103,
+      "restore_s": 2.732,
+      "prefill_s": 3.58903,
+      "first_visible_s": 4.957,
+      "turn_s": 7.595,
+      "tool_calls": 1,
+      "disk_bytes": 3703307236
+    },
+    {
+      "label": "seed-return1-100000",
+      "prompt": 100659,
+      "cached": 100556,
+      "fresh": 103,
+      "restore_s": 5.02,
+      "prefill_s": 5.84036,
+      "first_visible_s": 7.251,
+      "turn_s": 9.907,
+      "tool_calls": 1,
+      "disk_bytes": 3709205480
+    },
+    {
+      "label": "restart-return0-50000",
+      "prompt": 50936,
+      "cached": 50833,
+      "fresh": 103,
+      "restore_s": 2.575,
+      "prefill_s": 3.84293,
+      "first_visible_s": 5.124,
+      "turn_s": 8.625,
+      "tool_calls": 1,
+      "disk_bytes": 3715078124
+    },
+    {
+      "label": "restart-return0-100000",
+      "prompt": 100929,
+      "cached": 100826,
+      "fresh": 103,
+      "restore_s": 5.769,
+      "prefill_s": 6.45931,
+      "first_visible_s": 7.358,
+      "turn_s": 9.827,
+      "tool_calls": 1,
+      "disk_bytes": 3720950768
+    },
+    {
+      "label": "restart-return1-50000",
+      "prompt": 51206,
+      "cached": 51103,
+      "fresh": 103,
+      "restore_s": 2.968,
+      "prefill_s": 3.67367,
+      "first_visible_s": 4.562,
+      "turn_s": 7.196,
+      "tool_calls": 1,
+      "disk_bytes": 3726802932
+    },
+    {
+      "label": "restart-return1-100000",
+      "prompt": 101198,
+      "cached": 101095,
+      "fresh": 103,
+      "restore_s": 5.435,
+      "prefill_s": 6.27234,
+      "first_visible_s": 7.191,
+      "turn_s": 9.623,
+      "tool_calls": 1,
+      "disk_bytes": 3732660216
+    },
+    {
+      "label": "lazy-return0-50000",
+      "prompt": 51475,
+      "cached": 51372,
+      "fresh": 103,
+      "restore_s": 2.575,
+      "prefill_s": 10.75492,
+      "first_visible_s": 13.371,
+      "turn_s": 18.337,
+      "tool_calls": 1,
+      "disk_bytes": 3738537980
+    },
+    {
+      "label": "lazy-return0-100000",
+      "prompt": 101468,
+      "cached": 101365,
+      "fresh": 103,
+      "restore_s": 5.396,
+      "prefill_s": 7.55584,
+      "first_visible_s": 9.327,
+      "turn_s": 13.388,
+      "tool_calls": 1,
+      "disk_bytes": 3744369664
+    },
+    {
+      "label": "lazy-return1-50000",
+      "prompt": 51743,
+      "cached": 51640,
+      "fresh": 103,
+      "restore_s": 0.833,
+      "prefill_s": 2.68494,
+      "first_visible_s": 4.381,
+      "turn_s": 7.577,
+      "tool_calls": 1,
+      "disk_bytes": 3750221828
+    },
+    {
+      "label": "lazy-return1-100000",
+      "prompt": 101737,
+      "cached": 101634,
+      "fresh": 103,
+      "restore_s": 1.162,
+      "prefill_s": 2.51847,
+      "first_visible_s": 3.672,
+      "turn_s": 6.872,
+      "tool_calls": 1,
+      "disk_bytes": 3756073992
+    }
+  ]
+}

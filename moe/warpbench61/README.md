@@ -2,6 +2,10 @@
 
 These are development measurements on the Quadro P4000. For the frozen JSA study use [v1.1-jsa](https://github.com/narukami00/WarpDrive61/tree/v1.1-jsa). The following runs are separate from that study.
 
+## Large Pi returns
+
+[50K and 100K results, timings and replication steps](LARGE_PROJECTS.md) cover independent projects, matched old/new workers and real Pi Build restarts. The 16K and pressure measurements below predate the large-project optimization.
+
 ## Reproduce
 
 Run from `moe` on Windows with Python 3.10+ and the project's usual Python dependencies. The archived comparison and tests need no GPU.
@@ -65,6 +69,6 @@ The separate `close.py` trial generated a 121-token answer from a 1,343-token pr
 
 - The default stays at 4,096 MiB and 12 slots. A single slot can have two checkpoints sharing KV rows. Each extra recurrent checkpoint costs about 63 MiB. Standard Qwen4 sparse KV takes about 21,760 bytes per token plus framing. Three independent 100K histories exceed the default budget.
 - Under byte pressure the worker can reclaim older checkpoints in least-recently-used order when doing so keeps a whole project. Retrying an older edit may therefore require more replay. Active updates are protected. Pins have priority but are best effort when all candidates are pinned. A full slot table still needs a slot eviction. The recorded sizes exclude temporary write overhead.
-- For larger projects, set `$env:WARP_Q4_CACHE_MIB = "8192"` in the launching PowerShell if SSD space permits. The worker requires at least 2 GiB free beyond a proposed write. Model path, metadata, vision projection and sparse configuration affect cache compatibility.
+- To change the live limit in **Engine → SSD prefix cache slots**, select 4, 6, 8, 12 or 16 GiB. This is a cap, with no upfront allocation. A saved selection applies on the next checkpoint and persists across server restarts. An explicit environment override takes priority. For example, set `$env:WARP_Q4_CACHE_MIB = "8192"` in the launching PowerShell if SSD space permits. The worker requires at least 2 GiB free beyond a proposed write. Model path, metadata, vision projection and sparse configuration affect cache compatibility.
 - Idle shutdown allows five seconds for a normal close. Sealing requires at least 512 tokens total, 64 beyond the last saved position, enough space for a retry checkpoint, and a matching decoder cursor. Set `WARP_Q4_SEAL=0` to disable reply sealing on departure and shutdown. Forced termination can leave only the earlier prefix.
 - For larger Pi trials use e.g. `--depth 50000 --ctx 65536` or `--depth 100000 --ctx 114688`. Keep the cache budget fixed for a comparison and report startup separately. Next test repeated, counterbalanced starts with multiple large independent projects and edits near the beginning of a file.

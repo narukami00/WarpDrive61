@@ -50,12 +50,19 @@ def fixture(count, name, target):
 
 
 @contextmanager
-def worker(args, folder, out, launch):
+def worker(args, folder, out, launch, *, replay=False, pipe=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("WARP_Q4_", "WARP_STUDY_"))}
     env.update(WARP_Q4_CACHE_DIR=str(folder), WARP_Q4_CACHE_MIB=str(args.mib),
                WARP_Q4_HOT_MIB="auto")
     cmd = [args.exe, "--worker", "--model", args.body, "--qwen4", args.table,
            "--ctx", str(args.ctx), "--gpu-layers", "0", "--batch", "512", "--threads", "8"]
+    if replay:
+        # Frozen Pi continuations add only a few tokens. Do not publish a
+        # reply or pre-touch ~19 GiB of weights for every A/B launch.
+        cmd.append("--lazy")
+        env["WARP_Q4_SEAL"] = "0"
+    if pipe is not None:
+        env["WARP_Q4_RESTORE_PIPE"] = str(int(pipe))
     start = time.perf_counter()
     with (out / f"worker-{launch}.log").open("xb") as log, subprocess.Popen(
             cmd, env=env, cwd=MOE, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log) as proc:
@@ -67,7 +74,7 @@ def worker(args, folder, out, launch):
                 raise RuntimeError(f"Worker exited or timed out. See worker-{launch}.log")
             return fields
 
-        def ask(data, limit=0):
+        def ask(data, limit=0, *, expected=None):
             nonlocal seq
             seq += 1
             proc.stdin.write(f"{seq} {limit} {len(data)} 0 0\n".encode() + data)
@@ -83,6 +90,9 @@ def worker(args, folder, out, launch):
                 fields = read()
                 if fields[0] == b"begin":
                     total, cached = map(int, fields[1:3])
+                    if expected is not None and cached != expected:
+                        proc.kill()
+                        raise ValueError(f"Expected {expected} cached tokens, got {cached}")
                 elif fields[0] == b"token":
                     first = first or time.perf_counter()
                     tokens.append(bytes.fromhex(fields[1].decode()))
