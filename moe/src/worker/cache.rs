@@ -165,7 +165,9 @@ fn crc_serial(mut c: u32, data: &[u8]) -> u32 {
     }
     c
 }
+pub(super) type Ticket = (std::sync::Arc<std::sync::atomic::AtomicUsize>, usize);
 pub struct Stream {
+    ticket: Option<Ticket>,
     file: File,
     checksum: u32,
 }
@@ -174,7 +176,18 @@ impl Stream {
         self.checksum = crc(self.checksum, b);
         self.file.write_all(b)
     }
+    fn check_ticket(&self) -> io::Result<()> {
+        if self
+            .ticket
+            .as_ref()
+            .is_some_and(|(latest, id)| latest.load(std::sync::atomic::Ordering::Relaxed) != *id)
+        {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    }
     pub fn get(&mut self, b: &mut [u8]) -> io::Result<()> {
+        self.check_ticket()?;
         self.file.read_exact(b)?;
         self.checksum = crc(self.checksum, b);
         Ok(())
@@ -202,6 +215,7 @@ impl Stream {
         dst: u64,
         size: usize,
     ) -> io::Result<()> {
+        self.check_ticket()?;
         let bytes = pair.read_upload(&mut self.file, dst, size)?;
         self.checksum = crc(self.checksum, bytes);
         Ok(())
@@ -396,7 +410,7 @@ impl Store {
             Ok(mut s) => {
                 s.live_limit = live_limit;
                 eprintln!(
-                    "Prefix SSD cache: {} slots ready, {} MiB limit",
+                    "Prefix SSD cache: {} slots ready, {} MiB limit, prefetch-v1",
                     s.entries.len(),
                     limit / MIB
                 );
@@ -606,7 +620,47 @@ impl Store {
             self.active = None;
         }
     }
+    // Speculation can only select a complete, sealed, native conversation.
+    // Demand loads retain their ordinary longest-prefix / token-tail checks.
+    pub(super) fn prediction(&self, base: &str, ctx: usize) -> Option<(Hit, usize)> {
+        let key = hash(base.as_bytes()).ok()?;
+        let tail = tail_digest(&[], &[]).ok()?;
+        let v = self.entries.iter().find(|v| {
+            v.tag == self.tag
+                && !v.shared
+                && v.skip == 0
+                && v.len == base.len()
+                && v.base == key
+                && v.tail == tail
+                && v.pos >= 8192
+                && v.pos < ctx
+        })?;
+        Some((
+            Hit {
+                slot: v.slot,
+                older: false,
+            },
+            v.pos,
+        ))
+    }
+    pub(super) fn can_displace(&self, pos: usize, hit: Hit) -> bool {
+        pos == 0
+            || self.entries.iter().any(|v| {
+                Some(v.slot) == self.active
+                    && v.slot != hit.slot
+                    && v.pos <= pos
+                    && pos - v.pos < 64
+            })
+    }
     pub(super) fn restore<E: Backend>(&mut self, e: &mut E, hit: Hit) -> io::Result<E::Snapshot> {
+        self.restore_checked(e, hit, None)
+    }
+    pub(super) fn restore_checked<E: Backend>(
+        &mut self,
+        e: &mut E,
+        hit: Hit,
+        ticket: Option<Ticket>,
+    ) -> io::Result<E::Snapshot> {
         let slot = hit.slot;
         let v = self
             .entries
@@ -619,6 +673,7 @@ impl Store {
             (v, "snap")
         };
         let mut state = Stream {
+            ticket: ticket.clone(),
             file: File::open(self.path(slot, ext))?,
             checksum: 0,
         };
@@ -634,6 +689,7 @@ impl Store {
         }
         e.reserve_restore(v.pos);
         let mut kv = Stream {
+            ticket: ticket,
             file: File::open(self.path(slot, "kv"))?,
             checksum: 0,
         };
@@ -762,6 +818,7 @@ impl Store {
         });
         let path = self.path(slot, "kv");
         let mut kv = Stream {
+            ticket: None,
             file: OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -791,6 +848,7 @@ impl Store {
         };
         let temp = self.dir.join("next.tmp");
         let mut state = Stream {
+            ticket: None,
             file: File::create(&temp)?,
             checksum: 0,
         };
@@ -904,6 +962,45 @@ mod tests {
         fn next_token(&mut self, _id: u32, _pos: usize) -> u32 {
             0
         }
+    }
+
+    #[test]
+    fn cancelled_predictions_preserve_checkpoints_and_require_exact_bases() {
+        use std::sync::{atomic::AtomicUsize, Arc};
+        let dir = std::env::temp_dir().join(format!("warp-prefetch-{}", std::process::id()));
+        let mut s = Store::init(dir.clone(), hash(b"fixture").unwrap(), 256 * MIB).unwrap();
+        let mut backend = DummyBackend::new();
+        backend.kv.borrow_mut().resize(8192, 123);
+        backend.mpos = 8192;
+        let base = "p".repeat(8192);
+        let anchor = Anchor {
+            base: base.clone(),
+            tail: vec![],
+            tail_images: vec![],
+            pos: 8192,
+            state: backend.snapshot(),
+        };
+        s.save(&backend, &anchor, false).unwrap();
+        assert!(s.prediction(&base, 8192).is_none());
+        assert!(s.prediction(&"x".repeat(8192), 16384).is_none());
+        let (hit, pos) = s.prediction(&base, 16384).unwrap();
+        assert_eq!(pos, 8192);
+        assert!(!s.can_displace(pos, hit));
+        assert!(s.can_displace(0, hit));
+        s.rewind(0);
+        let ticket = Arc::new(AtomicUsize::new(2));
+        let error = s
+            .restore_checked(&mut backend, hit, Some((ticket.clone(), 1)))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(s.active.is_none());
+        let state = s
+            .restore_checked(&mut backend, hit, Some((ticket, 2)))
+            .unwrap();
+        assert_eq!(state.0, 8192);
+        assert_eq!(backend.kv.borrow()[8191], 123);
+        drop(s);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

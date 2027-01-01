@@ -32,6 +32,7 @@ class Resume:
     def __init__(self, args):
         self.path = None
         self.keys = {}
+        self.hints = {}
         try:
             if os.name != "nt" or int(os.getenv("WARP_Q4_CACHE_MIB", "4096")) < 80:
                 return
@@ -47,6 +48,39 @@ class Resume:
             self.path = Path(root) / "pi-v1.dpapi"
         except (KeyError, OSError, TypeError, ValueError):
             pass
+
+    def remember_thread(self, session, value):
+        """Associate an authenticated Pi session with one exact native reply."""
+        if not self.path or not isinstance(session, str) or not session:
+            return
+        key = hashlib.sha256(session.encode()).hexdigest()
+        self.hints.pop(key, None)
+        self.hints[key] = hashlib.sha256(value.encode()).hexdigest()
+        if len(self.hints) > 24:
+            del self.hints[next(iter(self.hints))]
+        # Separate hint file keeps the previous Pi resume format readable.
+        path = self.path.with_name("pi-hints-v1.dpapi")
+        try:
+            data = protected(json.dumps([self.tag, self.hints]).encode())
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+                pending = Path(f.name)
+                f.write(data)
+            try:
+                os.replace(pending, path)
+            finally:
+                pending.unlink(missing_ok=True)
+        except OSError:
+            pass  # No disk hint is better than failing a completed reply.
+
+    def prediction(self, session, entries):
+        if not self.path or not isinstance(session, str) or not session:
+            return None
+        wanted = self.hints.get(hashlib.sha256(session.encode()).hexdigest())
+        if wanted:
+            for value in reversed(entries.values()):
+                if hashlib.sha256(value.encode()).hexdigest() == wanted:
+                    return value
+        return None
 
     def load(self, entries, prior):
         if not self.path:
@@ -67,6 +101,12 @@ class Resume:
             entries.update(history)
             prior.update(calls)
             self.keys = dict.fromkeys(calls)
+            hints = self.path.with_name("pi-hints-v1.dpapi")
+            if hints.stat().st_size < 16384:
+                model, pairs = json.loads(protected(hints.read_bytes(), True))
+                if (model == self.tag and isinstance(pairs, dict) and len(pairs) <= 24
+                        and all(isinstance(v, str) and len(v) == 64 for v in pairs.values())):
+                    self.hints = pairs
         except (OSError, TypeError, ValueError, AttributeError):
             return  # Missing, unreadable or wrong Windows account. Start cold.
 

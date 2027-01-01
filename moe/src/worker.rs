@@ -330,9 +330,12 @@ pub fn serve(e: impl Backend) {
 pub fn serve_cached(mut e: impl Backend, mut disk: Option<cache::Store>) {
     let cancel = Arc::new(AtomicUsize::new(0));
     let flag = cancel.clone();
+    let latest = Arc::new(AtomicUsize::new(0));
+    let intent = latest.clone();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut reader = io::stdin().lock();
+        let mut prediction = Vec::new();
         loop {
             let mut line = String::new();
             if reader.read_line(&mut line).unwrap() == 0 {
@@ -347,7 +350,19 @@ pub fn serve_cached(mut e: impl Backend, mut disk: Option<cache::Store>) {
             let mut data = vec![0; fields.next().unwrap()];
             let requested = fields.next().unwrap();
             let n_images = fields.next().unwrap_or(0);
+            let prefetch = fields.next() == Some(1) && limit == 0 && n_images == 0;
             io::Read::read_exact(&mut reader, &mut data).unwrap();
+            if prefetch {
+                intent.store(seq, Ordering::Relaxed);
+                prediction.clone_from(&data);
+            } else if limit > 0 && !prediction.is_empty() {
+                // Join a matching in-flight read. A different foreground
+                // request supersedes it at the next bounded I/O chunk.
+                if !data.starts_with(&prediction) {
+                    intent.store(0, Ordering::Relaxed);
+                }
+                prediction.clear();
+            }
             let mut blobs = Vec::with_capacity(n_images);
             for _ in 0..n_images {
                 let mut hdr = [0u8; 24];
@@ -371,12 +386,14 @@ pub fn serve_cached(mut e: impl Backend, mut disk: Option<cache::Store>) {
                     requested,
                     String::from_utf8(data).unwrap(),
                     blobs,
+                    prefetch,
                 ))
                 .is_err()
             {
                 break;
             }
         }
+        intent.store(0, Ordering::Relaxed);
     });
     let mut out = io::stdout().lock();
     writeln!(out, "ready {}", e.ctx()).unwrap();
@@ -388,7 +405,65 @@ pub fn serve_cached(mut e: impl Backend, mut disk: Option<cache::Store>) {
     // Pi often sends an exact count immediately before generation. A count
     // never changes the timeline, so its token IDs and slot can be reused.
     let mut counted: Option<(String, Plan, Option<cache::Hit>)> = None;
-    for (seq, limit, requested, prompt, blobs) in rx {
+    for (seq, limit, requested, prompt, blobs, prefetch) in rx {
+        if prefetch {
+            let started = Instant::now();
+            let mut tokens = 0;
+            let status = (|| {
+                if latest.load(Ordering::Relaxed) != seq || prompt.is_empty() {
+                    return "cancelled";
+                }
+                if (pos > 0 && history == prompt)
+                    || anchors
+                        .last()
+                        .is_some_and(|a: &Anchor<_>| a.base == prompt && a.tail.is_empty())
+                {
+                    return "resident";
+                }
+                let Some(store) = disk.as_mut() else {
+                    return "disabled";
+                };
+                let Some((hit, at)) = store.prediction(&prompt, e.ctx()) else {
+                    return "miss";
+                };
+                if store.leave(&e, pos, &history, Some(hit), 0).is_err()
+                    || !store.can_displace(pos, hit)
+                {
+                    return "protected";
+                }
+                // Once the first KV row is overwritten, no previous live
+                // state or cached token-count plan may be reused.
+                anchors.clear();
+                counted = None;
+                history.clear();
+                pos = 0;
+                store.rewind(0);
+                match store.restore_checked(&mut e, hit, Some((latest.clone(), seq))) {
+                    Ok(state) => {
+                        // The normal RAM planner still requires byte-for-byte
+                        // equality and at least one fresh token on demand.
+                        anchors.push(Anchor {
+                            base: prompt,
+                            tail: vec![],
+                            tail_images: vec![],
+                            pos: at,
+                            state,
+                        });
+                        tokens = at;
+                        "ready"
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => "cancelled",
+                    Err(_) => "rejected",
+                }
+            })();
+            writeln!(
+                out,
+                "prefetch {seq} {status} {tokens} {:.5}",
+                started.elapsed().as_secs_f64()
+            )
+            .unwrap();
+            continue;
+        }
         for b in blobs {
             if !image_cache.contains_key(&b.sha) {
                 if image_lru.len() >= 64 {

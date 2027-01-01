@@ -371,6 +371,21 @@
  document.fonts?.ready?.then(()=>placeModePill(mode,false))
  requestAnimationFrame(()=>placeModePill(mode,false))
 
+ // Selection is the hint. Polls and streaming updates must never restart a read.
+ let warmTimer=0,warmKey=''
+ function warmProject(){
+   const id=mode?project?.id||'':'',threadId=id?project.activeThreadId||'':''
+   const key=id?`${id}/${threadId}`:''
+   if(key===warmKey)return
+   warmKey=key
+   clearTimeout(warmTimer)
+   if(active||goalActive||document.hidden)return
+   const send=()=>ask('prefetch',{id,threadId}).catch(()=>{})
+   if(!id){send();return}
+   warmTimer=setTimeout(()=>{
+     if(mode&&warmKey===key&&!document.hidden&&!active&&!goalActive)send()
+   },120)
+ }
  function switchMode(work,animate=true){
    if(work&&busy)return toast('Stop chat generation before opening Work')
    const changed=mode!==work
@@ -391,7 +406,7 @@
    placeModePill(work,changed&&animate)
    wave()
    if(work)refresh()
-   else {resize();checkDraft();update()}
+   else {warmProject();resize();checkDraft();update()}
  }
  $('workMode').onclick=()=>switchMode(true,true)
  $('chatMode').onclick=()=>switchMode(false,true)
@@ -1824,6 +1839,7 @@
    if(data.nativeVision!==undefined)workNativeVision=!!data.nativeVision
    if(was&&!active)health().then(controls)
    project=data.project
+   warmProject()
    paintPanel(data)
    updateArtifacts()
    selected=project?.id||''

@@ -1338,6 +1338,14 @@ class Workbench:
                 self.picking = False
         with self.lock:
             p = self.projects.get(b.get("id"))
+            if action == "prefetch":
+                worker = getattr(self.server, "worker", None)
+                if (self.active or self.goal_active or not hasattr(worker, "prefetch")
+                        or getattr(getattr(self.server, "runtime", None), "transition", False)):
+                    return {"state": "skipped"}
+                if b.get("id") and (not p or p.meta.get("activeThreadId", "") != b.get("threadId")):
+                    return {"state": "stale"}
+                return worker.prefetch(p.meta.get("session") if p else None)
             if action == "state":
                 return self.state(p or self.projects.get(self.active))
             if action == "engine":
@@ -2103,6 +2111,15 @@ class Workbench:
             else:
                 raise ValueError("Unknown action")
             return self.state(p)
+
+    def session_for(self, run_id):
+        with self.lock:
+            p = self.projects.get(self.active)
+            if p and run_id and run_id == self.run_id and not self.cancel.is_set():
+                turns = p.meta.get("turns")
+                if turns and (turns[-1].get("settings") or {}).get("critic"):
+                    return None  # A Goal critic uses a different Pi session.
+                return p.meta.get("session")
 
     def cancellation(self, run_id):
         with self.lock:

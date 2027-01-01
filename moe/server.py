@@ -361,6 +361,8 @@ class Worker:
         self.lock = threading.Lock()
         self._queue_guard = threading.Lock()
         self._queued = 0
+        self.prefetch_enabled = False
+        self.last_prefetch = {}
         self.status = "loading"
         self.ctx = args.ctx
         self.prior = {}
@@ -429,8 +431,34 @@ class Worker:
     def diagnostics(self, log):
         for line in self.proc.stderr:
             msg = line.decode("utf8", "replace").strip()[:500]
+            if "prefetch-v1" in msg and self.qwen4 and os.getenv("WARP_Q4_PREFETCH") != "0":
+                self.prefetch_enabled = True
             log.append(msg)
             print(msg, file=sys.stderr, flush=True)
+
+    def prefetch(self, session):
+        # Never queue speculative work behind a real turn. The worker
+        # handles I/O asynchronously and joins a matching incoming request.
+        if not self.prefetch_enabled or not self.lock.acquire(blocking=False):
+            return {"state": "skipped"}
+        try:
+            if self._queued or self.status != "ready" or self.proc.poll() is not None:
+                return {"state": "busy"}
+            value = self.resume.prediction(session, self.history.entries)
+            data = value.removesuffix(chat.END).encode() if value else b""
+            if len(data) > 4 << 20:
+                data = b""
+            if not data and self.last_prefetch.get("state") != "loading":
+                return {"state": "unknown"}
+            self.seq += 1
+            ticket = {"seq": self.seq, "state": "loading"}
+            self.last_prefetch = ticket
+            self.send(f"{self.seq} 0 {len(data)} 0 0 1\n".encode() + data)
+            return ticket
+        except (OSError, ValueError):
+            return {"state": "offline"}
+        finally:
+            self.lock.release()
 
     def stop(self):
         # Runtime.change marks the previous worker offline before handing
@@ -457,7 +485,12 @@ class Worker:
 
     def read(self):
         for line in self.proc.stdout:
-            if line.startswith(b"ready "):
+            if line.startswith(b"prefetch "):
+                _, seq, state, tokens, elapsed = line.decode().split()
+                if self.last_prefetch.get("seq") == int(seq):
+                    self.last_prefetch = dict(seq=int(seq), state=state, tokens=int(tokens), seconds=float(elapsed))
+                print("Project", line.decode().strip(), flush=True)
+            elif line.startswith(b"ready "):
                 self.status = "ready"
                 print("Model ready", flush=True)
             else:
@@ -822,6 +855,9 @@ class Worker:
                             self.prior,
                             key,
                         )
+                if (remembered and history.entries and body.get("_work_session")
+                        and getattr(self, "prefetch_enabled", False) and self.resume):
+                    self.resume.remember_thread(body["_work_session"], next(reversed(history.entries.values())))
                 self.last["calls"] = [c["function"]["name"] for c in calls]
                 log_last = {k: v for k, v in self.last.items() if k != "thought"}
                 print(chat.compact(log_last), flush=True)
@@ -1223,6 +1259,9 @@ class Handler(BaseHTTPRequestHandler):
                 body, custom = responses.as_chat(body)
             body["_harness"] = bool(route)
             body["_run_id"] = route[2] if route and route[2] else None
+            # A client-supplied project identifier must never train the predictor.
+            body["_work_session"] = (self.server.work.session_for(route[2])
+                                     if route and route[2] and hasattr(self.server.work, "session_for") else None)
             body["_work_cancel"] = (
                 self.server.work.cancellation(route[2]) if route and route[2] else None
             )
