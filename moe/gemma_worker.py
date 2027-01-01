@@ -24,7 +24,7 @@ DEFAULT_GEMMA_MODEL = Path(
     r"\gemma-4-E4B-it-ultra-uncensored-heretic-Q4_K_M.gguf"
 )
 DEFAULT_GEMMA_CTX = 16384
-DEFAULT_GEMMA_MAX_TOKENS = 4096
+DEFAULT_GEMMA_MAX_TOKENS = 8192
 
 # Exact stderr summary line emitted by pascal/src/main.rs after each turn:
 #   prompt 17 in 0.123s (138.21 tok/s) | decode 42 in 1.050s (40.00 tok/s) | position 59

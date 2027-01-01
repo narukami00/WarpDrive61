@@ -25,7 +25,7 @@ pub struct Engine {
     logits: Ptr,
     top: Ptr,
     result: Ptr,
-    graphs: [usize; 7],
+    graphs: [usize; 8],
     pub(crate) attention_chunk: u32,
     buf: Vec<u8>,
 }
@@ -35,6 +35,27 @@ fn mv(batch: u32, g: &mut Gpu, w: &Tensor, x: Ptr, out: Ptr, n: u32, m: u32) {
         (w.kind, n),
         (12, 256 | 2048 | 2560 | 4096 | 10240) | (14, 2560 | 10240)
     ));
+    if batch == 1 {
+        match (w.kind, n) {
+            (12, 256) => {
+                g.launch("m4_256_fast", m * 4 / 128 / 2, 1, 128, &mut [w.p, x, out, m as u64]);
+                return;
+            }
+            (12, 4096) => {
+                g.launch("m4_4096_fast", m * 8 / 128 / 2, 1, 128, &mut [w.p, x, out, m as u64]);
+                return;
+            }
+            (12, 10240) => {
+                g.launch("m4_10240_fast", m * 16 / 128 / 2, 1, 128, &mut [w.p, x, out, m as u64]);
+                return;
+            }
+            (14, 10240) => {
+                g.launch("m6_10240_fast", m * 32 / 256 / 4, 1, 256, &mut [w.p, x, out, m as u64]);
+                return;
+            }
+            _ => {}
+        }
+    }
     if batch == 4 {
         let lanes = if w.kind == 12 && n <= 2560 { 8 } else { 16 };
         g.launch(
@@ -133,7 +154,7 @@ impl Engine {
             top: f(64),
             result: f(1),
             attention_chunk,
-            graphs: [0; 7],
+            graphs: [0; 8],
             buf: vec![0; (8 + PLE_ROW) * mb],
             gpu,
         };
@@ -149,23 +170,27 @@ impl Engine {
         let g = &mut self.gpu;
         let x = self.x + index as u64 * 2560 * 4;
         g.launch(
-            "rms",
+            "rms_quant",
             1,
             1,
             256,
-            &mut [x, self.model.get("output_norm").p, self.norm, 0, 0],
+            &mut [x, self.model.get("output_norm").p, 0, self.quant],
         );
-        g.launch("quant", 10, 1, 256, &mut [self.norm, self.quant, 2560, 0]);
-        mv(
+        let blocks = 262144u32 * 16 / 128 / 2;
+        g.launch(
+            "m6_2560_argmax",
+            blocks,
             1,
-            g,
-            self.model.get("token_embd"),
-            self.quant,
-            self.logits,
-            2560,
-            262144,
+            128,
+            &mut [self.model.get("token_embd").p, self.quant, self.logits, 262144],
         );
-        g.launch("best", 32, 1, 256, &mut [self.logits, self.top, 262144]);
+        g.launch(
+            "best_pairs",
+            32,
+            1,
+            256,
+            &mut [self.logits, self.top, blocks as u64],
+        );
         g.launch("finish", 1, 1, 32, &mut [self.top, self.result]);
     }
     fn record(&mut self, decode: bool, batch: u32) -> usize {
@@ -183,14 +208,14 @@ impl Engine {
         run!("embed", 10, 256, t, m.get("token_embd").p, x);
         if batch >= 64 {
             g.launch(
-                "project64",
+                "project64_v2",
                 168,
                 batch / 64,
-                256,
+                64,
                 &mut [m.get("per_layer_model_proj").p, x, p],
             );
         } else {
-            run!("project", 1344, 256, m.get("per_layer_model_proj").p, x, p);
+            run!("project_v2", 1344, 128, m.get("per_layer_model_proj").p, x, p);
         }
         run!("ple_norm", 42, 256, t, m.get("per_layer_proj_norm").p, p);
         for i in 0..42 {
@@ -211,13 +236,40 @@ impl Engine {
             } else if batch >= 8 {
                 9
             } else {
-                8
+                16
             };
-            run!("rms_quant", 1, 256, x, w("attn_norm").p, 0, d);
-            mv(batch, g, w("attn_q"), d, q, 2560, dim * 8);
-            if i < 24 {
-                mv(batch, g, w("attn_k"), d, k, 2560, dim * 2);
-                mv(batch, g, w("attn_v"), d, v, 2560, dim * 2);
+            if i == 0 {
+                run!("rms_quant", 1, 256, x, w("attn_norm").p, 0, d);
+            }
+            if batch == 1 && i < 24 {
+                let (wq, wk, wv) = (w("attn_q"), w("attn_k"), w("attn_v"));
+                if wq.kind == 12 && wk.kind == 12 && wv.kind == 12 {
+                    g.launch(
+                        "m4_2560_qkv",
+                        (dim * 8 + dim * 4) * 4 / 128,
+                        1,
+                        128,
+                        &mut [wq.p, wk.p, wv.p, d, q, k, v, (dim * 8) as u64, (dim * 2) as u64],
+                    );
+                } else if wq.kind == 12 && wk.kind == 12 && wv.kind == 14 {
+                    g.launch(
+                        "m4_2560_qkv_q6v",
+                        (dim * 8 + dim * 6) * 4 / 128,
+                        1,
+                        128,
+                        &mut [wq.p, wk.p, wv.p, d, q, k, v, (dim * 8) as u64, (dim * 2) as u64],
+                    );
+                } else {
+                    mv(batch, g, wq, d, q, 2560, dim * 8);
+                    mv(batch, g, wk, d, k, 2560, dim * 2);
+                    mv(batch, g, wv, d, v, 2560, dim * 2);
+                }
+            } else {
+                mv(batch, g, w("attn_q"), d, q, 2560, dim * 8);
+                if i < 24 {
+                    mv(batch, g, w("attn_k"), d, k, 2560, dim * 2);
+                    mv(batch, g, w("attn_v"), d, v, 2560, dim * 2);
+                }
             }
             run!(
                 "heads",
@@ -239,9 +291,11 @@ impl Engine {
             } else {
                 batch
             };
+            let mut att_quantized = false;
             for first in (0..batch).step_by(chunk as usize) {
                 let state = t + first as u64 * (8 + PLE_ROW) as u64;
                 let offset = (first * 8 * dim * 4) as u64;
+                let qoff = first as u64 * 16384;
                 let mut args = [state, q + offset, self.cache[kv], self.tmp, cap as u64];
                 if !global && batch >= 64 {
                     g.launch(
@@ -294,6 +348,7 @@ impl Engine {
                     );
                     continue;
                 }
+                att_quantized = true;
                 if batch >= 8 {
                     g.launch(
                         if global { "global8" } else { "local8" },
@@ -302,54 +357,158 @@ impl Engine {
                         256,
                         &mut args[..4],
                     );
-                } else if global {
-                    g.launch("decode_global", tiles, 2 * chunk, 128, &mut args);
-                } else {
-                    g.launch("local_attn", tiles, 8 * chunk, 128, &mut args);
-                }
-                g.launch(
-                    if global && (batch >= 8 || cap > 16384) {
-                        "merge"
+                    if global {
+                        g.launch(
+                            "merge_quant",
+                            8,
+                            chunk,
+                            dim,
+                            &mut [state, self.tmp, d + qoff, tiles as u64],
+                        );
                     } else {
-                        "combine"
-                    },
-                    8,
-                    chunk,
-                    dim,
-                    &mut [state, self.tmp, a + offset, tiles as u64],
-                );
+                        g.launch(
+                            "combine_quant_fast",
+                            8,
+                            chunk,
+                            dim,
+                            &mut [state, self.tmp, d + qoff, tiles as u64, 64],
+                        );
+                    }
+                } else if global {
+                    g.launch("decode_global_u2", tiles, 2 * chunk, 128, &mut args);
+                    g.launch(
+                        "merge_quant",
+                        8,
+                        chunk,
+                        dim,
+                        &mut [state, self.tmp, d + qoff, tiles as u64],
+                    );
+                } else {
+                    g.launch("decode_local_t32", tiles, 2 * chunk, 128, &mut args);
+                    g.launch(
+                        "combine_quant_fast",
+                        8,
+                        chunk,
+                        dim,
+                        &mut [state, self.tmp, d + qoff, tiles as u64, 32],
+                    );
+                }
             }
-            run!("quant", dim * 8 / 256, 256, a, d, dim * 8, 0);
+            if !att_quantized {
+                run!("quant", dim * 8 / 256, 256, a, d, dim * 8, 0);
+            }
             mv(batch, g, w("attn_output"), d, z, dim * 8, 2560);
-            run!("rms", 1, 256, z, w("post_attention_norm").p, x, x, 0);
-            run!("rms_quant", 1, 256, x, w("ffn_norm").p, 0, d);
-            mv(batch, g, w("ffn_gate"), d, f, 2560, 10240);
-            mv(batch, g, w("ffn_up"), d, u, 2560, 10240);
-            run!("quant", 40, 256, f, d, 10240, u);
-            mv(batch, g, w("ffn_down"), d, z, 10240, 2560);
-            run!("rms_quant", 1, 256, z, w("post_ffw_norm").p, x, d);
-            mv(batch, g, w("inp_gate"), d, f, 2560, 256);
-            run!("quant", 1, 256, f, d, 256, p + i as u64 * 1024);
-            mv(batch, g, w("proj"), d, z, 256, 2560);
             run!(
-                "rms",
+                "rms_add_rms_quant",
                 1,
                 256,
                 z,
-                w("post_norm").p,
+                w("post_attention_norm").p,
                 x,
-                x,
-                w("layer_output_scale").p
+                0,
+                w("ffn_norm").p,
+                d
             );
+            let (wgate, wup) = (w("ffn_gate"), w("ffn_up"));
+            if batch == 1 && wgate.kind == 12 && wup.kind == 12 {
+                // Write quantized gate*up into `f` (unused 10 MiB scratch) to avoid aliasing `d`.
+                g.launch(
+                    "m4_2560_gu_quant",
+                    10240 / 32,
+                    1,
+                    128,
+                    &mut [wgate.p, wup.p, d, f, 10240],
+                );
+                mv(batch, g, w("ffn_down"), f, z, 10240, 2560);
+            } else if batch >= 64 && wgate.kind == 12 && wup.kind == 12 {
+                g.launch(
+                    "tile4_gu_quant",
+                    10240 / 32,
+                    batch / 64,
+                    128,
+                    &mut [wgate.p, wup.p, d, f, 10240, 2560],
+                );
+                mv(batch, g, w("ffn_down"), f, z, 10240, 2560);
+            } else {
+                mv(batch, g, wgate, d, f, 2560, 10240);
+                mv(batch, g, wup, d, u, 2560, 10240);
+                run!("quant", 40, 256, f, d, 10240, u);
+                mv(batch, g, w("ffn_down"), d, z, 10240, 2560);
+            }
+            run!("rms_quant", 1, 256, z, w("post_ffw_norm").p, x, d);
+            let winp = w("inp_gate");
+            if batch == 1 && winp.kind == 12 {
+                g.launch(
+                    "m4_2560_inpgate_quant",
+                    8,
+                    1,
+                    512,
+                    &mut [winp.p, d, p + i as u64 * 1024, f],
+                );
+                mv(1, g, w("proj"), f, z, 256, 2560);
+            } else {
+                mv(batch, g, winp, d, f, 2560, 256);
+                run!("quant", 1, 256, f, d, 256, p + i as u64 * 1024);
+                mv(batch, g, w("proj"), d, z, 256, 2560);
+            }
+            if i + 1 < 42 {
+                run!(
+                    "rms_add_rms_quant",
+                    1,
+                    256,
+                    z,
+                    w("post_norm").p,
+                    x,
+                    w("layer_output_scale").p,
+                    m.get(&format!("blk.{}.attn_norm", i + 1)).p,
+                    d
+                );
+            } else if decode {
+                run!(
+                    "rms_add_rms_quant",
+                    1,
+                    256,
+                    z,
+                    w("post_norm").p,
+                    x,
+                    w("layer_output_scale").p,
+                    m.get("output_norm").p,
+                    d
+                );
+            } else {
+                run!(
+                    "rms",
+                    1,
+                    256,
+                    z,
+                    w("post_norm").p,
+                    x,
+                    x,
+                    w("layer_output_scale").p
+                );
+            }
         }
         if decode && batch == 4 {
-            run!("rms", 1, 256, x, m.get("output_norm").p, z, 0, 0);
-            run!("quant", 10, 256, z, d, 2560, 0);
             mv(4, g, m.get("token_embd"), d, self.logits, 2560, 262144);
             run!("best", 32, 256, self.logits, self.top, 262144);
             run!("finish", 1, 32, self.top, self.result);
         } else if decode {
-            self.output(0);
+            let blocks = 262144u32 * 16 / 128 / 2;
+            g.launch(
+                "m6_2560_argmax",
+                blocks,
+                1,
+                128,
+                &mut [m.get("token_embd").p, d, self.logits, 262144],
+            );
+            g.launch(
+                "best_pairs",
+                32,
+                1,
+                256,
+                &mut [self.logits, self.top, blocks as u64],
+            );
+            g.launch("finish", 1, 1, 32, &mut [self.top, self.result]);
         }
         if decode {
             self.gpu.capture_result(self.result, batch);
@@ -363,6 +522,7 @@ impl Engine {
         self.graphs[3] = self.record(false, 64);
         self.graphs[5] = self.record(false, 4);
         self.graphs[6] = self.record(false, 256);
+        self.graphs[7] = self.record(false, 128);
     }
     pub fn enable_lookup(&mut self) {
         self.graphs[4] = self.record(true, 4);
@@ -388,11 +548,15 @@ impl Engine {
     }
     pub fn prefill(&mut self, ids: &[u32], pos: &mut u32, serial: bool) -> u32 {
         let mut i = 0;
+        let mut slot = 0usize;
+        let stride = 8 + PLE_ROW;
         let progress = std::time::Instant::now();
         while !serial && i + 1 < ids.len() {
             let left = ids.len() - i;
             let (n, graph) = if left >= 224 && *pos + 256 <= self.ctx {
                 (256, 6)
+            } else if left >= 96 && *pos + 128 <= self.ctx {
+                (128, 7)
             } else if left >= 26 && *pos + 64 <= self.ctx {
                 (64, 3)
             } else if left <= 4 && *pos + 4 <= self.ctx {
@@ -405,11 +569,22 @@ impl Engine {
             let valid = n.min(left);
             // Masked future positions are overwritten by subsequent tokens. Local rings
             // have one batch of extra slots so padding never evicts a live prefix.
-            for j in 0..n {
-                self.set_input(j, if j < valid { ids[i + j] } else { 2 }, *pos + j as u32);
+            {
+                let dst = self.gpu.prefill_slot_mut(slot, n * stride);
+                for j in 0..n {
+                    let id = if j < valid { ids[i + j] } else { 2 };
+                    let p = *pos + j as u32;
+                    assert!(id < 262144 && p < self.ctx);
+                    let buf = &mut dst[j * stride..(j + 1) * stride];
+                    buf[..4].copy_from_slice(&id.to_le_bytes());
+                    buf[4..8].copy_from_slice(&p.to_le_bytes());
+                    let offset = id as usize * PLE_ROW;
+                    buf[8..].copy_from_slice(&self.model.ple[offset..offset + PLE_ROW]);
+                }
             }
-            self.gpu.upload(self.state, &self.buf[..n * (8 + PLE_ROW)]);
+            self.gpu.upload_prefill_async(self.state, slot, n * stride);
             self.gpu.replay(self.graphs[graph]);
+            slot ^= 1;
             *pos += valid as u32;
             i += valid;
             if i == ids.len() {
@@ -418,8 +593,8 @@ impl Engine {
                 self.gpu.download(self.result, &mut v);
                 return u32::from_le_bytes(v);
             }
-            self.gpu.sync();
             if ids.len() >= 8192 && i.is_multiple_of(4096) {
+                self.gpu.sync();
                 let elapsed = progress.elapsed().as_secs_f64();
                 eprintln!(
                     "prefill {i}/{}  {:.3} s  {:.2} tok/s",

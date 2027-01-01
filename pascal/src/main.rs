@@ -8,7 +8,7 @@ use std::{
     time::Instant,
 };
 fn default_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../llmfan46/gemma-4-E4B-it-ultra-uncensored-heretic-GGUF/gemma-4-E4B-it-ultra-uncensored-heretic-Q4_K_M.gguf")
+    PathBuf::from(std::env::var_os("USERPROFILE").expect("USERPROFILE")).join(".lmstudio/models/llmfan46/gemma-4-E4B-it-ultra-uncensored-heretic-GGUF/gemma-4-E4B-it-ultra-uncensored-heretic-Q4_K_M.gguf")
 }
 // Match a three-token suffix, preferring the longest recent continuation.
 fn draft(history: &[u32], id: u32) -> Option<[u32; 4]> {

@@ -26,6 +26,10 @@ extern "system" {
     fn cuMemcpyDtoH_v2(p: *mut u8, s: Ptr, n: usize) -> i32;
     fn cuStreamCreate(h: *mut Handle, flags: u32) -> i32;
     fn cuStreamSynchronize(h: Handle) -> i32;
+    fn cuEventCreate(e: *mut Handle, flags: u32) -> i32;
+    fn cuEventRecord(e: Handle, s: Handle) -> i32;
+    fn cuEventSynchronize(e: Handle) -> i32;
+    fn cuEventDestroy_v2(e: Handle) -> i32;
     fn cuLaunchKernel(
         f: Handle,
         x: u32,
@@ -57,9 +61,13 @@ fn check(e: i32) {
     }
 }
 const INPUT_BYTES: usize = 4 * (8 + crate::gguf::PLE_ROW);
+const PREFILL_BYTES: usize = 256 * (8 + crate::gguf::PLE_ROW);
 const RESULT_BYTES: usize = 16;
 pub struct Gpu {
     staging: *mut u8,
+    prefill_host: [*mut u8; 2],
+    prefill_events: [Handle; 2],
+    prefill_pending: [bool; 2],
     module: Handle,
     stream: Handle,
     funcs: HashMap<String, Handle>,
@@ -101,8 +109,17 @@ impl Gpu {
             ));
             let mut staging = null_mut();
             check(cuMemHostAlloc(&mut staging, INPUT_BYTES + RESULT_BYTES, 0));
+            let mut prefill_host = [null_mut(); 2];
+            let mut prefill_events = [0; 2];
+            for i in 0..2 {
+                check(cuMemHostAlloc(&mut prefill_host[i], PREFILL_BYTES, 0));
+                check(cuEventCreate(&mut prefill_events[i], 2)); // CU_EVENT_DISABLE_TIMING
+            }
             Self {
                 staging,
+                prefill_host,
+                prefill_events,
+                prefill_pending: [false; 2],
                 module,
                 stream,
                 funcs: HashMap::new(),
@@ -127,6 +144,29 @@ impl Gpu {
         unsafe {
             check(cuMemcpyHtoDAsync_v2(p, v.as_ptr(), v.len(), self.stream));
             self.sync()
+        }
+    }
+    pub fn prefill_slot_mut(&mut self, slot: usize, len: usize) -> &mut [u8] {
+        assert!(slot < 2 && len <= PREFILL_BYTES);
+        unsafe {
+            if self.prefill_pending[slot] {
+                check(cuEventSynchronize(self.prefill_events[slot]));
+                self.prefill_pending[slot] = false;
+            }
+            std::slice::from_raw_parts_mut(self.prefill_host[slot], len)
+        }
+    }
+    pub fn upload_prefill_async(&mut self, p: Ptr, slot: usize, len: usize) {
+        assert!(slot < 2 && len <= PREFILL_BYTES);
+        unsafe {
+            check(cuMemcpyHtoDAsync_v2(
+                p,
+                self.prefill_host[slot],
+                len,
+                self.stream,
+            ));
+            check(cuEventRecord(self.prefill_events[slot], self.stream));
+            self.prefill_pending[slot] = true;
         }
     }
     pub fn download(&self, p: Ptr, v: &mut [u8]) {
@@ -218,6 +258,10 @@ impl Drop for Gpu {
         unsafe {
             cuStreamSynchronize(self.stream);
             cuMemFreeHost(self.staging);
+            for i in 0..2 {
+                cuEventDestroy_v2(self.prefill_events[i]);
+                cuMemFreeHost(self.prefill_host[i]);
+            }
         }
     }
 }
