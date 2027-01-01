@@ -18,7 +18,7 @@ WarpDrive61 runs **Qwen4-35B-A3B** (plus **Cyber-Tiel-Coder 35B A3B** and dense 
 
 **Stage 2 research snapshot** | [Frozen implementation](https://github.com/narukami00/WarpDrive61/tree/v1.1-jsa) | [Data and code](https://doi.org/10.5281/zenodo.25868539) | [Verification instructions](paper/jsa_stage2/README.md)
 
-For development, see [Pi painting](moe/ART_PIPELINE.md), [anatomy tools](moe/ANATOMY.md) and [December inference experiments](moe/INFERENCE_PUSH_HANDOVER.md). Use the tagged checkout for study replication.
+For development, see [WarpBench61 cache and Pi benchmarks](moe/warpbench61/README.md), [Pi painting](moe/ART_PIPELINE.md), [anatomy tools](moe/ANATOMY.md) and [December inference experiments](moe/INFERENCE_PUSH_HANDOVER.md). Use the tagged checkout for study replication.
 
 ![WarpDrive61 Supernova Mint Dark Hero with Qwen4 80K, Native Vision, 43-Ribbon Wave, and Quadro P4000 Telemetry](moe/docs/screenshots/chat.png)
 
