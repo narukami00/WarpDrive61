@@ -56,6 +56,10 @@ pub trait Backend {
         None
     }
     fn end_reply(&mut self) {}
+    // A speculative block can run ahead of the last emitted token.
+    fn can_seal(&self, _pos: usize) -> bool {
+        false
+    }
 }
 impl Backend for Engine {
     type Snapshot = Vec<f32>;
@@ -710,6 +714,13 @@ pub fn serve_cached(mut e: impl Backend, mut disk: Option<cache::Store>) {
         )
         .unwrap();
         persist(&mut disk, &e, anchors.last(), false);
+    }
+    // A normal EOF is a project departure too. Leave the pre-reply cut
+    // intact for retries. Cancelled replies invalidate pos above.
+    if let Some(store) = disk.as_mut() {
+        if let Err(err) = store.leave(&e, pos, &history, None, 0) {
+            eprintln!("Keeping previous SSD checkpoint on shutdown: {err}");
+        }
     }
 }
 fn persist<E: Backend>(

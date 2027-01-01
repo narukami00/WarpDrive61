@@ -2117,6 +2117,9 @@ impl crate::worker::Backend for Runner {
         }
         None
     }
+    fn can_seal(&self, pos: usize) -> bool {
+        self.at == pos
+    }
     fn end_reply(&mut self) {
         if let Some(c) = self.copier.take() {
             c.report();

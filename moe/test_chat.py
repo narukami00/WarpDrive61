@@ -27,6 +27,39 @@ TOOLS = {
 }
 
 
+class WorkerShutdownTest(unittest.TestCase):
+    def worker(self, status):
+        from unittest.mock import Mock
+        worker = server.Worker.__new__(server.Worker)
+        worker.qwen4 = True
+        worker.status = status
+        worker.proc = Mock()
+        worker.lock = server.threading.Lock()
+        worker.proc.poll.return_value = None
+        return worker
+
+    def test_idle_and_reload_drain(self):
+        for status in ("ready", "offline"):
+            worker = self.worker(status)
+            worker.proc.poll.side_effect = [None, 0]
+            worker.stop()
+            worker.proc.stdin.close.assert_called_once()
+            worker.proc.terminate.assert_not_called()
+            self.assertEqual(worker.status, "offline")
+            self.assertFalse(worker.lock.locked())
+
+    def test_timeout_and_busy_fallback(self):
+        worker = self.worker("ready")
+        worker.proc.wait.side_effect = [server.subprocess.TimeoutExpired("worker", 5), 0]
+        worker.stop()
+        worker.proc.terminate.assert_called_once()
+        self.assertFalse(worker.lock.locked())
+        worker = self.worker("generating")
+        worker.stop()
+        worker.proc.stdin.close.assert_not_called()
+        worker.proc.terminate.assert_called_once()
+
+
 class Qwen4TemplateTest(unittest.TestCase):
     def test_tool_failure_survives_legacy_console(self):
         import io

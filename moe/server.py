@@ -433,6 +433,19 @@ class Worker:
             print(msg, file=sys.stderr, flush=True)
 
     def stop(self):
+        # Runtime.change marks the previous worker offline before handing
+        # it to the replacement thread. Idle Qwen workers can flush on EOF.
+        if (self.qwen4 and self.status in ("ready", "offline")
+                and self.proc.poll() is None and self.lock.acquire(timeout=0.1)):
+            try:
+                if self.status != "generating":
+                    self.status = "offline"
+                    self.proc.stdin.close()
+                    self.proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass  # Interrupted flush leaves the last published snapshot valid.
+            finally:
+                self.lock.release()
         if self.proc.poll() is None:
             self.proc.terminate()
             try:

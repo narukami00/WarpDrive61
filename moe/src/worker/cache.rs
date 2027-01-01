@@ -162,6 +162,7 @@ struct Entry {
     pos: usize,
     bytes: u64,
     sum: u32,
+    // Total slot cost, including the previous snapshot but never its shared KV twice.
     size: u64,
     used: SystemTime,
 }
@@ -188,6 +189,10 @@ fn tail_digest(ids: &[u32], tail_images: &[(usize, usize, usize, String)]) -> io
     hash(&buf)
 }
 impl Entry {
+    fn snapshot_bytes(&self) -> u64 {
+        self.size - self.bytes - self.older.as_ref().map_or(0, |v| v.snapshot_bytes())
+    }
+
     fn header(&self) -> [u8; HEADER] {
         let mut b = [0; HEADER];
         b[..32].copy_from_slice(&self.tag);
@@ -336,7 +341,7 @@ impl Store {
                     .ok()
                     .filter(|o| o.tag == entry.tag && o.pos < entry.pos && o.bytes < entry.bytes)
                 {
-                    entry.size += old.size - old.bytes;
+                    entry.size += old.snapshot_bytes();
                     entry.older = Some(Box::new(old));
                 } else {
                     let _ = fs::remove_file(s.path(slot, "prev"));
@@ -362,31 +367,52 @@ impl Store {
         }
     }
     fn trim(&mut self, extra: u64, keep: Option<usize>) {
-        while self
-            .entries
-            .iter()
-            .filter(|v| Some(v.slot) != keep)
-            .map(|v| v.size)
-            .sum::<u64>()
-            + extra
-            > self.limit
-            || (extra != 0 && keep.is_none() && self.entries.len() == SLOTS)
-        {
-            let Some(old) = self
-                .entries
-                .iter()
-                .filter(|v| Some(v.slot) != keep && !self.path(v.slot, "pin").exists())
-                .min_by_key(|v| v.used)
-                .or_else(|| {
-                    self.entries
-                        .iter()
-                        .filter(|v| Some(v.slot) != keep)
-                        .min_by_key(|v| v.used)
+        loop {
+            let others = self.entries.iter().filter(|v| Some(v.slot) != keep);
+            let required = others.clone().map(|v| v.size).sum::<u64>() + extra;
+            let full = extra != 0 && keep.is_none() && self.entries.len() == SLOTS;
+            if required <= self.limit && !full {
+                return;
+            }
+            let mut victims: Vec<_> = others
+                .map(|v| {
+                    let pinned = self.path(v.slot, "pin").exists();
+                    (
+                        pinned,
+                        v.used,
+                        v.slot,
+                        v.older.as_ref().map_or(0, |o| o.snapshot_bytes()),
+                    )
                 })
-            else {
-                break;
+                .collect();
+            victims.sort_unstable();
+            let Some(&(pinned, _, slot, _)) = victims.first() else {
+                return;
             };
-            self.discard(old.slot);
+            // A previous cut costs a full recurrent snapshot, but shares all
+            // KV rows. Only sacrifice it if that can save an entire project.
+            // Never disturb pinned histories ahead of unpinned projects.
+            if !full {
+                let eligible = victims.iter().filter(|v| v.0 == pinned && v.3 > 0);
+                if eligible.clone().map(|v| v.3).sum::<u64>() >= required - self.limit {
+                    let mut reclaimed = 0;
+                    for &(_, _, i, bytes) in eligible {
+                        if fs::remove_file(self.path(i, "prev")).is_err() {
+                            continue;
+                        }
+                        let v = self.entries.iter_mut().find(|v| v.slot == i).unwrap();
+                        v.older = None;
+                        v.size -= bytes;
+                        reclaimed += bytes;
+                        eprintln!("SSD cache: released previous cut slot={i} bytes={bytes}");
+                        if reclaimed >= required - self.limit {
+                            return;
+                        }
+                    }
+                }
+            }
+            eprintln!("SSD cache: evict slot={slot} slot_limit={full} pinned={pinned}");
+            self.discard(slot);
         }
     }
     pub(super) fn lookup<E: Backend>(&self, e: &E, prompt: &str, p: &mut Plan) -> Option<Hit> {
@@ -524,7 +550,7 @@ impl Store {
         let Some(active) = self.active else {
             return Ok(());
         };
-        if incoming.is_some_and(|h| h.slot == active) || pos < 512 {
+        if incoming.is_some_and(|h| h.slot == active) || pos < 512 || !e.can_seal(pos) {
             return Ok(());
         }
         let Some(last) = self.entries.iter().find(|v| v.slot == active) else {
@@ -644,6 +670,9 @@ impl Store {
         state.put(&entry.header())?;
         e.write_state(&mut state, &a.state)?;
         state.put32(state.checksum)?;
+        // Use exact committed sizes for subsequent decisions, just as a
+        // freshly opened store does. The admission bound above stays conservative.
+        entry.size = end + state.file.metadata()?.len();
         drop(state);
         // Keep one earlier cut for late edits. Both snapshots refer to the
         // same immutable KV prefix. Never evict another session for this.
@@ -655,11 +684,15 @@ impl Store {
             .filter(|v| v.slot != slot)
             .map(|v| v.size)
             .sum();
-        if let Some(mut old) = prev.filter(|_| others + upper + 65 * MIB <= self.limit) {
+        if let Some(mut old) =
+            prev.filter(|v| others + entry.size + v.snapshot_bytes() <= self.limit)
+        {
             if fs::hard_link(self.path(slot, "snap"), previous).is_ok() {
+                let cost = old.snapshot_bytes();
                 old.older = None;
+                old.size = old.bytes + cost;
+                entry.size += cost;
                 entry.older = Some(Box::new(old));
-                entry.size += 65 * MIB;
             }
         }
         fs::rename(temp, self.path(slot, "snap"))?;
@@ -691,6 +724,9 @@ mod tests {
     }
     impl Backend for DummyBackend {
         type Snapshot = (usize, u32);
+        fn can_seal(&self, _pos: usize) -> bool {
+            true
+        }
         fn snapshot(&self) -> Self::Snapshot {
             (self.mpos, 0xCAFE_BABE)
         }
@@ -744,11 +780,67 @@ mod tests {
     }
 
     #[test]
+    fn pressure_preserves_primary_cuts_across_reopen() {
+        let dir = std::env::temp_dir().join(format!("warp-trim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let tag = hash(b"trim").unwrap();
+        let mut store = Store::init(dir.clone(), tag, 512 * MIB).unwrap();
+        let mut backend = DummyBackend::new();
+        for project in ["alpha", "bravo", "cedar"] {
+            store.rewind(0);
+            for pos in [512, 1024, 1536] {
+                backend.mpos = pos;
+                store
+                    .save(
+                        &backend,
+                        &Anchor {
+                            base: project.repeat(pos),
+                            tail: vec![],
+                            tail_images: vec![],
+                            pos,
+                            state: backend.snapshot(),
+                        },
+                        false,
+                    )
+                    .unwrap();
+            }
+        }
+        let cost = |s: &Store| s.entries.iter().map(|v| v.size).sum::<u64>();
+        let bytes = cost(&store);
+        let cut = store.entries[0].snapshot_bytes();
+        assert_eq!(cut, HEADER as u64 + 12);
+        assert_eq!(bytes, 3 * (1536 * 4 + 12 + 2 * cut));
+        File::create(store.path(0, "pin")).unwrap();
+        let keep = store.entries[2].size;
+        store.limit = bytes - 1;
+        store.trim(keep, Some(2));
+        assert_eq!(cost(&store), bytes - cut);
+        assert!(store.path(0, "prev").exists() && store.path(2, "prev").exists());
+        assert!(!store.path(1, "prev").exists());
+        drop(store);
+
+        let mut store = Store::init(dir.clone(), tag, bytes - cut).unwrap();
+        assert_eq!(cost(&store), bytes - cut);
+        assert_eq!(store.entries.len(), 3);
+        for slot in 0..3 {
+            let state = store
+                .restore(&mut backend, Hit { slot, older: false })
+                .unwrap();
+            assert_eq!(state.0, 1536);
+        }
+        // If no eligible cut can make room, the whole unpinned slot must go.
+        store.limit -= 1;
+        store.trim(keep, Some(2));
+        assert_eq!(store.entries.len(), 2);
+        assert!(!store.path(1, "kv").exists());
+        assert!(store.path(0, "prev").exists() && store.path(2, "prev").exists());
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn multimodal_ssd_save_restore_and_image_isolation() {
-        let dir = std::env::temp_dir().join(format!(
-            "warp-mm-cache-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("warp-mm-cache-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let tag = hash(b"mm-test-v2").unwrap();
         let mut backend = DummyBackend::new();
@@ -845,7 +937,9 @@ mod tests {
             images: enc_next.images,
         };
         assert!(
-            store3.lookup(&backend2, &next_prompt, &mut p_leave).is_some(),
+            store3
+                .lookup(&backend2, &next_prompt, &mut p_leave)
+                .is_some(),
             "sealed multimodal leave() slot should hit on next turn"
         );
         assert_eq!(p_leave.pos, full_pos);
