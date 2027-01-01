@@ -188,6 +188,11 @@ def main():
         env = {k: v for k, v in os.environ.items() if not k.startswith("WARP_Q4_")}
         for passthrough in (
             "WARP_Q4_GPU_PCT",
+            "WARP_Q4_HOT_V4",
+            "WARP_Q4_MTP_WARM",
+            "WARP_Q4_MTP_K",
+            "WARP_Q4_VERIFY_FILL",
+            "WARP_Q4_MTP_OLD_HEAD",
             "WARP_Q4_MTP_SWAP_EH",
             "WARP_Q4_MTP_ROPE_SHIFT",
             "WARP_Q4_MTP_THRESH",
