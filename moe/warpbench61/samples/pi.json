@@ -1,0 +1,242 @@
+[
+  {
+    "schema": 1,
+    "workload": "pi",
+    "worker": "88183022d58399e230c87949efa17c7b06779d1f553a34832eb9ad7e6c8aa68d",
+    "depth": 16000,
+    "ctx": 32768,
+    "mib": 4096,
+    "lazy_restart": true,
+    "load_s": [
+      63.8,
+      7.8
+    ],
+    "turns": [
+      {
+        "label": "seed",
+        "tools": [
+          [
+            "write",
+            false
+          ]
+        ],
+        "turn_s": 30.73,
+        "prompt": 4507,
+        "cached": 0,
+        "prefill_s": 26.69808,
+        "decode_s": 0.97283,
+        "first_visible": 27.681
+      },
+      {
+        "label": "grow16000",
+        "tools": [
+          [
+            "write",
+            false
+          ]
+        ],
+        "turn_s": 47.919,
+        "prompt": 16062,
+        "cached": 4625,
+        "prefill_s": 42.35338,
+        "decode_s": 2.35235,
+        "first_visible": 44.712
+      },
+      {
+        "label": "switch16000",
+        "tools": [
+          [
+            "write",
+            false
+          ]
+        ],
+        "turn_s": 7.285,
+        "prompt": 4511,
+        "cached": 3858,
+        "prefill_s": 4.09461,
+        "decode_s": 1.08943,
+        "first_visible": 5.19
+      },
+      {
+        "label": "return16000",
+        "tools": [
+          [
+            "edit",
+            false
+          ]
+        ],
+        "turn_s": 5.078,
+        "prompt": 16369,
+        "cached": 16252,
+        "prefill_s": 1.25973,
+        "decode_s": 1.38229,
+        "first_visible": 2.654
+      },
+      {
+        "label": "reopen",
+        "tools": [
+          [
+            "edit",
+            false
+          ]
+        ],
+        "turn_s": 19.248,
+        "prompt": 16649,
+        "cached": 16533,
+        "prefill_s": 9.7913,
+        "decode_s": 3.92757,
+        "first_visible": 13.731
+      },
+      {
+        "label": "away",
+        "tools": [
+          [
+            "write",
+            false
+          ]
+        ],
+        "turn_s": 7.226,
+        "prompt": 4744,
+        "cached": 4647,
+        "prefill_s": 2.15843,
+        "decode_s": 1.98086,
+        "first_visible": 4.146
+      },
+      {
+        "label": "back",
+        "tools": [
+          [
+            "edit",
+            false
+          ]
+        ],
+        "turn_s": 6.935,
+        "prompt": 16931,
+        "cached": 16812,
+        "prefill_s": 2.06374,
+        "decode_s": 2.04782,
+        "first_visible": 4.123
+      }
+    ]
+  },
+  {
+    "schema": 1,
+    "workload": "pi",
+    "worker": "88183022d58399e230c87949efa17c7b06779d1f553a34832eb9ad7e6c8aa68d",
+    "depth": 16000,
+    "ctx": 32768,
+    "mib": 4096,
+    "lazy_restart": false,
+    "load_s": [
+      37.1,
+      64.73
+    ],
+    "turns": [
+      {
+        "label": "seed",
+        "tools": [
+          [
+            "write",
+            false
+          ]
+        ],
+        "turn_s": 29.071,
+        "prompt": 4507,
+        "cached": 0,
+        "prefill_s": 24.485,
+        "decode_s": 1.24606,
+        "first_visible": 25.738
+      },
+      {
+        "label": "grow16000",
+        "tools": [
+          [
+            "write",
+            false
+          ]
+        ],
+        "turn_s": 51.35,
+        "prompt": 16062,
+        "cached": 4625,
+        "prefill_s": 46.07873,
+        "decode_s": 2.31155,
+        "first_visible": 48.396
+      },
+      {
+        "label": "switch16000",
+        "tools": [
+          [
+            "write",
+            false
+          ]
+        ],
+        "turn_s": 7.148,
+        "prompt": 4511,
+        "cached": 3858,
+        "prefill_s": 4.10319,
+        "decode_s": 1.02505,
+        "first_visible": 5.134
+      },
+      {
+        "label": "return16000",
+        "tools": [
+          [
+            "edit",
+            false
+          ]
+        ],
+        "turn_s": 5.293,
+        "prompt": 16369,
+        "cached": 16252,
+        "prefill_s": 1.12105,
+        "decode_s": 1.40804,
+        "first_visible": 2.541
+      },
+      {
+        "label": "reopen",
+        "tools": [
+          [
+            "edit",
+            false
+          ]
+        ],
+        "turn_s": 8.538,
+        "prompt": 16658,
+        "cached": 16542,
+        "prefill_s": 2.77413,
+        "decode_s": 2.1645,
+        "first_visible": 4.978
+      },
+      {
+        "label": "away",
+        "tools": [
+          [
+            "write",
+            false
+          ]
+        ],
+        "turn_s": 4.246,
+        "prompt": 4740,
+        "cached": 4643,
+        "prefill_s": 1.21459,
+        "decode_s": 1.11301,
+        "first_visible": 2.334
+      },
+      {
+        "label": "back",
+        "tools": [
+          [
+            "edit",
+            false
+          ]
+        ],
+        "turn_s": 4.553,
+        "prompt": 16951,
+        "cached": 16832,
+        "prefill_s": 1.06003,
+        "decode_s": 1.26227,
+        "first_visible": 2.334
+      }
+    ]
+  }
+]

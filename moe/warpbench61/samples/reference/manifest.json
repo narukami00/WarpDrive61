@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "workload": "carousel",
+  "worker": "550f85ebb45c20117cd22fb2c0670845a9407a2d118a3d6c2f2fbc03635b1652",
+  "harness": "8a87932df71c54b433e15f80df912515a77e06b7c6cc424cb30ba011444723d0",
+  "ctx": 32768,
+  "depth": 1500,
+  "mib": 332,
+  "rounds": 2,
+  "model": [
+    [
+      "Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf",
+      22655508576
+    ],
+    [
+      "Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf",
+      11520258240
+    ]
+  ],
+  "ready_s": [
+    61.72756649996154,
+    66.7053559999913
+  ],
+  "batch": 512,
+  "threads": 8,
+  "gpu_layers": 0
+}

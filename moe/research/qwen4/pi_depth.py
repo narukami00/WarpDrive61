@@ -81,6 +81,7 @@ def main():
     ap.add_argument("--gpu", type=int, default=1)
     ap.add_argument("--mixed", action="store_true", help="One cold Build turn over real project sources")
     ap.add_argument("--exe", type=Path)
+    ap.add_argument("--lazy", action="store_true", help="Skip CPU weight warmup (measure separately)")
     ap.add_argument(
         "--revisit",
         type=int,
@@ -118,7 +119,7 @@ def main():
         gpu=args.gpu,
         batch=args.batch,
         log=[],
-        lazy=False,
+        lazy=args.lazy,
         expert_cache=False,
     )
     agent = httpd.worker = server.Worker(opt)
@@ -153,6 +154,8 @@ def main():
             budget=256 if args.mixed else 64,
             tokens=1024 if args.mixed else 640,
             webEntry="",
+            # Synthetic projects have no persistent project rules or save() hook.
+            projectRules=False, askUser=False,
         )
         cmd, env = workbench.command(
             p, settings, task, httpd.server_port, args.ctx, 4, model="qwen4"
@@ -209,7 +212,7 @@ def main():
         with (root / "metrics.jsonl").open("a", encoding="utf8") as f:
             f.write(json.dumps(row) + "\n")
         print("PI END", label, proc.returncode, events, ascii(content[:200]), flush=True)
-        if not samples or proc.returncode:
+        if not samples or proc.returncode or not file.is_file():
             raise RuntimeError(f"Pi failure, inspect {log}")
         return samples[-1]["prompt"] + samples[-1]["generated"]
 
@@ -323,8 +326,11 @@ def main():
             except (ValueError, SyntaxError, OSError):
                 ok = False
             print("FUNCTION CHECK", depth, ok, flush=True)
+            if not ok:
+                raise RuntimeError("Registry answer or edit failed validation")
     finally:
         httpd.shutdown()
+        httpd.work.stop()
         agent.stop()
         httpd.server_close()
 

@@ -1,0 +1,9 @@
+{
+  "visits": 9,
+  "hits": 8,
+  "replayed": 2303,
+  "median_ttft_s": 0.22999370004981756,
+  "worst_ttft_s": 7.190241199918091,
+  "all_correct": true,
+  "parity": true
+}
