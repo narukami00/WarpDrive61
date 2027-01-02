@@ -55,11 +55,21 @@ def worker(args, folder, out, launch, *, replay=False, pipe=None):
     env.update(WARP_Q4_CACHE_DIR=str(folder), WARP_Q4_CACHE_MIB=str(args.mib),
                WARP_Q4_HOT_MIB="auto")
     cmd = [args.exe, "--worker", "--model", args.body, "--qwen4", args.table,
-           "--ctx", str(args.ctx), "--gpu-layers", "0", "--batch", "512", "--threads", "8"]
+           "--ctx", str(args.ctx), "--batch", "512", "--threads", "8"]
+    layers = getattr(args, "gpu_layers", 0)
+    if layers >= 0:
+        cmd.extend(["--gpu-layers", str(layers)])
     if replay:
         # Frozen Pi continuations add only a few tokens. Do not publish a
         # reply or pre-touch ~19 GiB of weights for every A/B launch.
-        cmd.append("--lazy")
+        if not getattr(args, "full_warmup", False):
+            cmd.append("--lazy")
+        if getattr(args, "resident_mib", None) is not None:
+            env["WARP_Q4_RESIDENT_MIB"] = str(args.resident_mib)
+        if getattr(args, "greedy", 0):
+            env.update(WARP_Q4_WORK_SPEC="0", WARP_Q4_MTP="0")
+        if getattr(args, "verify_resident", False):
+            env["WARP_Q4_RESIDENT_VERIFY"] = "1"
         env["WARP_Q4_SEAL"] = "0"
     if pipe is not None:
         env["WARP_Q4_RESTORE_PIPE"] = str(int(pipe))
@@ -106,6 +116,7 @@ def worker(args, folder, out, launch, *, replay=False, pipe=None):
         try:
             if read() != [b"ready", str(args.ctx).encode()]:
                 raise RuntimeError("Unexpected worker or context")
+            ask.pid = proc.pid
             yield ask, time.perf_counter() - start
         finally:
             try:

@@ -79,7 +79,7 @@ def main():
     ap.add_argument("--depths", default="30000,50000,100000")
     ap.add_argument("--batch", type=int, default=128)
     ap.add_argument("--gpu", type=int, default=1)
-    ap.add_argument("--multi", choices=("seed", "restart", "lazy", "predict", "reopen"), help="Independent large Pi projects")
+    ap.add_argument("--multi", choices=("seed", "restart", "lazy", "predict", "reopen", "exchange"), help="Independent large Pi projects")
     ap.add_argument("--mixed", action="store_true", help="One cold Build turn over real project sources")
     ap.add_argument("--exe", type=Path)
     ap.add_argument("--lazy", action="store_true", help="Skip CPU weight warmup (measure separately)")
@@ -97,7 +97,7 @@ def main():
             ap.error("Use --multi lazy with --lazy for the deferred restart")
         if args.revisit or args.mixed or (args.multi != "seed" and not (root / "metrics.jsonl").exists()):
             ap.error("Use a distinct --multi phase and seed before restart")
-    if (root / "metrics.jsonl").exists() and not args.revisit and args.multi not in ("restart", "lazy", "predict", "reopen"):
+    if (root / "metrics.jsonl").exists() and not args.revisit and args.multi not in ("restart", "lazy", "predict", "reopen", "exchange"):
         ap.error("Use a fresh root for a new run or --revisit for a completed depth.")
     root.mkdir(parents=True, exist_ok=True)
     assert os.getenv("WARP_Q4_CACHE_DIR"), "Use an isolated SSD directory"
@@ -166,7 +166,7 @@ def main():
             projectRules=False, askUser=False,
         )
         run_id = None
-        if args.multi in ("predict", "reopen"):
+        if args.multi in ("predict", "reopen", "exchange"):
             run_id = httpd.work.run_id = secrets.token_hex(16)
             httpd.work.active = p.meta["id"]
             httpd.work.projects[httpd.work.active] = p

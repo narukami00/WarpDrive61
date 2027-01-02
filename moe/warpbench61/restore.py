@@ -22,7 +22,7 @@ def snapshots(cache):
     return result
 
 
-def continuations(cache):
+def continuations(cache, greedy=0):
     """Match complete native histories to on-disk base hashes before launching."""
     _, history, _ = json.loads(prefix_resume.protected((cache / "pi-v1.dpapi").read_bytes(), True))
     bases = {}
@@ -30,7 +30,9 @@ def continuations(cache):
         if "New Python registry data for the migration:" in text:
             data = text.removesuffix(chat.END).encode()
             bases[digest(data)] = text
-    suffix = chat.START + "user\nReply with only the number 130." + chat.END + chat.Q4_ASSISTANT
+    task = ("Write a complete Python module with a route registry, typed lookup, duplicate checks, "
+            "and ten separate unit tests. Include all code." if greedy else "Reply with only the number 130.")
+    suffix = chat.START + "user\n" + task + chat.END + chat.Q4_ASSISTANT
     result = []
     for path in (cache / "prefix-v1").glob("slot-*.snap"):
         with path.open("rb") as f:
@@ -81,13 +83,21 @@ def main():
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--order", default="ABBA", help="A=reference B=candidate S=candidate serial transfer")
     parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument("--greedy", type=int, choices=(64, 96, 128), help="Fixed-size ordinary code generation")
+    parser.add_argument("--gpu-layers", type=int, default=0)
+    parser.add_argument("--full-warmup", action="store_true", help="Preload CPU experts, as in Work")
+    parser.add_argument("--resident-mib", type=int, help="Override candidate hot prefix budget")
+    parser.add_argument("--verify-resident", action="store_true", help="Diagnostic only. Compare GPU KV back to SSD")
+    parser.add_argument("--monitor", action="store_true", help="Record Windows memory and host-wide read deltas (psutil)")
     args = parser.parse_args()
+    if args.monitor:
+        import psutil
     cache = args.cache.resolve(strict=True)
     if (not cache.name.startswith("warpbench61-") or args.rounds < 1
             or set(args.order) - set("ABS") or len(set(args.order)) < 2):
         parser.error("Use a dedicated warpbench61-* seed and two or more variants")
     initial = snapshots(cache)
-    cases = continuations(cache)
+    cases = continuations(cache, args.greedy)
     if max(n for n, _ in cases) > args.ctx-256 or sum(x[0] for x in initial.values()) > args.mib << 20:
         parser.error("Insufficient context or cache budget")
     args.body = Path(os.getenv("WARP_TEST_Q4_HEADER", BASE / WEIGHTS.format(1))).resolve(strict=True)
@@ -99,35 +109,63 @@ def main():
     info = dict(order=args.order, ctx=args.ctx, mib=args.mib, rounds=args.rounds,
                 sha256={k: digest(v.read_bytes()) for k, v in exes.items()},
                 workers=[], disk_bytes=sum(x[0] for x in initial.values()))
+    info.update(greedy=args.greedy, gpu_layers=args.gpu_layers, full_warmup=args.full_warmup, candidate_mib=args.resident_mib,
+                verify_resident=args.verify_resident)
+    target_mib = args.resident_mib
     rows = []
     for launch, mode in enumerate(args.order):
         args.exe = exes[mode]
+        args.resident_mib = None if mode == "A" else target_mib
         batch = []
         with worker(args, cache, out, launch, replay=True, pipe=mode != "S") as (ask, ready):
             info["workers"].append(dict(mode=mode, ready_s=ready))
             (out / "manifest.json").write_text(json.dumps(info, indent=2))
-            # First rotation per worker includes deferred loading. Keep it separate.
+            # The first rotation per worker includes initial SSD reads.
             for j in range(args.rounds+1):
                 for pos, data in (cases if launch % 2 == 0 else reversed(cases)):
+                    if args.monitor:
+                        proc = psutil.Process(ask.pid)
+                        before = proc.memory_info()
+                        available = psutil.virtual_memory().available
+                        read = psutil.disk_io_counters().read_bytes
                     start = time.perf_counter()
                     count = ask(data)
                     counted = time.perf_counter()
-                    n, cached, first, tokens, pp, tg = ask(data, 12, expected=pos)
-                    if count != n or cached != pos or b"".join(tokens).strip() != b"130":
+                    n, cached, first, tokens, pp, tg = ask(data, args.greedy or 12, expected=pos)
+                    ok = len(tokens) == args.greedy if args.greedy else b"".join(tokens).strip() == b"130"
+                    if count != n or cached != pos or not ok:
                         raise RuntimeError(f"Unexpected reply or prefix, {mode} at {pos}")
                     ask(b"barrier")
                     row = dict(mode=mode, launch=launch, round=j, prompt=n, cached=cached,
                                count_s=counted-start, ttft_s=first-start, prefill_s=pp, decode_s=tg,
                                tokens=len(tokens), prompt_sha256=digest(data),
                                output_sha256=digest(json.dumps([t.hex() for t in tokens]).encode()))
+                    if args.monitor:
+                        after = proc.memory_info()
+                        row.update(host_read_mib=(psutil.disk_io_counters().read_bytes-read) >> 20,
+                                   free_before_mib=available >> 20,
+                                   free_after_mib=psutil.virtual_memory().available >> 20,
+                                   faults=after.num_page_faults-before.num_page_faults,
+                                   rss_mib=after.rss >> 20, private_mib=after.private >> 20)
+                        print("Host MiB read/free/rss/private", row["host_read_mib"], row["free_after_mib"],
+                              row["rss_mib"], row["private_mib"], flush=True)
                     batch.append(row)
                     print(mode, j, pos, "count", round(counted-start, 4), "prefill", pp, flush=True)
         if snapshots(cache) != initial:
             raise RuntimeError("Frozen slot headers or lengths changed")
-        for r, (pos, elapsed) in zip(batch, read_hits(out / f"worker-{launch}.log"), strict=True):
+        log = out / f"worker-{launch}.log"
+        events = re.findall(rb"(?:Resident KV exchange: (\d+) tokens, (\d+) MiB host\s+)?SSD prefix hit: (\d+) tokens", log.read_bytes())
+        for r, (pos, elapsed), (hot, mib, actual) in zip(batch, read_hits(log), events, strict=True):
+            if pos != int(actual) or (hot and int(hot) != pos):
+                raise ValueError("Unexpected exchange")
+            r.update(resident=bool(hot), resident_mib=int(mib or 0))
             if r["cached"] != pos:
                 raise RuntimeError("Unmatched SSD diagnostic")
             r["restore_s"] = elapsed
+        if args.verify_resident and mode == "B":
+            verified = re.findall(rb"Resident KV verified: (\d+) tokens", log.read_bytes())
+            if [int(n) for n in verified] != [r["cached"] for r in batch if r["resident"]] or not verified:
+                raise ValueError("No verified exchanges or missing byte comparison")
         rows.extend(batch)
         with (out / "requests.jsonl").open("a") as fp:
             for r in batch:

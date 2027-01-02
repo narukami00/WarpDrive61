@@ -4,6 +4,8 @@ These are development measurements on the Quadro P4000. For the frozen JSA study
 
 ## Large Pi returns
 
+[Two-project exchange](EXCHANGE.md) measures GPU and host memory reuse, ordinary decode, actual Pi edits, and recovery after an interrupted switch.
+
 [Predictive project prefetch](PREFETCH.md) measures immediate sends, typing delays, worker restarts and cancelled predictions with an 8 GiB cache.
 
 [50K and 100K results, timings and replication steps](LARGE_PROJECTS.md) cover independent projects, matched old/new workers and real Pi Build restarts. The 16K and pressure measurements below predate the large-project optimization.

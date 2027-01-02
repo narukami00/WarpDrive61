@@ -1,0 +1,27 @@
+{
+  "order": "AB",
+  "ctx": 126976,
+  "mib": 8192,
+  "rounds": 3,
+  "sha256": {
+    "A": "8e31f2e3d506a71cc43b37d4344d89d96b645d0a6102bdabe8ddaa0e5f2ef90b",
+    "B": "aa7fb8359da8fec9514863160a3cdf229eaa356ef78581f6748d5086a86b3b23",
+    "S": "aa7fb8359da8fec9514863160a3cdf229eaa356ef78581f6748d5086a86b3b23"
+  },
+  "workers": [
+    {
+      "mode": "A",
+      "ready_s": 56.18101670010947
+    },
+    {
+      "mode": "B",
+      "ready_s": 20.135867800097913
+    }
+  ],
+  "disk_bytes": 3855212620,
+  "greedy": 96,
+  "gpu_layers": 2,
+  "full_warmup": true,
+  "candidate_mib": null,
+  "verify_resident": false
+}

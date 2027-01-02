@@ -62,7 +62,11 @@ def exercise(root, args, agent, run, samples, fixture, project, work):
             if abs(samples[0]["prompt"] - n) > 1200:
                 raise RuntimeError("Pi attachment drift")
 
-    pauses = {"predict": [None, 7, 0, 7], "reopen": [3, 0, 7, None]}.get(args.multi, [None, None])
+    pauses = {
+        "predict": [None, 7, 0, 7],
+        "reopen": [3, 0, 7, None],
+        "exchange": [None, 0, None, 0, None, 0],
+    }.get(args.multi, [None, None])
     for i, pause in enumerate(pauses):
         for session in sessions:
             n, p = session

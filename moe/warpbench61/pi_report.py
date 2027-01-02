@@ -8,7 +8,7 @@ import re
 def report(root):
     rows = [json.loads(line) for line in (root/"metrics.jsonl").read_text(encoding="utf8").splitlines()]
     storage = [json.loads(line) for line in (root/"storage.jsonl").read_text().splitlines()]
-    rows, storage = ([r for r in data if not r["label"].startswith(("predict-", "reopen-"))]
+    rows, storage = ([r for r in data if not r["label"].startswith(("predict-", "reopen-", "exchange-"))]
                      for data in (rows, storage))
     depths = [int(row["label"][5:]) for row in rows if re.fullmatch("seed-[0-9]+", row["label"])]
     phases = ["seed", "restart"]
@@ -50,9 +50,12 @@ def report(root):
     return dict(worker_load_s=ready, turns=results)
 
 
-def prefetch_report(root):
+def prefetch_report(root, exchange=False):
     """Validate both warmup schedules against the native diagnostics."""
     phases = {"predict": [None, 7, 0, 7], "reopen": [3, 0, 7, None]}
+    if exchange:
+        phases = {"exchange": [None, 0, None, 0, None, 0]}
+
     def read(name):
         return [json.loads(line) for line in (root / f"{name}.jsonl").read_text(encoding="utf8").splitlines()]
 
@@ -61,7 +64,7 @@ def prefetch_report(root):
     schedule = {f"{phase}-return{i}-{depth}": pause for phase, pauses in phases.items()
                 for i, pause in enumerate(pauses) for depth in depths}
     rows = [r for r in rows if r["label"].partition("-")[0] in phases]
-    tickets = read("prefetch")
+    tickets = [h for h in read("prefetch") if h["label"].partition("-")[0] in phases]
     if (len(set(depths)) < 2 or [r["label"] for r in rows] != list(schedule)
             or [t["label"] for t in tickets] != [k for k, v in schedule.items() if v is not None]):
         raise ValueError("Incomplete or duplicate prediction rounds")
@@ -72,6 +75,12 @@ def prefetch_report(root):
         load[phase] = float(re.search(r"Loaded in ([\d.]+)s", log)[1])
         for turn in log.split("PI START ")[1:]:
             sections[turn.splitlines()[0].strip()] = turn.partition("PI END ")[0]
+    resident = {}
+    if exchange:
+        for tokens, mib in re.findall(r"Resident KV exchange: (\d+) tokens, (\d+) MiB host", log):
+            if int(tokens) in resident:
+                raise ValueError("Duplicate exchange with same prefix length")
+            resident[int(tokens)] = int(mib)
     results = []
     for row in rows:
         label = row["label"]
@@ -98,14 +107,20 @@ def prefetch_report(root):
         results.append(dict(label=label, pause_s=schedule[label], prompt=s["prompt"],
                             cached=s["cached"], fresh=fresh, hint_ms=hint_ms, restore_s=seconds,
                             first_visible_s=s["first_visible"], turn_s=row["elapsed"]))
+        if exchange:
+            results[-1].update(resident_mib=resident.pop(s["cached"], 0),
+                               generated=s["generated"], decode_s=s["decode_s"])
+    if resident:
+        raise ValueError("Orphaned resident restore")
     return dict(worker_load_s=load, turns=results)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--prefetch", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--prefetch", action="store_true")
+    modes.add_argument("--exchange", action="store_true")
     args = parser.parse_args()
-    if args.prefetch:
-        report = prefetch_report
-    print(json.dumps(report(args.root), indent=2))
+    data = prefetch_report(args.root, args.exchange) if args.prefetch or args.exchange else report(args.root)
+    print(json.dumps(data, indent=2))
