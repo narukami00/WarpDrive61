@@ -372,20 +372,27 @@
  requestAnimationFrame(()=>placeModePill(mode,false))
 
  // Selection is the hint. Polls and streaming updates must never restart a read.
- let warmTimer=0,warmKey=''
+ let warmTimer=0,warmKey='',warmDeferred=false
  function warmProject(){
    const id=mode?project?.id||'':'',threadId=id?project.activeThreadId||'':''
    const key=id?`${id}/${threadId}`:''
-   if(key===warmKey)return
+   if(key===warmKey&&!warmDeferred)return
    warmKey=key
+   warmDeferred=false
    clearTimeout(warmTimer)
-   if(active||goalActive||document.hidden)return
+   const canWarm=()=>status==='ready'&&!active&&!goalActive&&!document.hidden
    const send=()=>ask('prefetch',{id,threadId}).catch(()=>{})
-   if(!id){send();return}
+   if(!id){if(!active&&!goalActive)send();return}
+   if(!canWarm()){warmDeferred=true;return}
    warmTimer=setTimeout(()=>{
-     if(mode&&warmKey===key&&!document.hidden&&!active&&!goalActive)send()
+     if(!mode||warmKey!==key)return
+     if(!canWarm()){warmDeferred=true;return}
+     send()
    },120)
  }
+ document.addEventListener('visibilitychange',()=>{
+   if(!document.hidden&&mode&&warmDeferred)warmProject()
+ })
  function switchMode(work,animate=true){
    if(work&&busy)return toast('Stop chat generation before opening Work')
    const changed=mode!==work
@@ -2814,7 +2821,11 @@
  setInterval(async()=>{
     syncEngineChip()
     if(oldCtx!==ctx){oldCtx=ctx;checkDraft()}
-    if(mode)controls()
+    if(mode){
+       if(status==='loading')warmDeferred=true
+       if(warmDeferred&&status==='ready'&&!document.hidden&&!active&&!goalActive)warmProject()
+       controls()
+    }
     if($('engineDialog').open&&!enginePending){
        try{
           const data=await ask('engine')

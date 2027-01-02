@@ -34,12 +34,16 @@ class Snapshots:
             "files": ["one.js", "two.js"],
             "turns": [self.turn],
         }
+        self.hints = []
         self.view_entered = threading.Event()
         self.view_release = threading.Event()
         self.switch_entered = threading.Event()
         self.switch_release = threading.Event()
 
     def request(self, action, body):
+        if action == "prefetch":
+            self.hints.append(body.get("id"))
+            return {"state": "skipped"}
         if action == "view":
             if body["path"] == "one.js":
                 self.view_entered.set()
@@ -246,6 +250,7 @@ def exercise(s):
         last.locator(".workError").wait_for()
         assert "Unclosed code block" in last.inner_text()
         assert "const pending = (" in last.inner_text()
+        assert set(data.hints) <= {"", "one", "two"}, data.hints
         assert not errors, errors
         browser.close()
 
