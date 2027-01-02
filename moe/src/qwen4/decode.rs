@@ -83,6 +83,23 @@ fn resident(name: &str, cpu: usize) -> bool {
     }
     !name.contains("_exps.") || name.split('.').nth(1).unwrap().parse::<usize>().unwrap() >= cpu
 }
+fn embedding_warm_bytes(len: usize, auto_worker: bool, spare: usize) -> usize {
+    if auto_worker && spare < 3584 << 20 {
+        len.min(32768 * 1152)
+    } else {
+        len
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn embedding_pretouch_respects_explicit_placements_and_free_memory() {
+    let rows = 248320 * 1152;
+    assert_eq!(embedding_warm_bytes(rows, true, 2800 << 20), 36 << 20);
+    assert_eq!(embedding_warm_bytes(rows, true, 3584 << 20), rows);
+    assert_eq!(embedding_warm_bytes(rows, false, 0), rows);
+}
+
 fn build(
     mut model: Weights,
     ctx: usize,
@@ -281,9 +298,23 @@ fn build(
     if warm {
         // Include the small input embedding and blk.40 MTP experts in the same
         // disk-order pass so a second GlobalMemoryStatusEx check never skips blk.40.
+        // Auto placement can exhaust the GPU before reaching the host
+        // headroom target. For long-context workers in that case touch
+        // the low-ID 36 MiB of the input embedding and fault other rows
+        // normally. The mmap, tensor sizes and actual decode are unchanged.
+        let warm_bytes = embedding_warm_bytes(
+            emb.bytes as usize,
+            worker && layers.is_none() && hot_auto && ctx >= 32768
+                && std::env::var("WARP_Q4_RESIDENT_MIB").as_deref() != Ok("0")
+                && std::env::var("WARP_Q4_CACHE_MIB").as_deref() != Ok("0"),
+            crate::gguf::Map::available_ram_bytes().saturating_sub(cpu_expert_bytes(cpu)),
+        );
+        if warm_bytes < emb.bytes as usize {
+            eprintln!("Project cache headroom: warming {} MiB of input embeddings", warm_bytes >> 20);
+        }
         let embedding = Weight {
             start: emb.offset as usize,
-            len: emb.bytes as usize,
+            len: warm_bytes,
             kind: emb.kind as usize,
             shape: [2048, 248320, 1],
             p: 0,
