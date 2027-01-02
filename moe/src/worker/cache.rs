@@ -167,6 +167,7 @@ fn crc_serial(mut c: u32, data: &[u8]) -> u32 {
 }
 pub(super) type Ticket = (std::sync::Arc<std::sync::atomic::AtomicUsize>, usize);
 pub struct Stream {
+    compare: bool,
     ticket: Option<Ticket>,
     file: File,
     checksum: u32,
@@ -174,6 +175,16 @@ pub struct Stream {
 impl Stream {
     pub fn put(&mut self, b: &[u8]) -> io::Result<()> {
         self.checksum = crc(self.checksum, b);
+        if self.compare {
+            // Diagnostic: compare a hydrated GPU prefix with every byte of
+            // the committed KV segments without modifying the checkpoint.
+            let mut original = vec![0; b.len()];
+            self.file.read_exact(&mut original)?;
+            if original != b {
+                return Err(invalid());
+            }
+            return Ok(());
+        }
         self.file.write_all(b)
     }
     fn check_ticket(&self) -> io::Result<()> {
@@ -351,6 +362,8 @@ pub struct Store {
     live_limit: bool,
     entries: Vec<Entry>,
     active: Option<usize>,
+    parked: Option<(usize, [u8; HEADER])>,
+    host: Vec<f32>,
 }
 impl Store {
     // A live operator preference may change between requests. Never use
@@ -441,6 +454,8 @@ impl Store {
             live_limit: false,
             entries: vec![],
             active: None,
+            parked: None,
+            host: vec![],
         };
         let _ = fs::remove_file(s.dir.join("next.tmp"));
         for slot in 0..SLOTS {
@@ -470,6 +485,10 @@ impl Store {
         self.dir.join(format!("slot-{i}.{ext}"))
     }
     fn discard(&mut self, i: usize) {
+        if self.parked.as_ref().is_some_and(|(slot, _)| *slot == i) {
+            self.parked = None;
+            self.host = vec![];
+        }
         self.entries.retain(|v| v.slot != i);
         if self.active == Some(i) {
             self.active = None;
@@ -611,6 +630,19 @@ impl Store {
         }
         None
     }
+    pub(super) fn release_stale<E: Backend>(&mut self, e: &mut E) {
+        let rows = self
+            .parked
+            .as_ref()
+            .and_then(|(slot, _)| self.entries.iter().find(|v| v.slot == *slot).map(|v| v.pos));
+        if !e.keep_exchange(
+            rows.filter(|_| self.active.is_some()).unwrap_or(0),
+            self.host.len(),
+        ) {
+            self.parked = None;
+            self.host = vec![];
+        }
+    }
     pub fn rewind(&mut self, pos: usize) {
         if self
             .entries
@@ -661,6 +693,10 @@ impl Store {
         hit: Hit,
         ticket: Option<Ticket>,
     ) -> io::Result<E::Snapshot> {
+        // Take ownership before any fallible read. If a cancelled transfer
+        // overwrites even one row, neither working copy may be advertised.
+        let active = self.active.take();
+        let parked = self.parked.take();
         let slot = hit.slot;
         let v = self
             .entries
@@ -673,6 +709,7 @@ impl Store {
             (v, "snap")
         };
         let mut state = Stream {
+            compare: false,
             ticket: ticket.clone(),
             file: File::open(self.path(slot, ext))?,
             checksum: 0,
@@ -687,15 +724,47 @@ impl Store {
         if state.get32()? != sum {
             return Err(invalid());
         }
-        e.reserve_restore(v.pos);
         let mut kv = Stream {
-            ticket: ticket,
+            compare: false,
+            ticket,
             file: File::open(self.path(slot, "kv"))?,
             checksum: 0,
         };
-        e.load_kv(&mut kv, v.pos)?;
-        if kv.checksum != v.sum || kv.file.stream_position()? != v.bytes {
-            return Err(invalid());
+        let outgoing = self.entries.iter().find(|old| {
+            Some(old.slot) == active
+                && old.slot != slot
+                && !old.shared
+                && !hit.older
+                && !v.shared
+                && old.tag == v.tag
+        });
+        let old_pos = outgoing.map_or(0, |o| o.pos);
+        let ready = parked == Some((slot, header)) && kv.file.metadata()?.len() == v.bytes;
+        let (reused, saved) =
+            e.exchange_kv(&mut self.host, old_pos, v.pos, ready, &|| kv.check_ticket())?;
+        e.reserve_restore(v.pos);
+        if reused {
+            if std::env::var_os("WARP_Q4_RESIDENT_VERIFY").is_some() {
+                kv.compare = true;
+                kv.segments(v.pos, |s, from, to| e.transfer(s, from, to, false))
+                    .expect("parked KV differs from SSD");
+                assert_eq!((kv.checksum, kv.file.stream_position()?), (v.sum, v.bytes));
+                eprintln!("Resident KV verified: {} tokens", v.pos);
+            }
+            eprintln!(
+                "Resident KV exchange: {} tokens, {} MiB host",
+                v.pos,
+                self.host.len() >> 18
+            );
+        } else {
+            e.load_kv(&mut kv, v.pos)?;
+            if kv.checksum != v.sum || kv.file.stream_position()? != v.bytes {
+                return Err(invalid());
+            }
+        }
+        kv.check_ticket()?;
+        if saved {
+            self.parked = outgoing.map(|old| (old.slot, old.header()));
         }
         self.active = (!v.shared && !hit.older).then_some(slot);
         let now = SystemTime::now();
@@ -818,6 +887,7 @@ impl Store {
         });
         let path = self.path(slot, "kv");
         let mut kv = Stream {
+            compare: false,
             ticket: None,
             file: OpenOptions::new()
                 .create(true)
@@ -848,6 +918,7 @@ impl Store {
         };
         let temp = self.dir.join("next.tmp");
         let mut state = Stream {
+            compare: false,
             ticket: None,
             file: File::create(&temp)?,
             checksum: 0,
@@ -962,6 +1033,50 @@ mod tests {
         fn next_token(&mut self, _id: u32, _pos: usize) -> u32 {
             0
         }
+    }
+
+    #[test]
+    fn lost_ownership_drops_parked_identity_before_io() {
+        use std::sync::{atomic::AtomicUsize, Arc};
+        let dir = std::env::temp_dir().join(format!("warp-owner-{}", std::process::id()));
+        let mut s = Store::init(dir.clone(), hash(b"owner").unwrap(), 256 * MIB).unwrap();
+        let mut backend = DummyBackend::new();
+        backend.mpos = 1024;
+        for slot in 0..2 {
+            s.rewind(0);
+            backend.kv.borrow_mut().fill(slot + 1);
+            s.save(
+                &backend,
+                &Anchor {
+                    base: format!("project {slot}"),
+                    tail: vec![],
+                    tail_images: vec![],
+                    pos: 1024,
+                    state: backend.snapshot(),
+                },
+                false,
+            )
+            .unwrap();
+        }
+        let a = Hit {
+            slot: 0,
+            older: false,
+        };
+        s.parked = Some((0, s.entries[0].header()));
+        s.host = vec![42.; 16];
+        let cancelled = Some((Arc::new(AtomicUsize::new(0)), 1));
+        assert!(s.restore_checked(&mut backend, a, cancelled).is_err());
+        assert!(s.active.is_none() && s.parked.is_none());
+        s.release_stale(&mut backend);
+        assert_eq!(s.host.capacity(), 0);
+        s.restore(&mut backend, a).unwrap();
+        assert!(backend.kv.borrow()[..1024].iter().all(|&x| x == 1));
+        s.parked = Some((1, s.entries[1].header()));
+        s.host = vec![1.; 4];
+        s.discard(1);
+        assert!(s.parked.is_none() && s.host.is_empty());
+        drop(s);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -164,6 +164,71 @@ impl Drop for UploadPair<'_> {
     }
 }
 
+// During a project exchange the upload of page i-1 can overlap the
+// download of page i. Two alternating upload buffers, one download buffer.
+// Synchronize before reversing direction on the SAME device range.
+#[cfg(feature = "qwen4")]
+pub(crate) struct ExchangePipe<'g> {
+    gpu: &'g Gpu,
+    stream: UploadStream,
+    base: *mut u8,
+    block: usize,
+    offset: usize,
+}
+#[cfg(feature = "qwen4")]
+impl<'g> ExchangePipe<'g> {
+    pub(crate) fn new(gpu: &'g Gpu, words: usize) -> Option<Self> {
+        let block = words.checked_mul(4)?;
+        let mut base = null_mut();
+        if unsafe { cuMemHostAlloc(&mut base, block.checked_mul(3)?, 0) } != 0 {
+            return None;
+        }
+        Some(Self {
+            gpu,
+            stream: UploadStream::new(gpu.context()),
+            base,
+            block,
+            offset: 0,
+        })
+    }
+
+    pub(crate) fn exchange(&mut self, addr: Ptr, buf: &mut [f32], save: usize, load: usize) {
+        let n = save.max(load);
+        assert!(n <= buf.len() && n <= self.block / 4);
+        // All calls use disjoint device spans, traversed exactly once.
+        // The last upload references the opposite buffer until stream.sync().
+        unsafe {
+            let down = self.base.add(2 * self.block);
+            let up = self.base.add(self.offset);
+            if save != 0 {
+                self.gpu.capture_dtoh_ptr(down, addr, save * 4);
+            }
+            if load != 0 {
+                std::ptr::copy_nonoverlapping(buf.as_ptr().cast::<u8>(), up, load * 4);
+            }
+            self.gpu.sync();
+            self.stream.sync();
+            if load != 0 {
+                self.stream
+                    .copy_async(addr, std::slice::from_raw_parts(up, load * 4));
+            }
+            if save != 0 {
+                std::ptr::copy_nonoverlapping(down, buf.as_mut_ptr().cast::<u8>(), save * 4);
+            }
+        }
+        self.offset = self.block - self.offset;
+    }
+}
+
+#[cfg(feature = "qwen4")]
+impl Drop for ExchangePipe<'_> {
+    fn drop(&mut self) {
+        self.gpu.sync();
+        self.stream.sync();
+        Gpu::free_pinned(self.base);
+    }
+}
+
 pub struct Gpu {
     context: Handle,
     staging: *mut u8,

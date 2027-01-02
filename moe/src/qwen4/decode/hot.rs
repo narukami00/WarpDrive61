@@ -79,6 +79,16 @@ const _: () = assert!(SLOT_BYTES % KV_STRIDE == 0);
 fn tail_count(ctx: usize, live: usize) -> usize {
     (ctx.saturating_sub(live) / ROWS) * KV_LAYERS
 }
+fn protected_rows(parked: &mut Option<(usize, usize)>, live: usize) -> usize {
+    if let Some((cut, end)) = *parked {
+        if live <= cut {
+            return end;
+        }
+        *parked = None;
+    }
+    live
+}
+
 fn tail_offset(ctx: usize, slot: usize) -> usize {
     let end = (slot % KV_LAYERS + 1) * ctx;
     (end - (1 + slot / KV_LAYERS) * ROWS) * KV_STRIDE
@@ -139,6 +149,8 @@ pub(super) struct HotCache {
     // Stage 2 phase-separated routing & stripe telemetry
     pub(super) current_phase: RoutePhase,
     pub(super) high_water: usize,
+    // A parked project's untouched rows [cut, end) still live in KV.
+    pub(super) parked: Option<(usize, usize)>,
     pub(super) phase_stats: [PhaseRoutingStats; 4],
     pub(super) stripe_events: Vec<StripeCapEvent>,
     qpc_freq: u64,
@@ -273,6 +285,7 @@ impl HotCache {
             retire_us: 0,
             current_phase: RoutePhase::Prefill,
             high_water: 0,
+            parked: None,
             phase_stats: std::array::from_fn(|_| PhaseRoutingStats::default()),
             stripe_events: Vec::with_capacity(256),
             qpc_freq: study::qpc_freq(),
@@ -413,6 +426,10 @@ impl HotCache {
     // rows and ordinary decode. Retire a complete stripe before handing bytes
     // back to attention. Never move live KV or change its original stride.
     pub(super) fn reserve_kv(&mut self, g: &Gpu, live: usize) {
+        // Applies to ordinary, prompt, graph verification, and restore writes.
+        // Crossing the cut permanently invalidates this resident shortcut,
+        // even if verification rewinds afterward.
+        let live = protected_rows(&mut self.parked, live);
         let h_prev = self.high_water;
         self.high_water = self.high_water.max(live);
         let borrow_limit = if self.elastic {
@@ -521,6 +538,7 @@ impl HotCache {
         self.next_free = 0;
         self.cap = self.fixed;
         self.high_water = 0;
+        self.parked = None;
         self.step_misses.clear();
         self.stripe_events.clear();
         self.burst_uploads = burst;
@@ -950,6 +968,20 @@ impl Drop for HotCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parked_rows_are_protected_until_the_first_overwrite() {
+        let mut state = Some((56320, 104042));
+        for live in [54057, 56320, 54000] {
+            let end = protected_rows(&mut state, live);
+            assert_eq!(end, 104042);
+            assert!(tail_count(126976, end) < tail_count(126976, live));
+        }
+        // A speculative advance followed by a rewind cannot resurrect the tail.
+        assert_eq!(protected_rows(&mut state, 56321), 56321);
+        assert_eq!(protected_rows(&mut state, 54057), 54057);
+        assert!(state.is_none());
+    }
+
     #[test]
     fn borrowed_slots_never_touch_live_kv() {
         for ctx in [2048, 32768, 80000, 100003, 114688, 131072] {

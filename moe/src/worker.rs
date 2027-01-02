@@ -19,6 +19,20 @@ pub trait Backend {
     fn snapshot(&self) -> Self::Snapshot;
     fn restore(&mut self, state: &Self::Snapshot);
     fn reserve_restore(&mut self, _at: usize) {}
+    fn keep_exchange(&mut self, _rows: usize, _words: usize) -> bool {
+        false
+    }
+    // (restored incoming from host, saved outgoing to host)
+    fn exchange_kv(
+        &mut self,
+        _: &mut Vec<f32>,
+        _: usize,
+        _: usize,
+        _: bool,
+        _: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<(bool, bool)> {
+        Ok((false, false))
+    }
     fn read_state(&self, _: &mut cache::Stream, _: usize) -> io::Result<Self::Snapshot> {
         Err(cache::invalid())
     }
@@ -406,6 +420,9 @@ pub fn serve_cached(mut e: impl Backend, mut disk: Option<cache::Store>) {
     // never changes the timeline, so its token IDs and slot can be reused.
     let mut counted: Option<(String, Plan, Option<cache::Hit>)> = None;
     for (seq, limit, requested, prompt, blobs, prefetch) in rx {
+        if let Some(store) = &mut disk {
+            store.release_stale(&mut e);
+        }
         if prefetch {
             let started = Instant::now();
             let mut tokens = 0;
@@ -437,7 +454,6 @@ pub fn serve_cached(mut e: impl Backend, mut disk: Option<cache::Store>) {
                 counted = None;
                 history.clear();
                 pos = 0;
-                store.rewind(0);
                 match store.restore_checked(&mut e, hit, Some((latest.clone(), seq))) {
                     Ok(state) => {
                         // The normal RAM planner still requires byte-for-byte

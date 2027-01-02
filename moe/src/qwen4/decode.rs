@@ -1511,6 +1511,7 @@ impl Runner {
 
     fn reset(&mut self) {
         if let Some(hot) = self.hot.as_mut() {
+            hot.parked = None;
             hot.drain(&self.g);
         }
         self.at = 0;
@@ -2025,6 +2026,27 @@ impl crate::worker::Backend for Runner {
     }
     fn restore(&mut self, state: &Self::Snapshot) {
         state.restore(self)
+    }
+    fn keep_exchange(&mut self, rows: usize, words: usize) -> bool {
+        let cut = words / probe::WORDS_PER_ROW;
+        let valid = rows <= cut || self.hot.as_ref().is_some_and(|h| h.parked == Some((cut, rows)));
+        if rows > 0 && valid && crate::gguf::Map::available_ram_bytes() >= 1280 << 20 {
+            return true;
+        }
+        if let Some(hot) = self.hot.as_mut() {
+            hot.parked = None;
+        }
+        false
+    }
+    fn exchange_kv(
+        &mut self,
+        host: &mut Vec<f32>,
+        old: usize,
+        next: usize,
+        ready: bool,
+        check: &dyn Fn() -> std::io::Result<()>,
+    ) -> std::io::Result<(bool, bool)> {
+        probe::exchange(self, host, old, next, ready, check)
     }
     fn reserve_restore(&mut self, at: usize) {
         if let Some(hot) = &mut self.hot {

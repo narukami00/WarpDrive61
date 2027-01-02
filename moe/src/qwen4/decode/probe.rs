@@ -68,6 +68,136 @@ fn spans(
     }
     Ok(())
 }
+// Two-context exchange. Hold just the overlap plus growth space in RAM.
+// Layout is ten fixed-stride KV + pooled pairs, independent of which
+// direction we switch. A long suffix can stay at its original device
+// addresses while a shorter conversation owns the low rows.
+pub(super) const WORDS_PER_ROW: usize = 10 * (512 + 32);
+
+fn capacity(old: usize, next: usize, prior: usize, budget: usize, ctx: usize) -> usize {
+    let small = old.min(next);
+    let max_rows = (budget / (WORDS_PER_ROW * 4)).min(ctx) / 4 * 4;
+    if small < 8192 || max_rows < small {
+        return 0;
+    }
+    if prior >= small && prior <= max_rows {
+        return prior;
+    }
+    // With a larger operator budget, park all rows to keep the full
+    // elastic expert cache available even during a short project turn.
+    let large = old.max(next);
+    let target = if large <= max_rows { large } else { small };
+    (target + 2048).next_multiple_of(1024).min(max_rows)
+}
+
+#[cfg(test)]
+#[test]
+fn exchange_never_parks_overlapping_suffixes_or_partial_groups() {
+    for (a, b) in [(54057, 104042), (104042, 54057), (99999, 100001), (8192, 8192)] {
+        let need = a.min(b);
+        let width = capacity(a, b, 0, 4096 << 20, 126976);
+        assert!(width >= need && width % 4 == 0 && width <= 126976);
+        assert_eq!(capacity(b, a, width, 4096 << 20, 126976), width);
+        assert_eq!(capacity(a, b, width, (need - 1) * WORDS_PER_ROW * 4, 126976), 0);
+    }
+    assert_eq!(capacity(54057, 104042, 0, 1536 << 20, 126976), 56320);
+    assert!(capacity(54057, 104042, 0, 2560 << 20, 126976) >= 104042);
+    assert_eq!(capacity(8191, 54057, 0, 1536 << 20, 126976), 0);
+    assert_eq!(capacity(104042, 54057, 0, 0, 126976), 0);
+}
+
+pub(super) fn exchange(
+    r: &mut Runner,
+    host: &mut Vec<f32>,
+    old: usize,
+    next: usize,
+    ready: bool,
+    check: &dyn Fn() -> std::io::Result<()>,
+) -> std::io::Result<(bool, bool)> {
+    let prior = host.len() / WORDS_PER_ROW;
+    let tail = r.hot.as_mut().and_then(|h| h.parked.take());
+    let limit = std::env::var("WARP_Q4_RESIDENT_MIB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1536)
+        .min(4096)
+        << 20;
+    let available = crate::gguf::Map::available_ram_bytes();
+    // Keep a margin for the desktop and other checkpoint allocations.
+    // Hysteresis prevents churn if available memory dips after admission.
+    let floor_mib = if prior < old.min(next) { 1536 } else { 1280 };
+    let room = (available + host.len() * 4).saturating_sub(floor_mib << 20);
+    let cut = capacity(old, next, prior, limit.min(room), r.ctx);
+    if cut == 0 || (prior > 0 && cut < prior) || r.hot.is_none() || r.sparse.is_none() {
+        *host = vec![];
+        return Ok((false, false));
+    }
+    let reuse = ready && prior == cut && (next <= cut || tail == Some((cut, next)));
+    if prior != cut {
+        *host = vec![];
+        check()?;
+        if host.try_reserve_exact(cut * WORDS_PER_ROW).is_err() {
+            return Ok((false, false));
+        }
+        // Initialize incrementally to bound the cancellation delay.
+        while host.len() < cut * WORDS_PER_ROW {
+            if let Err(err) = check() {
+                *host = vec![];
+                return Err(err);
+            }
+            host.resize((host.len() + (2 << 20)).min(cut * WORDS_PER_ROW), 0.);
+        }
+    }
+    check()?;
+    let hot = r.hot.as_mut().unwrap();
+    hot.reserve_kv(&r.g, old.max(next));
+    hot.drain(&r.g);
+    // Do not let the incoming upload overwrite the outgoing data before
+    // capturing it. All span sizes include only complete pooled groups.
+    let layout = |rows: usize| {
+        let mut parts = Vec::with_capacity(20);
+        spans(r, 0, rows.min(cut), |p, n| {
+            parts.push((p, n));
+            Ok(())
+        })?;
+        Ok::<_, std::io::Error>(parts)
+    };
+    let from = layout(old)?;
+    let to = layout(if reuse { next } else { 0 })?;
+    let strides = layout(cut)?;
+    const BLOCK: usize = 512 << 10; // 2 MiB in f32 words
+    let mut pipe = crate::gpu::ExchangePipe::new(&r.g, BLOCK);
+    let mut scratch = vec![0.; if reuse && pipe.is_none() { BLOCK } else { 0 }];
+    let mut offset = 0;
+    for ((&(addr, n), &(_, m)), &(_, stride)) in from.iter().zip(&to).zip(&strides) {
+        let buf = &mut host[offset..offset + stride];
+        for at in (0..n.max(m)).step_by(BLOCK) {
+            check()?;
+            let src = addr + (at * 4) as u64;
+            let save = n.saturating_sub(at).min(BLOCK);
+            let load = m.saturating_sub(at).min(BLOCK);
+            if let Some(p) = &mut pipe {
+                p.exchange(src, &mut buf[at..], save, load);
+            } else if load == 0 {
+                r.g.read(src, &mut buf[at..at + save]);
+            } else {
+                if save > 0 {
+                    r.g.read(src, &mut scratch[..save]);
+                }
+                r.g.floats(src, &buf[at..at + load]);
+                buf[at..at + save].copy_from_slice(&scratch[..save]);
+            }
+        }
+        offset += stride;
+    }
+    drop(pipe);
+    debug_assert_eq!(offset, host.len());
+    if old > cut {
+        r.hot.as_mut().unwrap().parked = Some((cut, old));
+    }
+    Ok((reuse, true))
+}
+
 pub(super) struct Checkpoint {
     history: History,
     at: usize,
